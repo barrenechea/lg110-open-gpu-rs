@@ -8,7 +8,10 @@
 //! them by value. Where the C uses a `const T *` pointer with NULL meaning
 //! "use the captured default", the Rust mirror uses `Option<T>` with `None`
 //! meaning the same. The field types map C `unsigned` and `uintN_t` to `u32`
-//! and `uN`, and C `float` to `f32`.
+//! and `uN`, and C `float` to `f32`. The one exception to owned data is
+//! `ConstSrc`, the `lg1xx_const_src` mirror, which borrows the constant-buffer
+//! source as slices because the C source pointers point at data the caller
+//! supplies.
 //!
 //! One type is deferred to a later slice because it needs the Mesa base,
 //! recorded in `RUST_PORT.md`: `lg1xx_sampler_state` (which wraps the Gallium
@@ -266,6 +269,29 @@ pub struct PipeConst {
     /// Which user-data SGPR (0 to 15) receives this VA. C:
     /// `lg1xx_state_map.h:387`.
     pub start_slot: u32,
+}
+
+/// Mirror of `lg1xx_const_src`, the minimal mirror of the gallium
+/// `pipe_constant_buffer`. The caller resolves the `pipe_resource` side up
+/// front, maps it or leaves it NULL. C: `lg1xx_state_map.h:390` to `:393`. The
+/// C holds two `const void *` source pointers, the mapped `pipe_resource` data
+/// and the CPU user buffer, plus a byte offset and size. This mirror borrows
+/// the source as slices, the one mirror here that is not owned data, because
+/// the C pointers point at data the caller supplies. `None` is the C NULL,
+/// meaning that source is absent.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct ConstSrc<'a> {
+    /// The mapped `pipe_resource` data, `None` for the C NULL. C:
+    /// `lg1xx_state_map.h:394`.
+    pub buffer: Option<&'a [u8]>,
+    /// The CPU user buffer, used when `buffer` is `None`. C:
+    /// `lg1xx_state_map.h:395`.
+    pub user_buffer: Option<&'a [u8]>,
+    /// The byte offset within the chosen source. C: `lg1xx_state_map.h:396`.
+    pub buffer_offset: u32,
+    /// The bytes readable by the shader. C: `lg1xx_state_map.h:397`.
+    pub buffer_size: u32,
 }
 
 /// Mirror of `lg1xx_pipe_clear`, the A5 clear colour. C: `lg1xx_state_map.h:525`.

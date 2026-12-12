@@ -41,8 +41,8 @@ use crate::slots::{
 };
 use crate::srd::{cb_srd, zbuf_srd};
 use crate::types::{
-    DrawState, MAX_FS_INPUTS, MAX_RT, MapInput, PipeBlend, PipeClear, PipeDepthStencil, PipeFbCbuf,
-    PipeFbZbuf, PipeRasterizer, PipeRtBlend, PipeViewport,
+    ConstSrc, DrawState, MAX_FS_INPUTS, MAX_RT, MapInput, PipeBlend, PipeClear, PipeConst,
+    PipeDepthStencil, PipeFbCbuf, PipeFbZbuf, PipeRasterizer, PipeRtBlend, PipeViewport,
 };
 
 /// float bits to u32, bit-preserving, for the viewport and guardband floats.
@@ -345,13 +345,18 @@ pub fn set_vertex_count(s: &mut DrawState, n: u32) {
     s.slots[SLOT_VERTEX_COUNT] = n;
 }
 
+/// Convert a u32 to the usize the crate indexes and sizes with.
+fn u32_to_usize(x: u32) -> usize {
+    // INFALLIBLE: every target this crate builds for has a 64-bit usize, so a
+    // u32 always converts.
+    usize::try_from(x).unwrap_or(usize::MAX)
+}
+
 /// Convert a u32 slot index to the usize the slot array is indexed by. The C
 /// indexes its 128-slot array with `unsigned`, so every computed index reaching
 /// here is a u32 before this conversion.
 fn slot_idx(x: u32) -> usize {
-    // INFALLIBLE: every target this crate builds for has a 64-bit usize, so a
-    // u32 slot index always converts.
-    usize::try_from(x).unwrap_or(usize::MAX)
+    u32_to_usize(x)
 }
 
 /// Write a 64-bit VA as a low and high dword pair at `lo_slot` and
@@ -549,6 +554,79 @@ pub fn set_clear_color(s: &mut DrawState, c: &PipeClear) {
     s.slots[SLOT_CLEAR_G] = f32_bits(c.g);
     s.slots[SLOT_CLEAR_B] = f32_bits(c.b);
     s.slots[SLOT_CLEAR_A] = f32_bits(c.a);
+}
+
+// ---------------------------------------------------------------------------
+// Constant-buffer fill. C: `lg1xx_state_map.c:795` to `:831`.
+// ---------------------------------------------------------------------------
+
+/// The constant fill found no source to copy. C: `lg1xx_state_map.c:795`
+/// `lg1xx_state_map_fill_const_stage` returns -1 when there is no source and 0
+/// on success. The port returns `Result` following the plan rule against
+/// `-errno` plumbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillConstError {
+    /// Neither `buffer` nor `user_buffer` is present, the C `!p` arm at
+    /// `lg1xx_state_map.c:810`.
+    NoSource,
+}
+
+/// Copy a VS constant buffer into the arena const region and build the
+/// [`PipeConst`] descriptor. C: `lg1xx_state_map.c:826`
+/// `lg1xx_state_map_fill_const`. It forwards to [`fill_const_stage`] with
+/// `shader = 0`, so `start_slot = 4` places the VS user data at slots 80/81
+/// (`s[4:5]`).
+///
+/// # Errors
+///
+/// Returns [`FillConstError::NoSource`] when neither `buffer` nor `user_buffer`
+/// is present, the C -1 return.
+pub fn fill_const(
+    out: &mut PipeConst,
+    dst: &mut [u8],
+    dst_va: u64,
+    src: &ConstSrc,
+) -> Result<(), FillConstError> {
+    fill_const_stage(out, dst, dst_va, src, 0)
+}
+
+/// Copy a VS or FS constant buffer into the arena const region and build the
+/// [`PipeConst`] descriptor. C: `lg1xx_state_map.c:795`
+/// `lg1xx_state_map_fill_const_stage`. The C zeroes `out`, picks the `buffer`
+/// source and falls back to `user_buffer`, clamps the copy to 4096 bytes and
+/// writes `base_va`, `size`, `shader` and `start_slot = 4`. The C `!dst || !src`
+/// arm is carried by the reference types, a reference is never null. The caller
+/// supplies a `dst` at least `n` bytes and a source slice at least
+/// `buffer_offset + n` bytes, the C trusts the caller for both.
+///
+/// # Errors
+///
+/// Returns [`FillConstError::NoSource`] when neither `buffer` nor `user_buffer`
+/// is present, the C `!p` arm at `lg1xx_state_map.c:810`.
+pub fn fill_const_stage(
+    out: &mut PipeConst,
+    dst: &mut [u8],
+    dst_va: u64,
+    src: &ConstSrc,
+    shader: u32,
+) -> Result<(), FillConstError> {
+    *out = PipeConst::default();
+    let p: &[u8] = match src.buffer {
+        Some(b) => b,
+        None => match src.user_buffer {
+            Some(u) => u,
+            None => return Err(FillConstError::NoSource),
+        },
+    };
+    let n = src.buffer_size.min(4096);
+    let offset = u32_to_usize(src.buffer_offset);
+    let n_usize = u32_to_usize(n);
+    dst[..n_usize].copy_from_slice(&p[offset..offset + n_usize]);
+    out.base_va = dst_va;
+    out.size = n;
+    out.shader = shader;
+    out.start_slot = 4;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1378,7 +1456,7 @@ pub fn draw_segment_count(num_draws: u32, enabled: bool) -> u32 {
 mod tests {
     use super::*;
     use crate::slots::{BLENDFACTOR_DST_ALPHA, FACE_FRONT_AND_BACK};
-    use crate::types::{FsInput, PipeConst};
+    use crate::types::{ConstSrc, FsInput, PipeConst};
 
     /// The capture 256x256 BGRA8 cbuf, base 0x1020d0000, on-screen. The CB
     /// capture anchor is `{0x020d0000, 0x00c60001}` with `base_hi` 1.
@@ -2119,6 +2197,174 @@ mod tests {
         assert_eq!(s.slots[SLOT_CLEAR_G], 0x3f00_0000);
         assert_eq!(s.slots[SLOT_CLEAR_B], 0x3e80_0000);
         assert_eq!(s.slots[SLOT_CLEAR_A], 0x0000_0000);
+    }
+
+    /// `fill_const_stage` copies the `buffer` source from `buffer_offset`,
+    /// clamps the copy to 4096 bytes, and writes `base_va`, `size`, `shader`
+    /// and `start_slot = 4`. C: `lg1xx_state_map.c:795`.
+    #[test]
+    fn fill_const_stage_copies_buffer_and_writes_the_descriptor() {
+        let mut src_data = [0u8; 16];
+        for (i, b) in src_data.iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap_or(u8::MAX).wrapping_mul(7);
+        }
+        let src = ConstSrc {
+            buffer: Some(&src_data[..]),
+            user_buffer: None,
+            buffer_offset: 4,
+            buffer_size: 12,
+        };
+        let mut dst = [0u8; 16];
+        let mut out = PipeConst {
+            base_va: 0xdead_beef,
+            size: 999,
+            shader: 1,
+            start_slot: 7,
+        };
+        let res = fill_const_stage(&mut out, &mut dst, 0x1000_1800, &src, 1);
+        assert!(res.is_ok());
+        // The copy takes 12 bytes from offset 4 of the source.
+        assert_eq!(dst[..12], src_data[4..16]);
+        // The remaining bytes stay zero.
+        assert_eq!(dst[12..], [0u8; 4]);
+        assert_eq!(out.base_va, 0x1000_1800);
+        assert_eq!(out.size, 12);
+        assert_eq!(out.shader, 1);
+        assert_eq!(out.start_slot, 4);
+    }
+
+    /// `fill_const_stage` clamps `buffer_size` to 4096 and copies only the
+    /// clamped count. C: `lg1xx_state_map.c:813` to `:815`, it caps `n` at 4096
+    /// with `if (n > 4096) n = 4096`.
+    #[test]
+    fn fill_const_stage_clamps_the_copy_to_4096() {
+        let src_data = [0xab_u8; 5000];
+        let src = ConstSrc {
+            buffer: Some(&src_data),
+            user_buffer: None,
+            buffer_offset: 0,
+            buffer_size: 5000,
+        };
+        let mut dst = [0u8; 4096];
+        let mut out = PipeConst::default();
+        let res = fill_const_stage(&mut out, &mut dst, 0x1000_1800, &src, 0);
+        assert!(res.is_ok());
+        assert_eq!(out.size, 4096);
+        assert_eq!(dst, [0xab_u8; 4096]);
+    }
+
+    /// `fill_const_stage` falls back to `user_buffer` when `buffer` is `None`.
+    /// C: `lg1xx_state_map.c:809` `p = src->buffer ? src->buffer :
+    /// src->user_buffer`.
+    #[test]
+    fn fill_const_stage_falls_back_to_user_buffer() {
+        let user_data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let src = ConstSrc {
+            buffer: None,
+            user_buffer: Some(&user_data[..]),
+            buffer_offset: 2,
+            buffer_size: 4,
+        };
+        let mut dst = [0u8; 8];
+        let mut out = PipeConst::default();
+        let res = fill_const_stage(&mut out, &mut dst, 0x1000_1800, &src, 1);
+        assert!(res.is_ok());
+        assert_eq!(dst[..4], user_data[2..6]);
+        assert_eq!(out.size, 4);
+        assert_eq!(out.shader, 1);
+        assert_eq!(out.start_slot, 4);
+    }
+
+    /// `fill_const_stage` prefers `buffer` over `user_buffer` when both are
+    /// present. C: `lg1xx_state_map.c:809`, which takes `src->buffer` when it
+    /// is non-NULL and otherwise `src->user_buffer`.
+    #[test]
+    fn fill_const_stage_prefers_buffer_over_user_buffer() {
+        let buf_data = [1u8, 2, 3, 4];
+        let user_data = [5u8, 6, 7, 8];
+        let src = ConstSrc {
+            buffer: Some(&buf_data[..]),
+            user_buffer: Some(&user_data[..]),
+            buffer_offset: 0,
+            buffer_size: 4,
+        };
+        let mut dst = [0u8; 4];
+        let mut out = PipeConst::default();
+        let res = fill_const_stage(&mut out, &mut dst, 0x1000_1800, &src, 0);
+        assert!(res.is_ok());
+        // The buffer source wins, so the user_buffer bytes are not copied.
+        assert_eq!(dst, [1, 2, 3, 4]);
+        assert_eq!(out.size, 4);
+    }
+
+    /// `fill_const_stage` with `buffer_size = 0` copies zero bytes and still
+    /// writes the descriptor and returns 0. C: `lg1xx_state_map.c:813` to
+    /// `:822`, `n = 0` copies nothing through `memcpy` and the four `out->`
+    /// writes still run.
+    #[test]
+    fn fill_const_stage_with_zero_size_copies_nothing_and_writes_the_descriptor() {
+        let src_data = [0xcd_u8; 8];
+        let src = ConstSrc {
+            buffer: Some(&src_data),
+            user_buffer: None,
+            buffer_offset: 0,
+            buffer_size: 0,
+        };
+        let mut dst = [0u8; 8];
+        let mut out = PipeConst {
+            base_va: 0xdead_beef,
+            size: 999,
+            shader: 1,
+            start_slot: 7,
+        };
+        let res = fill_const_stage(&mut out, &mut dst, 0x1000_1800, &src, 1);
+        assert!(res.is_ok());
+        // No bytes are copied, so dst stays untouched.
+        assert_eq!(dst, [0u8; 8]);
+        assert_eq!(out.base_va, 0x1000_1800);
+        assert_eq!(out.size, 0);
+        assert_eq!(out.shader, 1);
+        assert_eq!(out.start_slot, 4);
+    }
+
+    /// `fill_const` forwards to `fill_const_stage` with `shader = 0` and
+    /// returns `NoSource` when neither source is present. C:
+    /// `lg1xx_state_map.c:826` forwards with `shader = 0`, the -1 return when
+    /// `!p`.
+    #[test]
+    fn fill_const_forwards_with_shader_zero_and_reports_no_source() {
+        let mut out = PipeConst {
+            base_va: 0xdead_beef,
+            size: 999,
+            shader: 1,
+            start_slot: 7,
+        };
+        let mut dst = [0u8; 4];
+        let no_src = ConstSrc {
+            buffer: None,
+            user_buffer: None,
+            buffer_offset: 0,
+            buffer_size: 4,
+        };
+        let res = fill_const(&mut out, &mut dst, 0x1000_1800, &no_src);
+        assert_eq!(res.unwrap_err(), FillConstError::NoSource);
+        // The C memsets `out` before the source check, so it stays zeroed.
+        assert_eq!(out, PipeConst::default());
+
+        let user_data = [9u8, 8, 7, 6];
+        let ok_src = ConstSrc {
+            buffer: None,
+            user_buffer: Some(&user_data[..]),
+            buffer_offset: 0,
+            buffer_size: 4,
+        };
+        let res = fill_const(&mut out, &mut dst, 0x1000_1800, &ok_src);
+        assert!(res.is_ok());
+        assert_eq!(dst, [9, 8, 7, 6]);
+        assert_eq!(out.base_va, 0x1000_1800);
+        assert_eq!(out.size, 4);
+        assert_eq!(out.shader, 0);
+        assert_eq!(out.start_slot, 4);
     }
 
     /// `apply_dsa` writes the depth control word only when `depth_enabled`, and
