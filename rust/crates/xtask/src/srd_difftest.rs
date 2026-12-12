@@ -37,7 +37,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use lg1xx_hw::pitch::SrdPitchGates;
-use lg1xx_hw::srd::{cb_srd, image_srd, image_srd_ex, sampler_srd, texbuf_srd, vbo_srd, zbuf_srd};
+use lg1xx_hw::srd::{
+    border_closed, cb_srd, dst_sel_closed, image_srd, image_srd_closed, image_srd_ex, sampler_srd,
+    sampler_srd_closed, texbuf_srd, vbo_srd, wrap_closed, zbuf_srd,
+};
 use lg1xx_hw::types::{PipeFbCbuf, PipeFbZbuf, PipeVbo};
 
 /// The C state map source directory, relative to the repository root.
@@ -190,6 +193,68 @@ enum Case {
         tiled: u32,
         gates: SrdPitchGates,
     },
+    /// The closed clamp remap, mirroring `lg1xx_state_map_wrap_closed`. A
+    /// single u32 in and out, the table lookup the closed sampler SRD uses.
+    WrapClosed {
+        pipe_wrap: u32,
+    },
+    /// The closed border colour packer, mirroring `lg1xx_state_map_border_closed`.
+    /// Four float channels in, one packed dword out.
+    BorderClosed {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    },
+    /// The closed `DST_SEL` swizzle packer, mirroring
+    /// `lg1xx_state_map_dst_sel_closed`. Four selector bytes in, one word out.
+    DstSelClosed {
+        sel_x: u32,
+        sel_y: u32,
+        sel_z: u32,
+        sel_w: u32,
+    },
+    /// The closed 8-dword image SRD, mirroring
+    /// `lg1xx_state_map_image_srd_closed`. The closed callers feed it from the
+    /// texture and sampler state, no environment gate.
+    ImageClosed {
+        base_va: u64,
+        width: u32,
+        height: u32,
+        pitch_el: u32,
+        dfmt: u32,
+        nfmt: u32,
+        closed_res11: u32,
+        closed_res12: u32,
+        closed_res0xbc: u32,
+        base_level_in: u32,
+        last_level_in: u32,
+        sel_x: u32,
+        sel_y: u32,
+        sel_z: u32,
+        sel_w: u32,
+        mtype: u32,
+    },
+    /// The closed 4-dword sampler SRD, mirroring
+    /// `lg1xx_state_map_sampler_srd_closed`. The closed callers feed it from
+    /// the sampler state, no environment gate.
+    SamplerClosed {
+        wrap_s: u32,
+        wrap_t: u32,
+        wrap_r: u32,
+        min_linear: u32,
+        mag_linear: u32,
+        mip_nonzero: u32,
+        max_anisotropy: u32,
+        depth_compare: u32,
+        min_lod: f32,
+        max_lod: f32,
+        lod_bias: f32,
+        border_r: f32,
+        border_g: f32,
+        border_b: f32,
+        border_a: f32,
+    },
 }
 
 impl Case {
@@ -203,10 +268,19 @@ impl Case {
             Case::Sampler { .. } => "sampler",
             Case::Image { .. } => "image",
             Case::ImageEx { .. } => "image_ex",
+            Case::WrapClosed { .. } => "wrap_closed",
+            Case::BorderClosed { .. } => "border_closed",
+            Case::DstSelClosed { .. } => "dst_sel_closed",
+            Case::ImageClosed { .. } => "image_closed",
+            Case::SamplerClosed { .. } => "sampler_closed",
         }
     }
 
     /// The encoded words from the Rust encoder, driven by this case's values.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match arm per C SRD encoder signature, twelve in total, so the function is long by construction"
+    )]
     fn rust_call(&self) -> Vec<u32> {
         match self {
             Case::Vbo { vbo, mask } => vbo_srd(vbo, *mask).to_vec(),
@@ -285,6 +359,84 @@ impl Case {
                 *gates,
             )
             .to_vec(),
+            Case::WrapClosed { pipe_wrap } => vec![wrap_closed(*pipe_wrap)],
+            Case::BorderClosed { r, g, b, a } => vec![border_closed(*r, *g, *b, *a)],
+            Case::DstSelClosed {
+                sel_x,
+                sel_y,
+                sel_z,
+                sel_w,
+            } => vec![dst_sel_closed(*sel_x, *sel_y, *sel_z, *sel_w)],
+            Case::ImageClosed {
+                base_va,
+                width,
+                height,
+                pitch_el,
+                dfmt,
+                nfmt,
+                closed_res11,
+                closed_res12,
+                closed_res0xbc,
+                base_level_in,
+                last_level_in,
+                sel_x,
+                sel_y,
+                sel_z,
+                sel_w,
+                mtype,
+            } => image_srd_closed(
+                *base_va,
+                *width,
+                *height,
+                *pitch_el,
+                *dfmt,
+                *nfmt,
+                *closed_res11,
+                *closed_res12,
+                *closed_res0xbc,
+                *base_level_in,
+                *last_level_in,
+                *sel_x,
+                *sel_y,
+                *sel_z,
+                *sel_w,
+                *mtype,
+            )
+            .to_vec(),
+            Case::SamplerClosed {
+                wrap_s,
+                wrap_t,
+                wrap_r,
+                min_linear,
+                mag_linear,
+                mip_nonzero,
+                max_anisotropy,
+                depth_compare,
+                min_lod,
+                max_lod,
+                lod_bias,
+                border_r,
+                border_g,
+                border_b,
+                border_a,
+            } => sampler_srd_closed(
+                *wrap_s,
+                *wrap_t,
+                *wrap_r,
+                *min_linear,
+                *mag_linear,
+                *mip_nonzero,
+                *max_anisotropy,
+                *depth_compare,
+                *min_lod,
+                *max_lod,
+                *lod_bias,
+                *border_r,
+                *border_g,
+                *border_b,
+                *border_a,
+            )
+            .to_vec(),
         }
     }
 
@@ -293,7 +445,7 @@ impl Case {
     /// side takes.
     #[expect(
         clippy::too_many_lines,
-        reason = "one match arm per C SRD encoder signature, seven in total, each with its own argument list and environment gates, so the function is long by construction"
+        reason = "one match arm per C SRD encoder signature, twelve in total, each with its own argument list, and the five that read environment gates also drive setenv, so the function is long by construction"
     )]
     fn c_call(&self, idx: usize) -> String {
         match self {
@@ -372,14 +524,14 @@ impl Case {
                 mip_filter_bits,
             } => format!(
                 "    {{ uint32_t out[4];\n     \
-                 lg1xx_state_map_sampler_srd({}, {}, {}, {}, f_from_bits(0x{:08x}u), \
-                 f_from_bits(0x{:08x}u), {}, out);\n     emit({idx}, 4, out); }}\n",
+                 lg1xx_state_map_sampler_srd({}, {}, {}, {}, {}, {}, {}, out);\n     \
+                 emit({idx}, 4, out); }}\n",
                 u32_arg(*wrap_s),
                 u32_arg(*wrap_t),
                 u32_arg(*wrap_r),
                 u32_arg(*filter),
-                min_lod.to_bits(),
-                max_lod.to_bits(),
+                f32_arg(*min_lod),
+                f32_arg(*max_lod),
                 u32_arg(*mip_filter_bits),
             ),
             Case::Image {
@@ -438,6 +590,106 @@ impl Case {
                     u32_arg(*tiled),
                 )
             }
+            Case::WrapClosed { pipe_wrap } => format!(
+                "    {{ uint32_t r = lg1xx_state_map_wrap_closed({});\n     \
+                 emit({idx}, 1, &r); }}\n",
+                u32_arg(*pipe_wrap),
+            ),
+            Case::BorderClosed { r, g, b, a } => format!(
+                "    {{ uint32_t r = lg1xx_state_map_border_closed({}, {}, {}, {});\n     \
+                 emit({idx}, 1, &r); }}\n",
+                f32_arg(*r),
+                f32_arg(*g),
+                f32_arg(*b),
+                f32_arg(*a),
+            ),
+            Case::DstSelClosed {
+                sel_x,
+                sel_y,
+                sel_z,
+                sel_w,
+            } => format!(
+                "    {{ uint32_t r = lg1xx_state_map_dst_sel_closed({}, {}, {}, {});\n     \
+                 emit({idx}, 1, &r); }}\n",
+                u32_arg(*sel_x),
+                u32_arg(*sel_y),
+                u32_arg(*sel_z),
+                u32_arg(*sel_w),
+            ),
+            Case::ImageClosed {
+                base_va,
+                width,
+                height,
+                pitch_el,
+                dfmt,
+                nfmt,
+                closed_res11,
+                closed_res12,
+                closed_res0xbc,
+                base_level_in,
+                last_level_in,
+                sel_x,
+                sel_y,
+                sel_z,
+                sel_w,
+                mtype,
+            } => format!(
+                "    {{ uint32_t out[8];\n     \
+                 lg1xx_state_map_image_srd_closed({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, out);\n     \
+                 emit({idx}, 8, out); }}\n",
+                u64_arg(*base_va),
+                u32_arg(*width),
+                u32_arg(*height),
+                u32_arg(*pitch_el),
+                u32_arg(*dfmt),
+                u32_arg(*nfmt),
+                u32_arg(*closed_res11),
+                u32_arg(*closed_res12),
+                u32_arg(*closed_res0xbc),
+                u32_arg(*base_level_in),
+                u32_arg(*last_level_in),
+                u32_arg(*sel_x),
+                u32_arg(*sel_y),
+                u32_arg(*sel_z),
+                u32_arg(*sel_w),
+                u32_arg(*mtype),
+            ),
+            Case::SamplerClosed {
+                wrap_s,
+                wrap_t,
+                wrap_r,
+                min_linear,
+                mag_linear,
+                mip_nonzero,
+                max_anisotropy,
+                depth_compare,
+                min_lod,
+                max_lod,
+                lod_bias,
+                border_r,
+                border_g,
+                border_b,
+                border_a,
+            } => format!(
+                "    {{ uint32_t out[4];\n     \
+                 lg1xx_state_map_sampler_srd_closed({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, out);\n     \
+                 emit({idx}, 4, out); }}\n",
+                u32_arg(*wrap_s),
+                u32_arg(*wrap_t),
+                u32_arg(*wrap_r),
+                u32_arg(*min_linear),
+                u32_arg(*mag_linear),
+                u32_arg(*mip_nonzero),
+                u32_arg(*max_anisotropy),
+                u32_arg(*depth_compare),
+                f32_arg(*min_lod),
+                f32_arg(*max_lod),
+                f32_arg(*lod_bias),
+                f32_arg(*border_r),
+                f32_arg(*border_g),
+                f32_arg(*border_b),
+                f32_arg(*border_a),
+            ),
         }
     }
 }
@@ -479,6 +731,13 @@ fn u64_arg(value: u64) -> String {
 /// A C `uint32_t` argument in decimal, the value the Rust side passes unchanged.
 fn u32_arg(value: u32) -> String {
     format!("{value}U")
+}
+
+/// A C `float` argument rendered from its bit pattern through the `f_from_bits`
+/// helper, so a NaN or infinity immediate survives the C compile unchanged and
+/// both sides compute the same float.
+fn f32_arg(value: f32) -> String {
+    format!("f_from_bits(0x{:08x}u)", value.to_bits())
 }
 
 /// A C struct definition with a designated initializer, `.name = value` pairs. The
@@ -807,6 +1066,183 @@ fn base_cases() -> Vec<Case> {
                 ..SrdPitchGates::default()
             },
         },
+        // The closed clamp table: pipe_wrap 0 wraps to idx 0xffffffff and
+        // returns 0, pipe_wrap 1 looks up the table, pipe_wrap 8 is out of range.
+        Case::WrapClosed { pipe_wrap: 0 },
+        Case::WrapClosed { pipe_wrap: 1 },
+        Case::WrapClosed { pipe_wrap: 8 },
+        // The closed border packer: all channels at or below 0, all at or above
+        // 1, and the mid-range float literal path.
+        Case::BorderClosed {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        },
+        Case::BorderClosed {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        },
+        Case::BorderClosed {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 0.5,
+        },
+        // The closed swizzle table: the two corpus-derived dst_sel values.
+        Case::DstSelClosed {
+            sel_x: 0,
+            sel_y: 1,
+            sel_z: 2,
+            sel_w: 3,
+        },
+        Case::DstSelClosed {
+            sel_x: 0,
+            sel_y: 0,
+            sel_z: 0,
+            sel_w: 5,
+        },
+        // The closed image SRD capture: 256x256 RGBA8, no mip chain, no MTYPE,
+        // the corpus path (closed_res0xbc 1) => {0x020d0000, 0x00a00001,
+        // 0x40400100, 0x90000fac, 0x00200001, 0, 0, 0}.
+        Case::ImageClosed {
+            base_va: 0x0001_020d_0000,
+            width: 256,
+            height: 256,
+            pitch_el: 256,
+            dfmt: 0x0a,
+            nfmt: 0,
+            closed_res11: 0,
+            closed_res12: 0,
+            closed_res0xbc: 1,
+            base_level_in: 0,
+            last_level_in: 0,
+            sel_x: 0,
+            sel_y: 1,
+            sel_z: 2,
+            sel_w: 3,
+            mtype: 0,
+        },
+        // The closed image SRD mip chain and MTYPE 2: word3 bit25 and word1
+        // bit31 set, the tiled layout the closed caller produces.
+        Case::ImageClosed {
+            base_va: 0x0001_020d_0000,
+            width: 256,
+            height: 256,
+            pitch_el: 256,
+            dfmt: 0x0a,
+            nfmt: 0,
+            closed_res11: 1,
+            closed_res12: 0,
+            closed_res0xbc: 1,
+            base_level_in: 0,
+            last_level_in: 0,
+            sel_x: 0,
+            sel_y: 1,
+            sel_z: 2,
+            sel_w: 3,
+            mtype: 2,
+        },
+        // The closed image SRD closed_res12 above 1: LAST_LEVEL derives from
+        // floor(log2((res12 & 0xff) | 1)), res12 4 gives LAST_LEVEL 2.
+        Case::ImageClosed {
+            base_va: 0x0001_020d_0000,
+            width: 256,
+            height: 256,
+            pitch_el: 256,
+            dfmt: 0x0a,
+            nfmt: 0,
+            closed_res11: 0,
+            closed_res12: 4,
+            closed_res0xbc: 1,
+            base_level_in: 0,
+            last_level_in: 0,
+            sel_x: 0,
+            sel_y: 1,
+            sel_z: 2,
+            sel_w: 3,
+            mtype: 0,
+        },
+        // The closed image SRD closed_res0xbc 2: word1 zeroed entirely, dropping
+        // DATA_FORMAT and NUM_FORMAT with it.
+        Case::ImageClosed {
+            base_va: 0x0001_020d_0000,
+            width: 256,
+            height: 256,
+            pitch_el: 256,
+            dfmt: 0x0a,
+            nfmt: 0,
+            closed_res11: 0,
+            closed_res12: 0,
+            closed_res0xbc: 2,
+            base_level_in: 0,
+            last_level_in: 0,
+            sel_x: 0,
+            sel_y: 1,
+            sel_z: 2,
+            sel_w: 3,
+            mtype: 0,
+        },
+        // The closed sampler SRD capture: point, clamp_to_edge, max_lod 15,
+        // zero border => {0x00000012, 0x00f00000, 0x20000000, 0x00000000}.
+        Case::SamplerClosed {
+            wrap_s: 2,
+            wrap_t: 2,
+            wrap_r: 0,
+            min_linear: 0,
+            mag_linear: 0,
+            mip_nonzero: 0,
+            max_anisotropy: 1,
+            depth_compare: 0,
+            min_lod: 0.0,
+            max_lod: 15.0,
+            lod_bias: 0.0,
+            border_r: 0.0,
+            border_g: 0.0,
+            border_b: 0.0,
+            border_a: 0.0,
+        },
+        // The closed sampler SRD rich case: wrap table, linear and anisotropy
+        // filter bits, mip bit, depth compare, LOD truncation arms and border.
+        Case::SamplerClosed {
+            wrap_s: 1,
+            wrap_t: 1,
+            wrap_r: 1,
+            min_linear: 1,
+            mag_linear: 1,
+            mip_nonzero: 1,
+            max_anisotropy: 2,
+            depth_compare: 3,
+            min_lod: 1.0,
+            max_lod: 2.0,
+            lod_bias: -1.0,
+            border_r: 0.5,
+            border_g: 0.5,
+            border_b: 0.5,
+            border_a: 0.5,
+        },
+        // The closed sampler SRD NaN lod_bias: the C indefinite result and the
+        // Rust saturating result must agree after the & mask, on the hosts the
+        // harness runs on.
+        Case::SamplerClosed {
+            wrap_s: 0,
+            wrap_t: 0,
+            wrap_r: 0,
+            min_linear: 0,
+            mag_linear: 0,
+            mip_nonzero: 0,
+            max_anisotropy: 1,
+            depth_compare: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            lod_bias: f32::NAN,
+            border_r: 0.0,
+            border_g: 0.0,
+            border_b: 0.0,
+            border_a: 0.0,
+        },
     ]
 }
 
@@ -845,9 +1281,13 @@ fn rand_u32(rng: &mut Rng, bound: u64) -> u32 {
     u32::try_from(rng.below(bound)).unwrap_or(u32::MAX)
 }
 
-/// One random case across the seven SRD families.
+/// One random case across the twelve SRD families.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match arm per SRD family, twelve in total, so the function is long by construction"
+)]
 fn random_case(rng: &mut Rng) -> Case {
-    match rng.below(7) {
+    match rng.below(12) {
         0 => Case::Vbo {
             vbo: PipeVbo {
                 base_va: rng.next_u64(),
@@ -907,7 +1347,7 @@ fn random_case(rng: &mut Rng) -> Case {
                 pad_256: rng.below(2) == 0,
             },
         },
-        _ => Case::ImageEx {
+        6 => Case::ImageEx {
             base_va: rng.next_u64(),
             width: rand_u32(rng, 0x0002_0000),
             height: rand_u32(rng, 0x0002_0000),
@@ -925,6 +1365,56 @@ fn random_case(rng: &mut Rng) -> Case {
                 srd_pitch_align: rng.below(2) == 0,
                 pad_256: rng.below(2) == 0,
             },
+        },
+        7 => Case::WrapClosed {
+            pipe_wrap: rand_u32(rng, u64::from(u32::MAX) + 1),
+        },
+        8 => Case::BorderClosed {
+            r: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            g: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            b: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            a: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+        },
+        9 => Case::DstSelClosed {
+            sel_x: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_y: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_z: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_w: rand_u32(rng, u64::from(u32::MAX) + 1),
+        },
+        10 => Case::ImageClosed {
+            base_va: rng.next_u64(),
+            width: rand_u32(rng, 0x0002_0000),
+            height: rand_u32(rng, 0x0002_0000),
+            pitch_el: rand_u32(rng, u64::from(u32::MAX) + 1),
+            dfmt: rand_u32(rng, u64::from(u32::MAX) + 1),
+            nfmt: rand_u32(rng, u64::from(u32::MAX) + 1),
+            closed_res11: rand_u32(rng, u64::from(u32::MAX) + 1),
+            closed_res12: rand_u32(rng, u64::from(u32::MAX) + 1),
+            closed_res0xbc: rand_u32(rng, u64::from(u32::MAX) + 1),
+            base_level_in: rand_u32(rng, u64::from(u32::MAX) + 1),
+            last_level_in: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_x: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_y: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_z: rand_u32(rng, u64::from(u32::MAX) + 1),
+            sel_w: rand_u32(rng, u64::from(u32::MAX) + 1),
+            mtype: rand_u32(rng, u64::from(u32::MAX) + 1),
+        },
+        _ => Case::SamplerClosed {
+            wrap_s: rand_u32(rng, u64::from(u32::MAX) + 1),
+            wrap_t: rand_u32(rng, u64::from(u32::MAX) + 1),
+            wrap_r: rand_u32(rng, u64::from(u32::MAX) + 1),
+            min_linear: rand_u32(rng, u64::from(u32::MAX) + 1),
+            mag_linear: rand_u32(rng, u64::from(u32::MAX) + 1),
+            mip_nonzero: rand_u32(rng, u64::from(u32::MAX) + 1),
+            max_anisotropy: rand_u32(rng, u64::from(u32::MAX) + 1),
+            depth_compare: rand_u32(rng, u64::from(u32::MAX) + 1),
+            min_lod: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            max_lod: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            lod_bias: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            border_r: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            border_g: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            border_b: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
+            border_a: f32::from_bits(rand_u32(rng, u64::from(u32::MAX) + 1)),
         },
     }
 }
@@ -1082,7 +1572,10 @@ fn build_and_run(
     let state_map_dir = paths.repo.join(STATE_MAP_DIR);
     let state_map_c = state_map_dir.join("lg1xx_state_map.c");
     let compile = Command::new(crate::HOST_CC)
-        .args(["-std=c11", "-DNDEBUG"])
+        // -ffp-contract=off pins the C side to separate fmul and fadd like the
+        // closed binary (asm 0x177f14 fmul, 0x177f18 fadd), so the two cannot
+        // fuse into an FMA on a host that has one.
+        .args(["-std=c11", "-DNDEBUG", "-ffp-contract=off"])
         .arg("-I")
         .arg(&state_map_dir)
         .arg("-I")
@@ -1230,14 +1723,14 @@ mod tests {
 
     #[test]
     fn each_case_set_covers_every_family() {
-        // base_cases alone reaches all 7 families, so a union test would pass even
+        // base_cases alone reaches all 12 families, so a union test would pass even
         // if random_cases regressed to nothing. Assert each set on its own so every
         // one is load-bearing.
         for cases in [base_cases(), random_cases()] {
             let mut families: Vec<&str> = cases.iter().map(Case::family).collect();
             families.sort_unstable();
             families.dedup();
-            assert_eq!(families.len(), 7, "a case set does not reach all families");
+            assert_eq!(families.len(), 12, "a case set does not reach all families");
         }
     }
 }
