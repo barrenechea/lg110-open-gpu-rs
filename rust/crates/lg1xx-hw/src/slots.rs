@@ -402,6 +402,65 @@ pub const ARENA_DESC_OFF_F_X11: u32 = 0x3400;
 pub const ARENA_DESC_OFF_S45: u32 = 0x2880;
 
 // ---------------------------------------------------------------------------
+// The DRAW#1 fixed inline values, the byte-verified clear-rect constants the
+// draw1 builder writes to the slots named in each doc. C: `lg1xx_state.h:303`
+// to `:337`.
+// ---------------------------------------------------------------------------
+
+/// The DRAW#1 initiator, slot 0, the RECTLIST fullscreen rect with inline
+/// varying. C: `lg1xx_state.h:303` `LG1XX_DRAW1_INITIATOR`.
+pub const DRAW1_INITIATOR: u32 = 0x4101_0f00;
+
+/// The DRAW#1 inline CB surface base, slot 20, the unmapped clear surface with
+/// size 1. C: `lg1xx_state.h:304` `LG1XX_DRAW1_CLEAR_SURFACE`.
+pub const DRAW1_CLEAR_SURFACE: u32 = 0x00c0_1001;
+
+/// The DRAW#1 inline CB size, slot 39, one byte. C: `lg1xx_state.h:305`
+/// `LG1XX_DRAW1_CLEAR_SIZE`.
+pub const DRAW1_CLEAR_SIZE: u32 = 0x0000_0001;
+
+/// The DRAW#1 VS event head, slot 68, the I-cache-flush header. C:
+/// `lg1xx_state.h:309` `LG1XX_DRAW1_EVENT1_HEAD`.
+pub const DRAW1_EVENT1_HEAD: u32 = 0x0000_0810;
+
+/// The DRAW#1 VS event parameter, slot 69. C: `lg1xx_state.h:310`
+/// `LG1XX_DRAW1_EVENT1_PARAM`.
+pub const DRAW1_EVENT1_PARAM: u32 = 0x008c_0401;
+
+/// The DRAW#1 FS event parameter, slot 93. C: `lg1xx_state.h:311`
+/// `LG1XX_DRAW1_EVENT2_PARAM`.
+pub const DRAW1_EVENT2_PARAM: u32 = 0x0034_0202;
+
+/// The DRAW#1 position helper slot 80, the zero x. C: `lg1xx_state.h:324`
+/// `LG1XX_DRAW1_POS_S4_VALUE`.
+pub const DRAW1_POS_S4_VALUE: u32 = 0x0000_0000;
+
+/// The DRAW#1 packed clear-rect size, slot 81, the closed 256x256 default. C:
+/// `lg1xx_state.h:325` `LG1XX_DRAW1_POS_S5_VALUE`.
+pub const DRAW1_POS_S5_VALUE: u32 = 0x0100_0100;
+
+/// The DRAW#1 position helper slot 82, the w of 1.0. C: `lg1xx_state.h:326`
+/// `LG1XX_DRAW1_POS_S6_VALUE`.
+pub const DRAW1_POS_S6_VALUE: u32 = 0x3f80_0000;
+
+/// The DRAW#1 degenerate clip slot 87, plus infinity. C: `lg1xx_state.h:327`
+/// `LG1XX_DRAW1_INLINE_S11_VALUE`.
+pub const DRAW1_INLINE_S11_VALUE: u32 = 0x7f80_0000;
+
+/// The DRAW#1 misc slot 38 default, the closed 256-height stride. C:
+/// `lg1xx_state.h:334` `LG1XX_DRAW1_MISC38_VALUE`.
+pub const DRAW1_MISC38_VALUE: u32 = 0x0100_0000;
+
+/// The DRAW#1 misc slot 40, the CB blend control with the colour write mask
+/// fully open, blend off, not a width encoding. C: `lg1xx_state.h:335`
+/// `LG1XX_DRAW1_MISC40_VALUE`.
+pub const DRAW1_MISC40_VALUE: u32 = 0x7800_0000;
+
+/// The DRAW#1 packed CB surface size, slot 49, the closed 256x256 default. C:
+/// `lg1xx_state.h:337` `LG1XX_DRAW1_MISC49_VALUE`.
+pub const DRAW1_MISC49_VALUE: u32 = 0x0100_0100;
+
+// ---------------------------------------------------------------------------
 // Gallium enum values the C header reproduces standalone, plus the slot 20,
 // 34 and 40 field bits. C: `lg1xx_state_map.h:94` to `:148` and
 // `lg1xx_state.h:180` to `:246`.
@@ -799,5 +858,25 @@ mod tests {
         assert_eq!(gspkt(GSPKT_DRAW, 129), 0x0081_0089);
         assert_eq!(gspkt(GSPKT_EVENT, 1), 0x0001_0088);
         assert_eq!(gspkt(GSPKT_NOP, 0), 0x0000_0080);
+    }
+
+    /// The DRAW#1 fixed inline values must match the C macros, so a
+    /// transcription error fails here at the definition site. C:
+    /// `lg1xx_state.h:303` to `:337`.
+    #[test]
+    fn draw1_value_constants_match_the_c_macros() {
+        assert_eq!(DRAW1_INITIATOR, 0x4101_0f00);
+        assert_eq!(DRAW1_CLEAR_SURFACE, 0x00c0_1001);
+        assert_eq!(DRAW1_CLEAR_SIZE, 0x0000_0001);
+        assert_eq!(DRAW1_EVENT1_HEAD, 0x0000_0810);
+        assert_eq!(DRAW1_EVENT1_PARAM, 0x008c_0401);
+        assert_eq!(DRAW1_EVENT2_PARAM, 0x0034_0202);
+        assert_eq!(DRAW1_POS_S4_VALUE, 0x0000_0000);
+        assert_eq!(DRAW1_POS_S5_VALUE, 0x0100_0100);
+        assert_eq!(DRAW1_POS_S6_VALUE, 0x3f80_0000);
+        assert_eq!(DRAW1_INLINE_S11_VALUE, 0x7f80_0000);
+        assert_eq!(DRAW1_MISC38_VALUE, 0x0100_0000);
+        assert_eq!(DRAW1_MISC40_VALUE, 0x7800_0000);
+        assert_eq!(DRAW1_MISC49_VALUE, 0x0100_0100);
     }
 }

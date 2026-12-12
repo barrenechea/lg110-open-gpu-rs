@@ -14,6 +14,11 @@
 use crate::pitch::{SrdPitchGates, closed_pitch_el_arg, image_srd_pitch};
 use crate::types::{PipeFbCbuf, PipeFbZbuf, PipeVbo};
 
+/// The on-screen CB format code, the BGRA8 channel order of the window
+/// surface and the DRAW#1 clear default. C: `lg1xx_state_map.h:163`
+/// `LG1XX_CB_SRD_FORMAT_BGRA8 0x00c60000u`.
+pub const CB_SRD_FORMAT_BGRA8: u32 = 0x00c6_0000;
+
 /// The offscreen CB format code, the channel order switched for an FBO
 /// attachment. C: `lg1xx_state_map.h:164` `LG1XX_CB_SRD_FORMAT_OFFSCREEN
 /// 0x00e40000u`.
@@ -634,6 +639,7 @@ mod tests {
     /// The SRD constants reproduce the C macro values.
     #[test]
     fn srd_constants_match_the_c_macros() {
+        assert_eq!(CB_SRD_FORMAT_BGRA8, 0x00c6_0000);
         assert_eq!(CB_SRD_FORMAT_OFFSCREEN, 0x00e4_0000);
         assert_eq!(CB_SRD_BASEHI_MASK, 0x0000_ffff);
         assert_eq!(ZBUF_SRD_BASEHI_MASK, 0x0000_ffff);

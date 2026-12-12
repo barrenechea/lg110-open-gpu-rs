@@ -24,26 +24,34 @@ use crate::slots::{
     ARENA_DESC_OFF_F_HL, ARENA_DESC_OFF_F_X11, ARENA_DESC_OFF_S45, BLEND_ADD,
     BLENDFACTOR_INV_SRC_ALPHA, BLENDFACTOR_ONE, BLENDFACTOR_SRC_ALPHA, BLENDFACTOR_ZERO,
     CB_BASE_VA, CB_PITCH_FORMAT, CB_SIZE, COLORMASK_A, COLORMASK_B, COLORMASK_G, COLORMASK_R,
-    DB_CTRL_Z_ENABLE, DB_CTRL_Z_WRITE, DRAW_PKG_DWORDS, FACE_BACK, FACE_FRONT, FACE_NONE,
-    GSPKT_DRAW, GSPKT_EVENT, GSPKT_NOP, IB_DWORDS, INITIATOR_1ATTR_VARYING, INITIATOR_2ATTR,
-    INITIATOR_BIT30, INITIATOR_IA_BIT22, INITIATOR_PRIM_SHIFT, MAP_X11, PRIM_TRIANGLES,
-    SLOT_CB_BASE_HI, SLOT_CB_BASE_LO, SLOT_CB_BLEND_ALT32, SLOT_CB_BLEND_CTRL, SLOT_CB_SIZE,
-    SLOT_CB_SLICE, SLOT_CB_SRD_HI, SLOT_CB_SRD_LO, SLOT_CLEAR_A, SLOT_CLEAR_B, SLOT_CLEAR_G,
-    SLOT_CLEAR_R, SLOT_DB_CONTROL, SLOT_DB_DEPTH_VA_HI, SLOT_DB_DEPTH_VA_LO, SLOT_DESC_A_LO,
-    SLOT_DESC_B_LO, SLOT_DESC_BASE_LO, SLOT_DESC_C_LO, SLOT_DESC_D_LO, SLOT_DESC_E_LO,
-    SLOT_DESC_F_LO, SLOT_DESC_S45_LO, SLOT_DRAW1_CLEAR_A, SLOT_EVENT1_HEAD, SLOT_EVENT1_PARAM,
-    SLOT_EVENT1_VA_LO, SLOT_EVENT1_VALUE, SLOT_EVENT2_EXTRA, SLOT_EVENT2_HEAD, SLOT_EVENT2_PARAM,
-    SLOT_EVENT2_VA_LO, SLOT_EVENT2_VALUE, SLOT_GUARDBAND, SLOT_INITIATOR, SLOT_MISC24, SLOT_MISC25,
-    SLOT_MISC31, SLOT_MISC38, SLOT_MISC49, SLOT_RAST_CULL_BITS, SLOT_VERTEX_COUNT, SLOT_VIEWPORT,
-    SLOT_VIEWPORT_0, SLOT20_CULL_BACK, SLOT20_CULL_FRONT, SLOT40_BLEND_ALL, SLOT40_BLEND_ENABLE,
-    SLOT40_COMB_ADD, SLOT40_COMB_MASK, SLOT40_FACTOR_MASK, SLOT40_FACTOR_ONE,
-    SLOT40_FACTOR_ONE_MINUS_BIT, SLOT40_FACTOR_SRC_ALPHA, SLOT40_FACTOR_ZERO, SLOT40_MASK_A,
-    SLOT40_MASK_ALL, SLOT40_MASK_B, SLOT40_MASK_G, SLOT40_MASK_R, STATE_SLOTS, gspkt,
+    DB_CTRL_Z_ENABLE, DB_CTRL_Z_WRITE, DRAW_PKG_DWORDS, DRAW1_CLEAR_SIZE, DRAW1_CLEAR_SURFACE,
+    DRAW1_EVENT1_HEAD, DRAW1_EVENT1_PARAM, DRAW1_EVENT2_PARAM, DRAW1_INITIATOR,
+    DRAW1_INLINE_S11_VALUE, DRAW1_MISC38_VALUE, DRAW1_MISC40_VALUE, DRAW1_MISC49_VALUE,
+    DRAW1_POS_S4_VALUE, DRAW1_POS_S5_VALUE, DRAW1_POS_S6_VALUE, FACE_BACK, FACE_FRONT, FACE_NONE,
+    GSPKT_DRAW, GSPKT_EVENT, GSPKT_NOP, IB_DWORDS, IB_DWORDS_DUAL, INITIATOR_1ATTR_VARYING,
+    INITIATOR_2ATTR, INITIATOR_BIT30, INITIATOR_IA_BIT22, INITIATOR_PRIM_SHIFT, MAP_X11,
+    PRIM_TRIANGLES, SLOT_CB_BASE_HI, SLOT_CB_BASE_LO, SLOT_CB_BLEND_ALT32, SLOT_CB_BLEND_CTRL,
+    SLOT_CB_SIZE, SLOT_CB_SLICE, SLOT_CB_SRD_HI, SLOT_CB_SRD_LO, SLOT_CLEAR_A, SLOT_CLEAR_B,
+    SLOT_CLEAR_G, SLOT_CLEAR_R, SLOT_DB_CONTROL, SLOT_DB_DEPTH_VA_HI, SLOT_DB_DEPTH_VA_LO,
+    SLOT_DESC_A_LO, SLOT_DESC_B_LO, SLOT_DESC_BASE_LO, SLOT_DESC_C_LO, SLOT_DESC_D_LO,
+    SLOT_DESC_E_LO, SLOT_DESC_F_LO, SLOT_DESC_S45_LO, SLOT_DRAW1_CLEAR_A, SLOT_DRAW1_CLEAR_B,
+    SLOT_DRAW1_CLEAR_G, SLOT_DRAW1_CLEAR_R, SLOT_DRAW1_INLINE_S11, SLOT_DRAW1_MISC38,
+    SLOT_DRAW1_MISC40, SLOT_DRAW1_MISC49, SLOT_DRAW1_POS_S4, SLOT_DRAW1_POS_S5, SLOT_DRAW1_POS_S6,
+    SLOT_DRAWCTRL, SLOT_EVENT1_HEAD, SLOT_EVENT1_PARAM, SLOT_EVENT1_VA_LO, SLOT_EVENT1_VALUE,
+    SLOT_EVENT2_EXTRA, SLOT_EVENT2_HEAD, SLOT_EVENT2_PARAM, SLOT_EVENT2_VA_LO, SLOT_EVENT2_VALUE,
+    SLOT_FLOAT27, SLOT_FLOAT30, SLOT_FLOAT31, SLOT_GUARDBAND, SLOT_INITIATOR, SLOT_MISC24,
+    SLOT_MISC25, SLOT_MISC31, SLOT_MISC38, SLOT_MISC40, SLOT_MISC49, SLOT_RAST_CULL_BITS,
+    SLOT_VERTEX_COUNT, SLOT_VIEWPORT, SLOT_VIEWPORT_0, SLOT20_CULL_BACK, SLOT20_CULL_FRONT,
+    SLOT40_BLEND_ALL, SLOT40_BLEND_ENABLE, SLOT40_COMB_ADD, SLOT40_COMB_MASK, SLOT40_FACTOR_MASK,
+    SLOT40_FACTOR_ONE, SLOT40_FACTOR_ONE_MINUS_BIT, SLOT40_FACTOR_SRC_ALPHA, SLOT40_FACTOR_ZERO,
+    SLOT40_MASK_A, SLOT40_MASK_ALL, SLOT40_MASK_B, SLOT40_MASK_G, SLOT40_MASK_R, STATE_SLOTS,
+    gspkt,
 };
-use crate::srd::{cb_srd, zbuf_srd};
+use crate::srd::{CB_SRD_FORMAT_BGRA8, cb_srd, zbuf_srd};
 use crate::types::{
-    ConstSrc, DrawState, MAX_FS_INPUTS, MAX_RT, MapInput, PipeBlend, PipeClear, PipeConst,
-    PipeDepthStencil, PipeFbCbuf, PipeFbZbuf, PipeRasterizer, PipeRtBlend, PipeViewport,
+    ConstSrc, Draw1Params, Draw2TexParams, DrawState, MAX_FS_INPUTS, MAX_RT, MapInput, PipeBlend,
+    PipeClear, PipeConst, PipeDepthStencil, PipeFbCbuf, PipeFbZbuf, PipeRasterizer, PipeRtBlend,
+    PipeViewport,
 };
 
 /// float bits to u32, bit-preserving, for the viewport and guardband floats.
@@ -551,6 +559,419 @@ pub fn emit_ib(s: &DrawState, out: &mut [u32], max_dw: usize) -> usize {
         *slot = gspkt(GSPKT_NOP, 0);
     }
     IB_DWORDS
+}
+
+/// The C `lg1xx_draw1_defaults` static, the DRAW#1 clear colour 0.2, 0.4, 0.6
+/// and 1.0 with every other field zero, matching the C static initialisation
+/// that sets only the four clear fields. C: `lg1xx_state.c:254`
+/// `lg1xx_draw1_defaults`. The C float literals 0.2f, 0.4f, 0.6f and 1.0f
+/// match the Rust f32 values bit for bit.
+fn draw1_defaults() -> Draw1Params {
+    Draw1Params {
+        clear_r: 0.2f32,
+        clear_g: 0.4f32,
+        clear_b: 0.6f32,
+        clear_a: 1.0f32,
+        ..Draw1Params::default()
+    }
+}
+
+/// Build the DRAW#1 clear-state block. C: `lg1xx_state.c:259`
+/// `lg1xx_draw_state_build_draw1`. The C reads its environment gates with
+/// `getenv`, which a `no_std` crate cannot do, so `cb_gates` carries the gates
+/// this builder shares with `cb_surface` (`pitch_unify`, `pitch_min64`,
+/// `pack_wh_legacy`, `cb_geom_hw49`, `pad_256` and `rb_swap_fix`, one owner
+/// each per the 14d-iv gate design) and `clear_dbctrl` carries the one gate
+/// `cb_surface` does not read, the C `LG1XX_CLEAR_DBCTRL` read at `:281`,
+/// following the `apply_clear` `clear_ia_bit22` precedent. The body mirrors
+/// the C block for block in the C order: the memset, the draw control, the
+/// clear DB control gate, the clear raster target, the scissor clear, the
+/// fixed floats, the misc slot 38/40/49 chain, the VS and FS event blocks, the
+/// inline varying, the guardband, the resolved VAs and the arena descriptors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "faithful port of the 183-line C build_draw1, one block-for-block state map; splitting would break the C order the citations follow"
+)]
+pub fn build_draw1(
+    s: &mut DrawState,
+    p: &Draw1Params,
+    cb_gates: CbSurfaceGates,
+    clear_dbctrl: bool,
+) {
+    // DRAW#1 has no arena or VBO descriptor defaults to start from, so clear
+    // the block rather than draw_state_init's DRAW#2 defaults. C: `:268`.
+    s.slots = [0u32; STATE_SLOTS];
+
+    // Draw control: RECTLIST fullscreen rect plus inline varying. C: `:270`.
+    s.slots[SLOT_INITIATOR] = DRAW1_INITIATOR;
+    s.slots[SLOT_VERTEX_COUNT] = 3;
+    s.slots[SLOT_DRAWCTRL] = 0x0000_0001;
+
+    // GOV-0166/A, the clear DB control gate, default off. The closed clear DRAW
+    // emits slot34 0x1f = Z_ENABLE | Z_WRITE | ZFUNC(7 = PIPE_FUNC_ALWAYS). C:
+    // `:281`.
+    if clear_dbctrl {
+        // LG1XX_DB_CTRL_ZFUNC(7), `lg1xx_state.h:246`, the 3-bit depth func
+        // field. The C macro's `& 0x7` mask is a no-op for ALWAYS, so the port
+        // shifts 7 directly.
+        s.slots[SLOT_DB_CONTROL] = DB_CTRL_Z_ENABLE | DB_CTRL_Z_WRITE | (7u32 << 2);
+    }
+
+    // Clear raster target: unmapped inline surface, size = 1. C: `:286`.
+    s.slots[SLOT_CB_BASE_LO] = DRAW1_CLEAR_SURFACE;
+    s.slots[SLOT_CB_SIZE] = DRAW1_CLEAR_SIZE;
+
+    // T-SCISSOR-CLEAR, honour a sub-rect clear with the hardware scissor. The
+    // rect is clamped to 0x4000 and slot20 bit10 gates consumption. C: `:298`.
+    if p.scissor_enable != 0 {
+        let mnx = u32::from(p.scissor_min_x).min(0x4000);
+        let mxx = u32::from(p.scissor_max_x).min(0x4000);
+        let mny = u32::from(p.scissor_min_y).min(0x4000);
+        let mxy = u32::from(p.scissor_max_y).min(0x4000);
+        s.slots[SLOT_CB_BASE_HI] |= mnx | (mxx << 16);
+        s.slots[SLOT_CB_SLICE] |= mny | (mxy << 16);
+        s.slots[SLOT_RAST_CULL_BITS] |= 1u32 << 10;
+    }
+
+    // Fixed floats. C: `:308`.
+    s.slots[SLOT_FLOAT27] = 0x3f80_0000;
+    s.slots[SLOT_FLOAT30] = 0x3f80_0000;
+    s.slots[SLOT_FLOAT31] = 0x8000_0000;
+
+    // Misc slot 38, the stride chain. T-SLOT38-DRAW1, T-PACK-HW-WH and
+    // T-PITCH-UNIFY each rewrite it in turn, the last writer winning. C: `:317`.
+    s.slots[SLOT_DRAW1_MISC38] = if p.cb_height != 0 {
+        (p.cb_height & 0xffff) << 16
+    } else {
+        DRAW1_MISC38_VALUE
+    };
+    // T-SLOT38-DRAW1, the pad-256 arm. C: `:322`.
+    if cb_gates.pad_256 && p.cb_width != 0 {
+        s.slots[SLOT_DRAW1_MISC38] = ((p.cb_width.wrapping_add(255) & !255u32) & 0xffff) << 16;
+    }
+    // T-PACK-HW-WH, the slot38 stride arm. C: `:329`.
+    if !cb_gates.pack_wh_legacy && p.cb_width != 0 {
+        let mut pel = p.cb_width;
+        if cb_gates.pad_256 {
+            pel = (p.cb_width.wrapping_add(255)) & !255u32;
+        }
+        s.slots[SLOT_DRAW1_MISC38] = (pel & 0xffff) << 16;
+    }
+    // T-PITCH-UNIFY, the slot38 pitch-unify arm. C: `:338`.
+    if cb_gates.pitch_unify && p.cb_width != 0 {
+        s.slots[SLOT_DRAW1_MISC38] =
+            (pitch_uni_el(p.cb_width, p.cb_pitch, cb_gates.pitch_min64) & 0xffff) << 16;
+    }
+    s.slots[SLOT_DRAW1_MISC40] = DRAW1_MISC40_VALUE;
+    // MISC49 = packed 16:16 CB surface size, the clear extent bound. C: `:353`.
+    s.slots[SLOT_DRAW1_MISC49] = if p.cb_width != 0 && p.cb_height != 0 {
+        pack_wh(
+            p.cb_width,
+            p.cb_height,
+            cb_gates.pack_wh_legacy,
+            cb_gates.cb_geom_hw49,
+        )
+    } else {
+        DRAW1_MISC49_VALUE
+    };
+
+    // VS program block (event1): I-cache-flush head. C: `:357`.
+    s.slots[SLOT_EVENT1_HEAD] = DRAW1_EVENT1_HEAD;
+    s.slots[SLOT_EVENT1_PARAM] = DRAW1_EVENT1_PARAM;
+    s.slots[SLOT_EVENT1_VALUE] = 0x5a5a_5000;
+
+    // Inline varying = fullscreen-rect position helpers plus the clear colour.
+    // C: `:366`.
+    s.slots[SLOT_DRAW1_POS_S4] = DRAW1_POS_S4_VALUE;
+    s.slots[SLOT_DRAW1_POS_S5] = if p.cb_width != 0 && p.cb_height != 0 {
+        pack_wh(
+            p.cb_width,
+            p.cb_height,
+            cb_gates.pack_wh_legacy,
+            cb_gates.cb_geom_hw49,
+        )
+    } else {
+        DRAW1_POS_S5_VALUE
+    };
+    s.slots[SLOT_DRAW1_POS_S6] = DRAW1_POS_S6_VALUE;
+    s.slots[SLOT_DRAW1_CLEAR_R] = f32_bits(p.clear_r);
+    s.slots[SLOT_DRAW1_CLEAR_G] = f32_bits(p.clear_g);
+    s.slots[SLOT_DRAW1_CLEAR_B] = f32_bits(p.clear_b);
+    s.slots[SLOT_DRAW1_CLEAR_A] = f32_bits(p.clear_a);
+    s.slots[SLOT_DRAW1_INLINE_S11] = DRAW1_INLINE_S11_VALUE;
+
+    // FS program block (event2). C: `:381`.
+    s.slots[SLOT_EVENT2_HEAD] = 0x0000_1810;
+    s.slots[SLOT_EVENT2_PARAM] = DRAW1_EVENT2_PARAM;
+    s.slots[SLOT_EVENT2_EXTRA] = 0x0001_0001;
+    s.slots[SLOT_EVENT2_VALUE] = 0x5a5a_5000;
+
+    // Viewport 0 plus the degenerate guardband, the clear rect driven by the
+    // inline VS position. C: `:389`.
+    s.slots[SLOT_GUARDBAND] = 0xffc0_0000;
+    s.slots[SLOT_GUARDBAND + 1] = 0xffc0_0000;
+    s.slots[SLOT_GUARDBAND + 2] = 0x7f80_0000;
+    s.slots[SLOT_GUARDBAND + 3] = 0x7f80_0000;
+    s.slots[SLOT_GUARDBAND + 4] = 0x3f80_0000;
+    s.slots[SLOT_GUARDBAND + 5] = 0x3f80_0000;
+    s.slots[SLOT_GUARDBAND + 6] = 0x0000_0000;
+    s.slots[SLOT_GUARDBAND + 7] = 0x3f80_0000;
+
+    // Resolved VAs. The CB render-surface SRD reuses the DRAW#2 encoder. C:
+    // `:402`.
+    if p.cb_va != 0 {
+        let cb = PipeFbCbuf {
+            base_va: p.cb_va,
+            srd_format: if p.cb_srd_format != 0 {
+                p.cb_srd_format
+            } else {
+                CB_SRD_FORMAT_BGRA8
+            },
+            is_offscreen: p.is_offscreen,
+            ..PipeFbCbuf::default()
+        };
+        let srd = cb_srd(&cb, cb_gates.rb_swap_fix);
+        s.slots[SLOT_CB_SRD_LO] = srd[0];
+        s.slots[SLOT_CB_SRD_HI] = srd[1];
+    }
+    if p.vs_va != 0 {
+        set_va(s, SLOT_EVENT1_VA_LO, p.vs_va);
+    }
+    if p.fs_va != 0 {
+        set_va(s, SLOT_EVENT2_VA_LO, p.fs_va);
+    }
+
+    // T-FBO AB1, the depth surface SRD, emitted when the zbuf has a non-zero
+    // base_va. C: `:424`.
+    if let Some(zb) = p.zbuf.as_ref() {
+        if zb.base_va != 0 {
+            let zsrd = zbuf_srd(zb);
+            s.slots[SLOT_DB_DEPTH_VA_LO] = zsrd[0];
+            s.slots[SLOT_DB_DEPTH_VA_HI] = zsrd[1];
+        }
+    }
+
+    // DRAW#1 descriptor-table VAs: only base, D and F. C: `:435`.
+    if p.arena_va != 0 {
+        set_va(s, SLOT_DESC_BASE_LO, p.arena_va.wrapping_add(0x0000));
+        set_va(s, SLOT_DESC_D_LO, p.arena_va.wrapping_add(0x0080));
+        set_va(s, SLOT_DESC_F_LO, p.arena_va.wrapping_add(0x2000));
+    }
+}
+
+/// Emit the dual-DRAW IB, the DRAW#1 clear package followed by the DRAW#2
+/// geometry package, the second event preamble and the NOP padding, into `out`.
+/// C: `lg1xx_state.c:443` `lg1xx_draw_state_emit_ib_dual`. Returns 272 when
+/// `max_dw` reaches the dual IB length, else 0. The C trusts `out` to hold at
+/// least `max_dw` dwords. The port documents the same trust and a violation
+/// panics on the slice index. DRAW#1 is state-generated from the defaults plus
+/// the four VAs, not a verbatim blob.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the C signature carries draw2 plus four VAs plus out and max_dw, and the two gates thread to build_draw1, so the argument list mirrors the C"
+)]
+pub fn emit_ib_dual(
+    draw2: &DrawState,
+    arena_va: u64,
+    event1_va: u64,
+    event2_va: u64,
+    cb_va: u64,
+    out: &mut [u32],
+    max_dw: usize,
+    cb_gates: CbSurfaceGates,
+    clear_dbctrl: bool,
+) -> usize {
+    if max_dw < IB_DWORDS_DUAL {
+        return 0;
+    }
+
+    let mut p = draw1_defaults();
+    p.cb_va = cb_va;
+    p.vs_va = event1_va;
+    p.fs_va = event2_va;
+    p.arena_va = arena_va;
+    let mut draw1 = DrawState::default();
+    build_draw1(&mut draw1, &p, cb_gates, clear_dbctrl);
+
+    // [0] preamble, [2..131] DRAW#1, [132..261] DRAW#2, [262] trailer, NOP. C:
+    // `:462`.
+    out[0] = gspkt(GSPKT_EVENT, 1);
+    out[1] = 0x0000_0003;
+    out[2] = draw_header();
+    out[3] = 0x0000_000f;
+    out[4..(4 + STATE_SLOTS)].copy_from_slice(&draw1.slots[..STATE_SLOTS]);
+
+    out[132] = draw_header();
+    out[133] = 0x0000_000f;
+    out[134..(134 + STATE_SLOTS)].copy_from_slice(&draw2.slots[..STATE_SLOTS]);
+
+    out[262] = gspkt(GSPKT_EVENT, 1);
+    out[263] = 0x0000_0003;
+    for slot in &mut out[264..IB_DWORDS_DUAL] {
+        *slot = gspkt(GSPKT_NOP, 0);
+    }
+
+    IB_DWORDS_DUAL
+}
+
+/// Emit the dual-DRAW textured IB, the DRAW#1 package built from the supplied
+/// params followed by the DRAW#2 geometry package, the second event preamble
+/// and the NOP padding, into `out`. C: `lg1xx_state.c:485`
+/// `lg1xx_draw_state_emit_ib_dual_tex`. Returns 272 when `max_dw` reaches the
+/// dual IB length, else 0. The C trusts `out` to hold at least `max_dw` dwords.
+/// The port documents the same trust and a violation panics on the slice index.
+pub fn emit_ib_dual_tex(
+    draw2: &DrawState,
+    draw1: &Draw1Params,
+    out: &mut [u32],
+    max_dw: usize,
+    cb_gates: CbSurfaceGates,
+    clear_dbctrl: bool,
+) -> usize {
+    if max_dw < IB_DWORDS_DUAL {
+        return 0;
+    }
+
+    let mut d1 = DrawState::default();
+    build_draw1(&mut d1, draw1, cb_gates, clear_dbctrl);
+
+    // [0..3] preamble plus DRAW#1 head, [132..135] second preamble plus DRAW#2
+    // head, [264..265] trailer, NOP. C: `:497`.
+    out[0] = gspkt(GSPKT_EVENT, 1);
+    out[1] = 0x0000_0003;
+    out[2] = draw_header();
+    out[3] = 0x0000_000f;
+    out[4..(4 + STATE_SLOTS)].copy_from_slice(&d1.slots[..STATE_SLOTS]);
+
+    out[132] = gspkt(GSPKT_EVENT, 1);
+    out[133] = 0x0000_0003;
+    out[134] = draw_header();
+    out[135] = 0x0000_000f;
+    out[136..(136 + STATE_SLOTS)].copy_from_slice(&draw2.slots[..STATE_SLOTS]);
+
+    out[264] = gspkt(GSPKT_EVENT, 1);
+    out[265] = 0x0000_0003;
+    for slot in &mut out[266..IB_DWORDS_DUAL] {
+        *slot = gspkt(GSPKT_NOP, 0);
+    }
+
+    IB_DWORDS_DUAL
+}
+
+/// Build the DRAW#1 clear-state block from the four resolved VAs over the C
+/// `lg1xx_draw1_defaults` clear colour. C: `lg1xx_state.c:523`
+/// `lg1xx_draw_state_set_draw1`.
+pub fn set_draw1(
+    s: &mut DrawState,
+    arena_va: u64,
+    event1_va: u64,
+    event2_va: u64,
+    cb_va: u64,
+    cb_gates: CbSurfaceGates,
+    clear_dbctrl: bool,
+) {
+    let mut p = draw1_defaults();
+    p.cb_va = cb_va;
+    p.vs_va = event1_va;
+    p.fs_va = event2_va;
+    p.arena_va = arena_va;
+    build_draw1(s, &p, cb_gates, clear_dbctrl);
+}
+
+/// Build the DRAW#2 textured-quad state block, the fixed closed capture slots
+/// plus the relocated VA items. C: `lg1xx_state.c:548`
+/// `lg1xx_draw_state_build_draw2_tex`. The C reads no environment gate of its
+/// own here, but the CB SRD encoder `cb_srd` resolves `LG1XX_RB_SWAP_FIX`
+/// internally, so `rb_swap_fix` threads to it following the `apply_rt_cb_srd`
+/// precedent. The output is invariant to that gate because `is_offscreen` is 0
+/// and the format is the fixed BGRA8 code, so both arms give 0x00c6.
+pub fn build_draw2_tex(s: &mut DrawState, p: &Draw2TexParams, rb_swap_fix: u32) {
+    let vc = if p.vertex_count != 0 {
+        p.vertex_count
+    } else {
+        6
+    };
+
+    // DRAW#2 has no DRAW#1 inline varying slots, so start from zero. C: `:556`.
+    s.slots = [0u32; STATE_SLOTS];
+
+    // Draw control: initiator, vertex count, fixed slots 4 and 5, slot 8 = vc-1.
+    // C: `:560`.
+    s.slots[SLOT_INITIATOR] = 0x4101_0400;
+    s.slots[SLOT_VERTEX_COUNT] = vc;
+    s.slots[4] = 0x0000_0001;
+    s.slots[5] = 0x0000_0003;
+    s.slots[8] = vc - 1;
+
+    // Inline CB surface and surface geometry, the real-rasterizer X11 values.
+    // C: `:571`.
+    s.slots[SLOT_CB_BASE_LO] = 0x3080_0000;
+    s.slots[SLOT_CB_BASE_HI] = 0x0100_0000;
+    s.slots[SLOT_CB_SLICE] = 0x0100_0000;
+    s.slots[SLOT_VIEWPORT] = 0x0400_ffff;
+    s.slots[SLOT_MISC24] = 0x0100_0000;
+    s.slots[SLOT_MISC25] = 0x0100_0000;
+    s.slots[27] = 0x3f80_0000;
+    s.slots[30] = 0x3f80_0000;
+    s.slots[SLOT_MISC31] = 0xc300_0000;
+    s.slots[SLOT_MISC38] = 0x0100_0000;
+    s.slots[SLOT_CB_SIZE] = 0x0004_0000;
+    s.slots[SLOT_MISC40] = 0x7800_0000;
+    s.slots[SLOT_MISC49] = 0x0100_0100;
+
+    // Event1 = VS program block. C: `:586`.
+    s.slots[SLOT_EVENT1_HEAD] = 0x0000_0410;
+    s.slots[SLOT_EVENT1_PARAM] = 0x0064_0401;
+    s.slots[SLOT_EVENT1_VALUE] = 0x5a5a_5000;
+
+    // Event2 = FS program block. C: `:592`.
+    s.slots[SLOT_EVENT2_HEAD] = 0x0000_1820;
+    s.slots[SLOT_EVENT2_PARAM] = 0x00a4_0202;
+    s.slots[SLOT_EVENT2_EXTRA] = 0x0002_0002;
+    s.slots[SLOT_EVENT2_VALUE] = 0x5a5a_5000;
+
+    // Viewport {256, 256, 128, +128}, the real X11 values. C: `:598`.
+    s.slots[116] = 0x4380_0000;
+    s.slots[117] = 0x4380_0000;
+    s.slots[118] = 0x4300_0000;
+    s.slots[119] = 0x4300_0000;
+
+    // Guard band, the real X11 eight floats. C: `:604`.
+    s.slots[120] = 0xbf80_0000;
+    s.slots[121] = 0xbf80_0000;
+    s.slots[122] = 0x3c00_0000;
+    s.slots[123] = 0x3c00_0000;
+    s.slots[124] = 0x3f80_0000;
+    s.slots[125] = 0x3f80_0000;
+    s.slots[126] = 0x0000_0000;
+    s.slots[127] = 0x3f80_0000;
+
+    // CB render-surface SRD, the GEM render surface, the one deliberate
+    // deviation from the headless capture. C: `:616`.
+    if p.cb_va != 0 {
+        let cb = PipeFbCbuf {
+            base_va: p.cb_va,
+            srd_format: CB_SRD_FORMAT_BGRA8,
+            is_offscreen: 0,
+            ..PipeFbCbuf::default()
+        };
+        let srd = cb_srd(&cb, rb_swap_fix);
+        s.slots[SLOT_CB_SRD_LO] = srd[0];
+        s.slots[SLOT_CB_SRD_HI] = srd[1];
+    }
+
+    // VS and FS program VAs. C: `:627`.
+    if p.vs_va != 0 {
+        set_va(s, SLOT_EVENT1_VA_LO, p.vs_va);
+    }
+    if p.fs_va != 0 {
+        set_va(s, SLOT_EVENT2_VA_LO, p.fs_va);
+    }
+
+    // Descriptor-table VAs, the X11 recipe. C: `:634`.
+    if p.arena_va != 0 {
+        set_desc_table(s, p.arena_va);
+    }
 }
 
 /// Write the attribute location table to slots 10/11 and 14..19, one byte per
@@ -1559,7 +1980,9 @@ pub fn draw_segment_count(num_draws: u32, enabled: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slots::{BLENDFACTOR_DST_ALPHA, FACE_FRONT_AND_BACK};
+    use crate::slots::{
+        BLENDFACTOR_DST_ALPHA, FACE_FRONT_AND_BACK, SLOT_EVENT1_VA_HI, SLOT_EVENT2_VA_HI,
+    };
     use crate::types::{ConstSrc, FsInput, PipeConst};
 
     /// The capture 256x256 BGRA8 cbuf, base 0x1020d0000, on-screen. The CB
@@ -4527,5 +4950,553 @@ mod tests {
             s2.slots[SLOT_DESC_B_LO],
             u32::try_from(arena.wrapping_add(u64::from(ARENA_DESC_OFF_B_X11))).unwrap_or(u32::MAX)
         );
+    }
+
+    /// `build_draw1` writes the byte-verified DRAW#1 clear constants to their
+    /// slots with the default headless params: the initiator, the vertex count,
+    /// the draw control, the inline clear surface and size, the fixed floats,
+    /// the misc 40 and 49 defaults, the VS and FS event blocks, the inline
+    /// varying defaults and the degenerate guardband. C: `lg1xx_state.c:259`.
+    #[test]
+    fn build_draw1_writes_the_fixed_clear_constants() {
+        let p = draw1_defaults();
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+
+        assert_eq!(s.slots[SLOT_INITIATOR], DRAW1_INITIATOR);
+        assert_eq!(s.slots[SLOT_VERTEX_COUNT], 3);
+        assert_eq!(s.slots[SLOT_DRAWCTRL], 0x0000_0001);
+        assert_eq!(s.slots[SLOT_DB_CONTROL], 0);
+        assert_eq!(s.slots[SLOT_CB_BASE_LO], DRAW1_CLEAR_SURFACE);
+        assert_eq!(s.slots[SLOT_CB_SIZE], DRAW1_CLEAR_SIZE);
+        assert_eq!(s.slots[SLOT_FLOAT27], 0x3f80_0000);
+        assert_eq!(s.slots[SLOT_FLOAT30], 0x3f80_0000);
+        assert_eq!(s.slots[SLOT_FLOAT31], 0x8000_0000);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC38], DRAW1_MISC38_VALUE);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC40], DRAW1_MISC40_VALUE);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC49], DRAW1_MISC49_VALUE);
+        assert_eq!(s.slots[SLOT_EVENT1_HEAD], DRAW1_EVENT1_HEAD);
+        assert_eq!(s.slots[SLOT_EVENT1_PARAM], DRAW1_EVENT1_PARAM);
+        assert_eq!(s.slots[SLOT_EVENT1_VALUE], 0x5a5a_5000);
+        assert_eq!(s.slots[SLOT_DRAW1_POS_S4], DRAW1_POS_S4_VALUE);
+        assert_eq!(s.slots[SLOT_DRAW1_POS_S5], DRAW1_POS_S5_VALUE);
+        assert_eq!(s.slots[SLOT_DRAW1_POS_S6], DRAW1_POS_S6_VALUE);
+        assert_eq!(s.slots[SLOT_DRAW1_CLEAR_R], f32_bits(0.2f32));
+        assert_eq!(s.slots[SLOT_DRAW1_CLEAR_G], f32_bits(0.4f32));
+        assert_eq!(s.slots[SLOT_DRAW1_CLEAR_B], f32_bits(0.6f32));
+        assert_eq!(s.slots[SLOT_DRAW1_CLEAR_A], f32_bits(1.0f32));
+        assert_eq!(s.slots[SLOT_DRAW1_INLINE_S11], DRAW1_INLINE_S11_VALUE);
+        assert_eq!(s.slots[SLOT_EVENT2_HEAD], 0x0000_1810);
+        assert_eq!(s.slots[SLOT_EVENT2_PARAM], DRAW1_EVENT2_PARAM);
+        assert_eq!(s.slots[SLOT_EVENT2_EXTRA], 0x0001_0001);
+        assert_eq!(s.slots[SLOT_EVENT2_VALUE], 0x5a5a_5000);
+        assert_eq!(s.slots[SLOT_GUARDBAND], 0xffc0_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 1], 0xffc0_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 2], 0x7f80_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 3], 0x7f80_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 4], 0x3f80_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 5], 0x3f80_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 6], 0x0000_0000);
+        assert_eq!(s.slots[SLOT_GUARDBAND + 7], 0x3f80_0000);
+        // The VA slots stay zero with no cb, vs, fs, arena or zbuf.
+        assert_eq!(s.slots[SLOT_CB_SRD_LO], 0);
+        assert_eq!(s.slots[SLOT_EVENT1_VA_LO], 0);
+        assert_eq!(s.slots[SLOT_DB_DEPTH_VA_LO], 0);
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO], 0);
+    }
+
+    /// The `clear_dbctrl` gate (the C `LG1XX_CLEAR_DBCTRL` read) writes the
+    /// closed clear slot34 0x1f when on and leaves it 0 when off. C:
+    /// `lg1xx_state.c:281`.
+    #[test]
+    fn build_draw1_clear_dbctrl_gate_writes_slot34() {
+        let p = draw1_defaults();
+        let mut on = DrawState::default();
+        build_draw1(&mut on, &p, CbSurfaceGates::default(), true);
+        // Z_ENABLE | Z_WRITE | ZFUNC(ALWAYS=7)<<2 = 0x1 | 0x2 | 0x1c = 0x1f.
+        assert_eq!(on.slots[SLOT_DB_CONTROL], 0x0000_001f);
+
+        let mut off = DrawState::default();
+        build_draw1(&mut off, &p, CbSurfaceGates::default(), false);
+        assert_eq!(off.slots[SLOT_DB_CONTROL], 0);
+    }
+
+    /// T-SCISSOR-CLEAR clamps the scissor rect to 0x4000, packs it into slots
+    /// 21 and 22 and sets slot20 bit10. C: `lg1xx_state.c:298`.
+    #[test]
+    fn build_draw1_scissor_arm_clamps_and_sets_bits() {
+        let p = Draw1Params {
+            scissor_enable: 1,
+            scissor_min_x: 0x5000,
+            scissor_max_x: 0x100,
+            scissor_min_y: 0x20,
+            scissor_max_y: 0x30,
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        // min_x 0x5000 clamps to 0x4000, max_x 0x100, slot21 = 0x4000 | 0x100<<16.
+        assert_eq!(s.slots[SLOT_CB_BASE_HI], 0x0100_4000);
+        // min_y 0x20, max_y 0x30, slot22 = 0x20 | 0x30<<16.
+        assert_eq!(s.slots[SLOT_CB_SLICE], 0x0030_0020);
+        // slot20 bit10 scissor_en, ORed into the clear surface base.
+        assert_eq!(s.slots[SLOT_RAST_CULL_BITS] & (1u32 << 10), 1u32 << 10);
+    }
+
+    /// T-PITCH-UNIFY rewrites slot 38 from the real stride when the gate is on
+    /// and the width is set, the last writer winning over the pack arm. C:
+    /// `lg1xx_state.c:338`.
+    #[test]
+    fn build_draw1_pitch_unify_writes_slot38_from_stride() {
+        let p = Draw1Params {
+            cb_width: 768,
+            cb_pitch: 1024,
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        // Default gates: the pack arm writes 768<<16, then pitch_unify (on)
+        // overwrites it with (1024/4)<<16 = 256<<16.
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC38], 0x0100_0000);
+
+        // Gate off leaves the pack arm's value.
+        let mut off = DrawState::default();
+        let gates = CbSurfaceGates {
+            pitch_unify: false,
+            ..CbSurfaceGates::default()
+        };
+        build_draw1(&mut off, &p, gates, false);
+        assert_eq!(off.slots[SLOT_DRAW1_MISC38], 0x0300_0000);
+    }
+
+    /// The MISC38 `cb_height` derivation, the C `:317` true arm. With `cb_width`
+    /// 0 the pad, pack and pitch arms all skip, so slot38 carries
+    /// `(cb_height & 0xffff) << 16` alone. C: `lg1xx_state.c:317`.
+    #[test]
+    fn build_draw1_cb_height_writes_slot38_from_height() {
+        let p = Draw1Params {
+            cb_height: 600,
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        // 600 = 0x258, so (600 & 0xffff) << 16 = 0x02580000, not the default.
+        assert_eq!(s.slots[SLOT_DRAW1_MISC38], 0x0258_0000);
+    }
+
+    /// The MISC38 standalone pad-256 arm, the C `:322` write. With
+    /// `pack_wh_legacy` on the pack arm skips and `pitch_unify` off the pitch
+    /// arm skips, so the standalone arm is the last writer: align(700, 256) =
+    /// 768, 768 << 16. C: `lg1xx_state.c:322`.
+    #[test]
+    fn build_draw1_pad256_standalone_writes_slot38_aligned() {
+        let p = Draw1Params {
+            cb_width: 700,
+            ..draw1_defaults()
+        };
+        let gates = CbSurfaceGates {
+            pad_256: true,
+            pack_wh_legacy: true,
+            pitch_unify: false,
+            ..CbSurfaceGates::default()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, gates, false);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC38], 0x0300_0000);
+    }
+
+    /// The MISC38 nested pad-256 arm inside the T-PACK-HW-WH pack arm, the C
+    /// `:331` write. With `pack_wh_legacy` off the pack arm runs and its nested
+    /// pad arm fires, overwriting the standalone arm: align(700, 256) = 768,
+    /// 768 << 16. `pitch_unify` off keeps the pitch arm from overwriting. C:
+    /// `lg1xx_state.c:331`.
+    #[test]
+    fn build_draw1_pad256_nested_writes_slot38_aligned() {
+        let p = Draw1Params {
+            cb_width: 700,
+            ..draw1_defaults()
+        };
+        let gates = CbSurfaceGates {
+            pad_256: true,
+            pack_wh_legacy: false,
+            pitch_unify: false,
+            ..CbSurfaceGates::default()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, gates, false);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC38], 0x0300_0000);
+    }
+
+    /// The `pack_wh` true arms for the slot 49 and slot 81 clear extent, with both
+    /// dimensions set, and the call-site argument order `(cb_width, cb_height)`.
+    /// The default orientation puts height in the high half, so 800x600 gives
+    /// `0x02580320` at both slots. A swapped call would give `0x03200258`.
+    /// `pack_wh_legacy` swaps the orientation. C: `lg1xx_state.c:353` and `:371`.
+    #[test]
+    fn build_draw1_pack_wh_writes_misc49_and_pos_s5() {
+        let p = Draw1Params {
+            cb_width: 800,
+            cb_height: 600,
+            ..draw1_defaults()
+        };
+        // Default orientation {H:W}: (600 << 16) | 800 = 0x02580320.
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        assert_eq!(s.slots[SLOT_DRAW1_MISC49], 0x0258_0320);
+        assert_eq!(s.slots[SLOT_DRAW1_POS_S5], 0x0258_0320);
+
+        // pack_wh_legacy swaps to {W:H}: (800 << 16) | 600 = 0x03200258.
+        let gates = CbSurfaceGates {
+            pack_wh_legacy: true,
+            ..CbSurfaceGates::default()
+        };
+        let mut s2 = DrawState::default();
+        build_draw1(&mut s2, &p, gates, false);
+        assert_eq!(s2.slots[SLOT_DRAW1_MISC49], 0x0320_0258);
+        assert_eq!(s2.slots[SLOT_DRAW1_POS_S5], 0x0320_0258);
+    }
+
+    /// The `cb_geom_hw49` gate forces the {H:W} orientation even under
+    /// `pack_wh_legacy`, pinning the threading of `cb_geom_hw49` at the two
+    /// `pack_wh` call sites and the hw49-over-legacy precedence. C:
+    /// `lg1xx_state.c:353` and `lg1xx_state_map.c:2058`.
+    #[test]
+    fn build_draw1_cb_geom_hw49_forces_h_w_under_legacy() {
+        let p = Draw1Params {
+            cb_width: 800,
+            cb_height: 600,
+            ..draw1_defaults()
+        };
+        let gates = CbSurfaceGates {
+            pack_wh_legacy: true,
+            cb_geom_hw49: true,
+            ..CbSurfaceGates::default()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, gates, false);
+        // cb_geom_hw49 forces {H:W} after the legacy swap: (600 << 16) | 800.
+        assert_eq!(s.slots[SLOT_DRAW1_MISC49], 0x0258_0320);
+        assert_eq!(s.slots[SLOT_DRAW1_POS_S5], 0x0258_0320);
+    }
+
+    /// The `cb_va` path re-encodes the render-surface SRD to slots 50/51 with the
+    /// BGRA8 fallback format. C: `lg1xx_state.c:402`.
+    #[test]
+    fn build_draw1_cb_va_writes_the_render_surface_srd() {
+        let p = Draw1Params {
+            cb_va: 0x0001_020d_0000,
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        // rb_swap_fix on takes the BGRA8 format verbatim: {base_lo, base_hi|0x00c6}.
+        assert_eq!(s.slots[SLOT_CB_SRD_LO], 0x020d_0000);
+        assert_eq!(s.slots[SLOT_CB_SRD_HI], 0x00c6_0001);
+    }
+
+    /// The `cb_va` path with a non-zero `cb_srd_format` takes the caller's format
+    /// code verbatim instead of the BGRA8 fallback. C: `lg1xx_state.c:406`.
+    #[test]
+    fn build_draw1_cb_srd_format_nonzero_uses_the_format() {
+        let p = Draw1Params {
+            cb_va: 0x0001_020d_0000,
+            cb_srd_format: 0x00e4_0000,
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        // rb_swap_fix on takes 0x00e4 verbatim: {base_lo, base_hi|0x00e4}.
+        assert_eq!(s.slots[SLOT_CB_SRD_LO], 0x020d_0000);
+        assert_eq!(s.slots[SLOT_CB_SRD_HI], 0x00e4_0001);
+    }
+
+    /// The zbuf path writes the depth SRD to slots 66/67 when the zbuf has a
+    /// non-zero `base_va`. C: `lg1xx_state.c:424`.
+    #[test]
+    fn build_draw1_zbuf_writes_the_depth_srd() {
+        let p = Draw1Params {
+            zbuf: Some(PipeFbZbuf {
+                base_va: 0x0001_0215_0000,
+                srd_format: 0x2500_0000,
+                ..PipeFbZbuf::default()
+            }),
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        assert_eq!(s.slots[SLOT_DB_DEPTH_VA_LO], 0x0215_0000);
+        assert_eq!(s.slots[SLOT_DB_DEPTH_VA_HI], 0x2500_0001);
+    }
+
+    /// The arena path writes the base, D and F descriptor VAs. C:
+    /// `lg1xx_state.c:435`.
+    #[test]
+    fn build_draw1_arena_writes_three_descriptors() {
+        let p = Draw1Params {
+            arena_va: 0x1000_0000,
+            ..draw1_defaults()
+        };
+        let mut s = DrawState::default();
+        build_draw1(&mut s, &p, CbSurfaceGates::default(), false);
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO], 0x1000_0000);
+        assert_eq!(s.slots[SLOT_DESC_D_LO], 0x1000_0080);
+        assert_eq!(s.slots[SLOT_DESC_F_LO], 0x1000_2000);
+        // Slot 78 is not referenced by the DRAW#1 arena path and stays zero.
+        assert_eq!(s.slots[SLOT_DESC_A_LO], 0);
+    }
+
+    /// `set_draw1` forwards the four VAs over the default clear colour to
+    /// `build_draw1`. C: `lg1xx_state.c:523`.
+    #[test]
+    fn set_draw1_forwards_the_defaults_and_vas() {
+        let mut s = DrawState::default();
+        set_draw1(
+            &mut s,
+            0x1000_0000,
+            0x2000_0000,
+            0x3000_0000,
+            0x4000_0000,
+            CbSurfaceGates::default(),
+            false,
+        );
+        // The default clear colour lands in the inline varying slots.
+        assert_eq!(s.slots[SLOT_DRAW1_CLEAR_R], f32_bits(0.2f32));
+        assert_eq!(s.slots[SLOT_DRAW1_CLEAR_A], f32_bits(1.0f32));
+        // The VAs land in their slots.
+        assert_eq!(s.slots[SLOT_EVENT1_VA_LO], 0x2000_0000);
+        assert_eq!(s.slots[SLOT_EVENT2_VA_LO], 0x3000_0000);
+        assert_eq!(s.slots[SLOT_CB_SRD_LO], 0x4000_0000);
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO], 0x1000_0000);
+    }
+
+    /// `emit_ib_dual` writes the 272-dword dual layout: the event preamble, the
+    /// DRAW#1 clear package, the DRAW#2 geometry package, the trailer and the
+    /// NOP padding. C: `lg1xx_state.c:443`.
+    #[test]
+    fn emit_ib_dual_writes_the_dual_layout() {
+        let mut draw2 = DrawState::default();
+        draw2.slots[0] = 0x1234_5678;
+        let mut out = [0u32; IB_DWORDS_DUAL];
+        let n = emit_ib_dual(
+            &draw2,
+            0x1000_0000,
+            0x2000_0000,
+            0x3000_0000,
+            0x4000_0000,
+            &mut out,
+            IB_DWORDS_DUAL,
+            CbSurfaceGates::default(),
+            false,
+        );
+        assert_eq!(n, IB_DWORDS_DUAL);
+        assert_eq!(out[0], gspkt(GSPKT_EVENT, 1));
+        assert_eq!(out[1], 0x0000_0003);
+        assert_eq!(out[2], draw_header());
+        assert_eq!(out[3], 0x0000_000f);
+        // out[4] is draw1.slots[0], the DRAW#1 initiator.
+        assert_eq!(out[4], DRAW1_INITIATOR);
+        // The second DRAW header at 132, then draw2.slots[0] at 134.
+        assert_eq!(out[132], draw_header());
+        assert_eq!(out[133], 0x0000_000f);
+        assert_eq!(out[134], 0x1234_5678);
+        // The trailer event and the NOP padding.
+        assert_eq!(out[262], gspkt(GSPKT_EVENT, 1));
+        assert_eq!(out[263], 0x0000_0003);
+        assert_eq!(out[264], gspkt(GSPKT_NOP, 0));
+        assert_eq!(out[271], gspkt(GSPKT_NOP, 0));
+    }
+
+    /// `emit_ib_dual` returns 0 and leaves the buffer untouched when `max_dw`
+    /// is below the dual length. C: `lg1xx_state.c:452`.
+    #[test]
+    fn emit_ib_dual_short_buffer_returns_zero() {
+        let draw2 = DrawState::default();
+        // A non-zero sentinel so "untouched" is directly verified, not just
+        // consistent with a written zero.
+        let mut out = [0xdead_beef; IB_DWORDS_DUAL];
+        let n = emit_ib_dual(
+            &draw2,
+            0,
+            0,
+            0,
+            0,
+            &mut out,
+            IB_DWORDS_DUAL - 1,
+            CbSurfaceGates::default(),
+            false,
+        );
+        assert_eq!(n, 0);
+        assert_eq!(out[0], 0xdead_beef);
+        assert_eq!(out[264], 0xdead_beef);
+    }
+
+    /// `emit_ib_dual_tex` writes the textured dual layout with the second
+    /// event preamble at 132/133 and the DRAW#2 header at 134. C:
+    /// `lg1xx_state.c:485`.
+    #[test]
+    fn emit_ib_dual_tex_writes_the_dual_layout() {
+        let mut draw2 = DrawState::default();
+        draw2.slots[0] = 0x1234_5678;
+        let p = draw1_defaults();
+        let mut out = [0u32; IB_DWORDS_DUAL];
+        let n = emit_ib_dual_tex(
+            &draw2,
+            &p,
+            &mut out,
+            IB_DWORDS_DUAL,
+            CbSurfaceGates::default(),
+            false,
+        );
+        assert_eq!(n, IB_DWORDS_DUAL);
+        assert_eq!(out[0], gspkt(GSPKT_EVENT, 1));
+        assert_eq!(out[2], draw_header());
+        assert_eq!(out[4], DRAW1_INITIATOR);
+        // The second preamble is an event, then the DRAW#2 header at 134.
+        assert_eq!(out[132], gspkt(GSPKT_EVENT, 1));
+        assert_eq!(out[133], 0x0000_0003);
+        assert_eq!(out[134], draw_header());
+        assert_eq!(out[135], 0x0000_000f);
+        // out[136] is draw2.slots[0].
+        assert_eq!(out[136], 0x1234_5678);
+        assert_eq!(out[264], gspkt(GSPKT_EVENT, 1));
+        // The textured trailer param at 265. C: `lg1xx_state.c:515`.
+        assert_eq!(out[265], 0x0000_0003);
+        assert_eq!(out[266], gspkt(GSPKT_NOP, 0));
+        assert_eq!(out[271], gspkt(GSPKT_NOP, 0));
+    }
+
+    /// `emit_ib_dual_tex` returns 0 when `max_dw` is below the dual length. C:
+    /// `lg1xx_state.c:492`.
+    #[test]
+    fn emit_ib_dual_tex_short_buffer_returns_zero() {
+        let draw2 = DrawState::default();
+        let p = draw1_defaults();
+        // A non-zero sentinel so "untouched" is directly verified.
+        let mut out = [0xdead_beef; IB_DWORDS_DUAL];
+        let n = emit_ib_dual_tex(
+            &draw2,
+            &p,
+            &mut out,
+            IB_DWORDS_DUAL - 1,
+            CbSurfaceGates::default(),
+            false,
+        );
+        assert_eq!(n, 0);
+        assert_eq!(out[0], 0xdead_beef);
+    }
+
+    /// `build_draw2_tex` writes the fixed textured-quad capture slots: the
+    /// initiator, the vertex count and slot 8, the inline CB surface and the
+    /// X11 geometry, the event blocks, the viewport and the guard band. C:
+    /// `lg1xx_state.c:548`.
+    #[test]
+    fn build_draw2_tex_writes_the_fixed_slots() {
+        let p = Draw2TexParams::default();
+        let mut s = DrawState::default();
+        build_draw2_tex(&mut s, &p, 1);
+        assert_eq!(s.slots[SLOT_INITIATOR], 0x4101_0400);
+        assert_eq!(s.slots[SLOT_VERTEX_COUNT], 6);
+        assert_eq!(s.slots[4], 0x0000_0001);
+        assert_eq!(s.slots[5], 0x0000_0003);
+        assert_eq!(s.slots[8], 5);
+        assert_eq!(s.slots[SLOT_CB_BASE_LO], 0x3080_0000);
+        assert_eq!(s.slots[SLOT_CB_BASE_HI], 0x0100_0000);
+        assert_eq!(s.slots[SLOT_CB_SLICE], 0x0100_0000);
+        assert_eq!(s.slots[SLOT_VIEWPORT], 0x0400_ffff);
+        assert_eq!(s.slots[SLOT_MISC24], 0x0100_0000);
+        assert_eq!(s.slots[SLOT_MISC25], 0x0100_0000);
+        assert_eq!(s.slots[SLOT_MISC31], 0xc300_0000);
+        assert_eq!(s.slots[SLOT_MISC38], 0x0100_0000);
+        assert_eq!(s.slots[SLOT_CB_SIZE], 0x0004_0000);
+        assert_eq!(s.slots[SLOT_MISC40], 0x7800_0000);
+        assert_eq!(s.slots[SLOT_MISC49], 0x0100_0100);
+        assert_eq!(s.slots[SLOT_EVENT1_HEAD], 0x0000_0410);
+        assert_eq!(s.slots[SLOT_EVENT1_PARAM], 0x0064_0401);
+        assert_eq!(s.slots[SLOT_EVENT1_VALUE], 0x5a5a_5000);
+        assert_eq!(s.slots[SLOT_EVENT2_HEAD], 0x0000_1820);
+        assert_eq!(s.slots[SLOT_EVENT2_PARAM], 0x00a4_0202);
+        assert_eq!(s.slots[SLOT_EVENT2_EXTRA], 0x0002_0002);
+        assert_eq!(s.slots[SLOT_EVENT2_VALUE], 0x5a5a_5000);
+        assert_eq!(s.slots[116], 0x4380_0000);
+        assert_eq!(s.slots[119], 0x4300_0000);
+        assert_eq!(s.slots[120], 0xbf80_0000);
+        assert_eq!(s.slots[121], 0xbf80_0000);
+        assert_eq!(s.slots[122], 0x3c00_0000);
+        assert_eq!(s.slots[123], 0x3c00_0000);
+        assert_eq!(s.slots[124], 0x3f80_0000);
+        assert_eq!(s.slots[125], 0x3f80_0000);
+        assert_eq!(s.slots[126], 0x0000_0000);
+        assert_eq!(s.slots[127], 0x3f80_0000);
+        // The VA slots stay zero with no cb, vs, fs or arena.
+        assert_eq!(s.slots[SLOT_CB_SRD_LO], 0);
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO], 0);
+    }
+
+    /// `build_draw2_tex` falls back the vertex count to 6 when it is zero and
+    /// writes slot 8 as vc-1. C: `lg1xx_state.c:553`.
+    #[test]
+    fn build_draw2_tex_vertex_count_falls_back_to_six() {
+        let mut s = DrawState::default();
+        build_draw2_tex(&mut s, &Draw2TexParams::default(), 1);
+        assert_eq!(s.slots[SLOT_VERTEX_COUNT], 6);
+        assert_eq!(s.slots[8], 5);
+
+        let p = Draw2TexParams {
+            vertex_count: 4,
+            ..Draw2TexParams::default()
+        };
+        let mut s2 = DrawState::default();
+        build_draw2_tex(&mut s2, &p, 1);
+        assert_eq!(s2.slots[SLOT_VERTEX_COUNT], 4);
+        assert_eq!(s2.slots[8], 3);
+    }
+
+    /// `build_draw2_tex` writes the `cb_va` render-surface SRD with the fixed
+    /// BGRA8 format. C: `lg1xx_state.c:616`.
+    #[test]
+    fn build_draw2_tex_cb_va_writes_the_render_surface_srd() {
+        let p = Draw2TexParams {
+            cb_va: 0x0001_020d_0000,
+            ..Draw2TexParams::default()
+        };
+        let mut s = DrawState::default();
+        build_draw2_tex(&mut s, &p, 1);
+        assert_eq!(s.slots[SLOT_CB_SRD_LO], 0x020d_0000);
+        assert_eq!(s.slots[SLOT_CB_SRD_HI], 0x00c6_0001);
+    }
+
+    /// `build_draw2_tex` writes the descriptor table when the arena VA is set.
+    /// C: `lg1xx_state.c:634`.
+    #[test]
+    fn build_draw2_tex_arena_writes_the_desc_table() {
+        let p = Draw2TexParams {
+            arena_va: 0x1000_0000,
+            ..Draw2TexParams::default()
+        };
+        let mut s = DrawState::default();
+        build_draw2_tex(&mut s, &p, 1);
+        // The X11 recipe B offset 0x2c00 from set_desc_table.
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO], 0x1000_0000);
+        assert_eq!(s.slots[SLOT_DESC_B_LO], 0x1000_2c00);
+        assert_eq!(s.slots[SLOT_DESC_F_LO], 0x1000_3400);
+    }
+
+    /// `build_draw2_tex` writes the VS and FS program VAs to the event slots when
+    /// they are set, each split across the lo and hi words by `set_va`. C:
+    /// `lg1xx_state.c:627`.
+    #[test]
+    fn build_draw2_tex_vs_fs_va_writes_the_event_va_slots() {
+        let p = Draw2TexParams {
+            vs_va: 0x0001_2000_0000,
+            fs_va: 0x0001_3000_0000,
+            ..Draw2TexParams::default()
+        };
+        let mut s = DrawState::default();
+        build_draw2_tex(&mut s, &p, 1);
+        // set_va splits the u64: lo = va & 0xffffffff, hi = va >> 32.
+        assert_eq!(s.slots[SLOT_EVENT1_VA_LO], 0x2000_0000);
+        assert_eq!(s.slots[SLOT_EVENT1_VA_HI], 0x0000_0001);
+        assert_eq!(s.slots[SLOT_EVENT2_VA_LO], 0x3000_0000);
+        assert_eq!(s.slots[SLOT_EVENT2_VA_HI], 0x0000_0001);
     }
 }
