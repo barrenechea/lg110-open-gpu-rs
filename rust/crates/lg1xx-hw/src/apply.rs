@@ -24,20 +24,21 @@ use crate::slots::{
     ARENA_DESC_OFF_F_HL, ARENA_DESC_OFF_F_X11, ARENA_DESC_OFF_S45, BLEND_ADD,
     BLENDFACTOR_INV_SRC_ALPHA, BLENDFACTOR_ONE, BLENDFACTOR_SRC_ALPHA, BLENDFACTOR_ZERO,
     CB_BASE_VA, CB_PITCH_FORMAT, CB_SIZE, COLORMASK_A, COLORMASK_B, COLORMASK_G, COLORMASK_R,
-    DB_CTRL_Z_ENABLE, DB_CTRL_Z_WRITE, FACE_BACK, FACE_FRONT, FACE_NONE, INITIATOR_1ATTR_VARYING,
-    INITIATOR_2ATTR, INITIATOR_BIT30, INITIATOR_IA_BIT22, INITIATOR_PRIM_SHIFT, MAP_X11,
-    PRIM_TRIANGLES, SLOT_CB_BASE_HI, SLOT_CB_BASE_LO, SLOT_CB_BLEND_ALT32, SLOT_CB_BLEND_CTRL,
-    SLOT_CB_SIZE, SLOT_CB_SLICE, SLOT_CB_SRD_HI, SLOT_CB_SRD_LO, SLOT_CLEAR_A, SLOT_CLEAR_B,
-    SLOT_CLEAR_G, SLOT_CLEAR_R, SLOT_DB_CONTROL, SLOT_DB_DEPTH_VA_HI, SLOT_DB_DEPTH_VA_LO,
-    SLOT_DESC_A_LO, SLOT_DESC_B_LO, SLOT_DESC_BASE_LO, SLOT_DESC_C_LO, SLOT_DESC_D_LO,
-    SLOT_DESC_E_LO, SLOT_DESC_F_LO, SLOT_DESC_S45_LO, SLOT_DRAW1_CLEAR_A, SLOT_EVENT1_HEAD,
-    SLOT_EVENT1_PARAM, SLOT_EVENT1_VA_LO, SLOT_EVENT1_VALUE, SLOT_EVENT2_EXTRA, SLOT_EVENT2_HEAD,
-    SLOT_EVENT2_PARAM, SLOT_EVENT2_VA_LO, SLOT_EVENT2_VALUE, SLOT_GUARDBAND, SLOT_INITIATOR,
-    SLOT_MISC24, SLOT_MISC25, SLOT_MISC31, SLOT_MISC38, SLOT_MISC49, SLOT_RAST_CULL_BITS,
-    SLOT_VERTEX_COUNT, SLOT_VIEWPORT, SLOT_VIEWPORT_0, SLOT20_CULL_BACK, SLOT20_CULL_FRONT,
-    SLOT40_BLEND_ALL, SLOT40_BLEND_ENABLE, SLOT40_COMB_ADD, SLOT40_COMB_MASK, SLOT40_FACTOR_MASK,
-    SLOT40_FACTOR_ONE, SLOT40_FACTOR_ONE_MINUS_BIT, SLOT40_FACTOR_SRC_ALPHA, SLOT40_FACTOR_ZERO,
-    SLOT40_MASK_A, SLOT40_MASK_ALL, SLOT40_MASK_B, SLOT40_MASK_G, SLOT40_MASK_R, STATE_SLOTS,
+    DB_CTRL_Z_ENABLE, DB_CTRL_Z_WRITE, DRAW_PKG_DWORDS, FACE_BACK, FACE_FRONT, FACE_NONE,
+    GSPKT_DRAW, GSPKT_EVENT, GSPKT_NOP, IB_DWORDS, INITIATOR_1ATTR_VARYING, INITIATOR_2ATTR,
+    INITIATOR_BIT30, INITIATOR_IA_BIT22, INITIATOR_PRIM_SHIFT, MAP_X11, PRIM_TRIANGLES,
+    SLOT_CB_BASE_HI, SLOT_CB_BASE_LO, SLOT_CB_BLEND_ALT32, SLOT_CB_BLEND_CTRL, SLOT_CB_SIZE,
+    SLOT_CB_SLICE, SLOT_CB_SRD_HI, SLOT_CB_SRD_LO, SLOT_CLEAR_A, SLOT_CLEAR_B, SLOT_CLEAR_G,
+    SLOT_CLEAR_R, SLOT_DB_CONTROL, SLOT_DB_DEPTH_VA_HI, SLOT_DB_DEPTH_VA_LO, SLOT_DESC_A_LO,
+    SLOT_DESC_B_LO, SLOT_DESC_BASE_LO, SLOT_DESC_C_LO, SLOT_DESC_D_LO, SLOT_DESC_E_LO,
+    SLOT_DESC_F_LO, SLOT_DESC_S45_LO, SLOT_DRAW1_CLEAR_A, SLOT_EVENT1_HEAD, SLOT_EVENT1_PARAM,
+    SLOT_EVENT1_VA_LO, SLOT_EVENT1_VALUE, SLOT_EVENT2_EXTRA, SLOT_EVENT2_HEAD, SLOT_EVENT2_PARAM,
+    SLOT_EVENT2_VA_LO, SLOT_EVENT2_VALUE, SLOT_GUARDBAND, SLOT_INITIATOR, SLOT_MISC24, SLOT_MISC25,
+    SLOT_MISC31, SLOT_MISC38, SLOT_MISC49, SLOT_RAST_CULL_BITS, SLOT_VERTEX_COUNT, SLOT_VIEWPORT,
+    SLOT_VIEWPORT_0, SLOT20_CULL_BACK, SLOT20_CULL_FRONT, SLOT40_BLEND_ALL, SLOT40_BLEND_ENABLE,
+    SLOT40_COMB_ADD, SLOT40_COMB_MASK, SLOT40_FACTOR_MASK, SLOT40_FACTOR_ONE,
+    SLOT40_FACTOR_ONE_MINUS_BIT, SLOT40_FACTOR_SRC_ALPHA, SLOT40_FACTOR_ZERO, SLOT40_MASK_A,
+    SLOT40_MASK_ALL, SLOT40_MASK_B, SLOT40_MASK_G, SLOT40_MASK_R, STATE_SLOTS, gspkt,
 };
 use crate::srd::{cb_srd, zbuf_srd};
 use crate::types::{
@@ -345,6 +346,20 @@ pub fn set_vertex_count(s: &mut DrawState, n: u32) {
     s.slots[SLOT_VERTEX_COUNT] = n;
 }
 
+/// Write the CB surface base VA as a low and high dword pair at slot 20/21. C:
+/// `lg1xx_state.c:112` `lg1xx_draw_state_set_cb_base_va`. The C defines this
+/// setter with no call site in the current tree. The port keeps it for parity.
+pub fn set_cb_base_va(s: &mut DrawState, va: u64) {
+    set_va(s, SLOT_CB_BASE_LO, va);
+}
+
+/// Write the CB pitch and format word to slot 23. C: `lg1xx_state.c:118`
+/// `lg1xx_draw_state_set_viewport`. The C defines this setter with no call
+/// site in the current tree. The port keeps it for parity.
+pub fn set_viewport(s: &mut DrawState, v: u32) {
+    s.slots[SLOT_VIEWPORT] = v;
+}
+
 /// Convert a u32 to the usize the crate indexes and sizes with.
 fn u32_to_usize(x: u32) -> usize {
     // INFALLIBLE: every target this crate builds for has a 64-bit usize, so a
@@ -447,6 +462,95 @@ pub fn apply_desc_table(s: &mut DrawState, arena_va: u64, x11: bool) {
         arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_E)),
     );
     set_va(s, SLOT_DESC_F_LO, arena_va.wrapping_add(u64::from(off_f)));
+}
+
+/// Write the seven descriptor-table VA pairs from the arena base with the X11
+/// B, C and F offsets. C: `lg1xx_state.c:132` `lg1xx_draw_state_set_desc_table`.
+/// This is the always-X11 sibling of `apply_desc_table`, which takes an `x11`
+/// flag. The §70 in-vivo offsets are B 0x2c00, C 0x2b00 and F 0x3400, and the
+/// §42 per-frame entries B, C and F are required for the IB to render.
+pub fn set_desc_table(s: &mut DrawState, arena_va: u64) {
+    set_va(
+        s,
+        SLOT_DESC_BASE_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_BASE)),
+    );
+    set_va(
+        s,
+        SLOT_DESC_A_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_A)),
+    );
+    set_va(
+        s,
+        SLOT_DESC_B_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_B_X11)),
+    );
+    set_va(
+        s,
+        SLOT_DESC_C_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_C_X11)),
+    );
+    set_va(
+        s,
+        SLOT_DESC_D_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_D)),
+    );
+    set_va(
+        s,
+        SLOT_DESC_E_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_E)),
+    );
+    set_va(
+        s,
+        SLOT_DESC_F_LO,
+        arena_va.wrapping_add(u64::from(ARENA_DESC_OFF_F_X11)),
+    );
+}
+
+/// The DRAW GSPKT header word, the draw opcode with the 129-dword payload, the
+/// state slots plus the mode word. C: `lg1xx_state.c:207` writes it as
+/// `LG1XX_GSPKT(LG1XX_GSPKT_DRAW, LG1XX_STATE_SLOTS + 1)`.
+fn draw_header() -> u32 {
+    // INFALLIBLE: `STATE_SLOTS` is 128, so the payload is 129, a u32.
+    gspkt(
+        GSPKT_DRAW,
+        u32::try_from(STATE_SLOTS + 1).unwrap_or(u32::MAX),
+    )
+}
+
+/// Emit the DRAW package, the header, the 0x0f mode word and the 128 slots,
+/// 130 dwords, into `out`. C: `lg1xx_state.c:199` `lg1xx_draw_state_emit`.
+/// Returns 130 when `max_dw` reaches the package length, else 0. The C trusts
+/// `out` to hold at least `max_dw` dwords. The port documents the same trust,
+/// and a violation panics on the slice index instead of writing out of bounds.
+pub fn emit(s: &DrawState, out: &mut [u32], max_dw: usize) -> usize {
+    if max_dw < DRAW_PKG_DWORDS {
+        return 0;
+    }
+    out[0] = draw_header();
+    out[1] = 0x0000_000f;
+    out[2..(STATE_SLOTS + 2)].copy_from_slice(&s.slots[..STATE_SLOTS]);
+    DRAW_PKG_DWORDS
+}
+
+/// Emit the full 144-dword gfx IB, the preamble, the DRAW package, the trailer
+/// and the NOP padding, into `out`. C: `lg1xx_state.c:216`
+/// `lg1xx_draw_state_emit_ib`. Returns 144 when `max_dw` reaches the IB length,
+/// else 0. The C trusts `out` to hold at least `max_dw` dwords. The port
+/// documents the same trust and a violation panics on the slice index.
+pub fn emit_ib(s: &DrawState, out: &mut [u32], max_dw: usize) -> usize {
+    if max_dw < IB_DWORDS {
+        return 0;
+    }
+    out[0] = gspkt(GSPKT_EVENT, 1);
+    out[1] = 0x0000_0003;
+    emit(s, &mut out[2..], DRAW_PKG_DWORDS);
+    out[2 + DRAW_PKG_DWORDS] = gspkt(GSPKT_EVENT, 1);
+    out[2 + DRAW_PKG_DWORDS + 1] = 0x0000_0003;
+    for slot in &mut out[(2 + DRAW_PKG_DWORDS + 2)..IB_DWORDS] {
+        *slot = gspkt(GSPKT_NOP, 0);
+    }
+    IB_DWORDS
 }
 
 /// Write the attribute location table to slots 10/11 and 14..19, one byte per
@@ -2018,6 +2122,102 @@ mod tests {
         apply_desc_table(&mut s, u64::MAX, false);
         assert_eq!(s.slots[SLOT_DESC_B_LO], 0x0000_17ff);
         assert_eq!(s.slots[SLOT_DESC_B_LO + 1], 0x0000_0000);
+    }
+
+    /// `set_cb_base_va` writes the CB base VA as a lo/hi pair at slot 20/21, the
+    /// same split `set_va` performs. C anchor: `0x0000_0001_020d_0000` splits to
+    /// slot 20 0x020d0000 and slot 21 0x00000001.
+    #[test]
+    fn set_cb_base_va_writes_slot_twenty_twenty_one() {
+        let mut s = DrawState::default();
+        set_cb_base_va(&mut s, 0x0001_020d_0000);
+        assert_eq!(s.slots[SLOT_CB_BASE_LO], 0x020d_0000);
+        assert_eq!(s.slots[SLOT_CB_BASE_HI], 0x0000_0001);
+    }
+
+    /// `set_viewport` writes the pitch and format word to slot 23. C anchor: the
+    /// captured 0x0400ffff.
+    #[test]
+    fn set_viewport_writes_slot_twenty_three() {
+        let mut s = DrawState::default();
+        set_viewport(&mut s, 0x0400_ffff);
+        assert_eq!(s.slots[SLOT_VIEWPORT], 0x0400_ffff);
+    }
+
+    /// `set_desc_table` writes the seven descriptor VAs with the always-X11 B, C
+    /// and F offsets 0x2c00/0x2b00/0x3400. C anchor: arena 0x10000000 gives
+    /// slot 82 0x10002c00, slot 84 0x10002b00 and slot 106 0x10003400.
+    #[test]
+    fn set_desc_table_uses_the_x11_offsets() {
+        let mut s = DrawState::default();
+        set_desc_table(&mut s, 0x1000_0000);
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO], 0x1000_0000);
+        assert_eq!(s.slots[SLOT_DESC_A_LO], 0x1000_0100);
+        assert_eq!(s.slots[SLOT_DESC_B_LO], 0x1000_2c00);
+        assert_eq!(s.slots[SLOT_DESC_C_LO], 0x1000_2b00);
+        assert_eq!(s.slots[SLOT_DESC_D_LO], 0x1000_0080);
+        assert_eq!(s.slots[SLOT_DESC_E_LO], 0x1000_0200);
+        assert_eq!(s.slots[SLOT_DESC_F_LO], 0x1000_3400);
+        // The arena high half is 0, so every descriptor high word is 0. This
+        // pins the `set_va` high write on all seven pairs, not just the lows.
+        assert_eq!(s.slots[SLOT_DESC_BASE_LO + 1], 0);
+        assert_eq!(s.slots[SLOT_DESC_A_LO + 1], 0);
+        assert_eq!(s.slots[SLOT_DESC_B_LO + 1], 0);
+        assert_eq!(s.slots[SLOT_DESC_C_LO + 1], 0);
+        assert_eq!(s.slots[SLOT_DESC_D_LO + 1], 0);
+        assert_eq!(s.slots[SLOT_DESC_E_LO + 1], 0);
+        assert_eq!(s.slots[SLOT_DESC_F_LO + 1], 0);
+    }
+
+    /// `emit` writes the DRAW package, the 0x89 header with the 129-dword
+    /// payload, the 0x0f mode word and the 128 slots, and returns 130. C anchor:
+    /// `ib_000001.bin` dw[2] 0x00810089 and dw[3] 0x0000000f. A `max_dw` below
+    /// the package length returns 0 and writes nothing.
+    #[test]
+    fn emit_writes_the_draw_package() {
+        let mut s = DrawState::default();
+        s.slots[0] = 0x4101_0400;
+        s.slots[2] = 6;
+        s.slots[127] = 0x1234_5678;
+        let mut out = [0u32; DRAW_PKG_DWORDS];
+        let n = emit(&s, &mut out, DRAW_PKG_DWORDS);
+        assert_eq!(n, DRAW_PKG_DWORDS);
+        assert_eq!(out[0], 0x0081_0089);
+        assert_eq!(out[1], 0x0000_000f);
+        assert_eq!(out[2], 0x4101_0400);
+        assert_eq!(out[4], 6);
+        assert_eq!(out[129], 0x1234_5678);
+        let mut untouched = [0xdead_beef; DRAW_PKG_DWORDS];
+        let n0 = emit(&s, &mut untouched, DRAW_PKG_DWORDS - 1);
+        assert_eq!(n0, 0);
+        assert_eq!(untouched[0], 0xdead_beef);
+    }
+
+    /// `emit_ib` writes the 144-dword gfx IB, the 0x88 preamble, the DRAW package
+    /// at dw[2..132], the 0x88 trailer at dw[132..134] and the NOP padding to
+    /// dw[144], and returns 144. C anchor: `ib_000001.bin` dw[0] 0x00010088,
+    /// dw[132] 0x00010088 and dw[134..143] 0x00000080. A `max_dw` below the IB
+    /// length returns 0.
+    #[test]
+    fn emit_ib_writes_the_full_graphics_ib() {
+        let mut s = DrawState::default();
+        s.slots[0] = 0x4101_0400;
+        let mut out = [0u32; IB_DWORDS];
+        let n = emit_ib(&s, &mut out, IB_DWORDS);
+        assert_eq!(n, IB_DWORDS);
+        assert_eq!(out[0], 0x0001_0088);
+        assert_eq!(out[1], 0x0000_0003);
+        assert_eq!(out[2], 0x0081_0089);
+        assert_eq!(out[3], 0x0000_000f);
+        assert_eq!(out[4], 0x4101_0400);
+        assert_eq!(out[132], 0x0001_0088);
+        assert_eq!(out[133], 0x0000_0003);
+        assert_eq!(out[134], 0x0000_0080);
+        assert_eq!(out[143], 0x0000_0080);
+        let mut short = [0xdead_beef; IB_DWORDS];
+        let n0 = emit_ib(&s, &mut short, IB_DWORDS - 1);
+        assert_eq!(n0, 0);
+        assert_eq!(short[0], 0xdead_beef);
     }
 
     /// `attr_table` writes `attr[i] = i` as bytes at 0x28+i and 0x38+(i-8). C

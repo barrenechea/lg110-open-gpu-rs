@@ -31,6 +31,24 @@ pub const IB_DWORDS_DUAL: usize = 272;
 /// 128 slots. C: `lg1xx_state.h:39` `LG1XX_DRAW_PKG_DWORDS 130`.
 pub const DRAW_PKG_DWORDS: usize = 130;
 
+/// The GSPKT NOP opcode. C: `lg1xx_state.h:42` `LG1XX_GSPKT_NOP 0x80`.
+pub const GSPKT_NOP: u32 = 0x80;
+
+/// The GSPKT event opcode, the undocumented frame or segment sync. C:
+/// `lg1xx_state.h:43` `LG1XX_GSPKT_EVENT 0x88`.
+pub const GSPKT_EVENT: u32 = 0x88;
+
+/// The GSPKT draw opcode, the 3D draw with a 129-dword payload. C:
+/// `lg1xx_state.h:44` `LG1XX_GSPKT_DRAW 0x89`.
+pub const GSPKT_DRAW: u32 = 0x89;
+
+/// Pack a GSPKT header word from the opcode and the payload length. C:
+/// `lg1xx_state.h:45` `LG1XX_GSPKT(OP, N)`.
+#[must_use]
+pub const fn gspkt(op: u32, n: u32) -> u32 {
+    (op & 0xff) | ((n & 0xffff) << 16)
+}
+
 // ---------------------------------------------------------------------------
 // State-block slot indices. C: `lg1xx_state.h:48` to `:344` and
 // `lg1xx_state_map.h:155` to `:430`.
@@ -768,5 +786,18 @@ mod tests {
     fn map_flag_and_prim_match_the_c_macros() {
         assert_eq!(MAP_X11, 1);
         assert_eq!(PRIM_TRIANGLES, 4);
+    }
+
+    /// The GSPKT opcodes and the header packing must match the C macros, so a
+    /// transcription error fails here at the definition site. C:
+    /// `lg1xx_state.h:42` to `:45`.
+    #[test]
+    fn gspkt_constants_match_the_c_macros() {
+        assert_eq!(GSPKT_NOP, 0x80);
+        assert_eq!(GSPKT_EVENT, 0x88);
+        assert_eq!(GSPKT_DRAW, 0x89);
+        assert_eq!(gspkt(GSPKT_DRAW, 129), 0x0081_0089);
+        assert_eq!(gspkt(GSPKT_EVENT, 1), 0x0001_0088);
+        assert_eq!(gspkt(GSPKT_NOP, 0), 0x0000_0080);
     }
 }
