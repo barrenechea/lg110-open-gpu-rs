@@ -12,6 +12,26 @@ use crate::{
 const PROFILE_EDITION: &str = "2024";
 const MESA_RUST_VERSION: &str = "1.85";
 
+/// Crates Mesa vendors, so a mesa-profile crate may depend on one and meson
+/// builds it as a wrap (`RUST_PORT.md` 13.4 and 13.6).
+const MESA_VENDED: &[&str] = &[
+    "bitflags",
+    "elf",
+    "hashbrown",
+    "indexmap",
+    "libc",
+    "log",
+    "once_cell",
+    "paste",
+    "proc-macro2",
+    "quote",
+    "rustc-hash",
+    "rustix",
+    "syn",
+    "thiserror",
+    "zerocopy",
+];
+
 /// Runs every gate the workspace must pass before a commit.
 pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let ws = &paths.workspace;
@@ -184,8 +204,9 @@ fn profile_crates(metadata: &Value) -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 /// Names the first mesa-profile rule a package breaks. `workspace_members`
-/// holds every crate in this workspace, which a mesa-profile crate may depend
-/// on. Anything else that is a normal dependency is external and fails.
+/// holds every crate in this workspace and `MESA_VENDED` the crates Mesa
+/// vendors, both of which a mesa-profile crate may depend on. Anything else
+/// that is a normal dependency is external and fails.
 fn profile_rule_broken(
     package: &Value,
     version: &str,
@@ -217,10 +238,12 @@ fn profile_rule_broken(
         .ok_or("package without dependencies")?
         .iter()
         .any(|dependency| {
+            let name = dependency["name"].as_str().unwrap_or_default();
             dependency["kind"].is_null()
-                && !workspace_members.iter().any(|member| {
-                    member.as_str() == dependency["name"].as_str().unwrap_or_default()
-                })
+                && !workspace_members
+                    .iter()
+                    .any(|member| member.as_str() == name)
+                && !MESA_VENDED.contains(&name)
         });
     if has_external_dependency {
         return Ok(Some(String::from("has an external dependency")));
@@ -378,6 +401,23 @@ mod tests {
         let actual = profile_crates(&metadata).unwrap();
 
         assert_eq!(actual, vec!["a".to_owned(), "lg1xx-isa".to_owned()]);
+    }
+
+    /// A mesa-profile crate may depend on a crate Mesa vendors, so `rustix`
+    /// passes the external-dependency rule. Negative control: dropping the
+    /// `MESA_VENDED.contains` exclusion in `profile_rule_broken` fails this.
+    #[test]
+    fn profile_crates_allows_a_vendored_dependency() {
+        let mut crate_a = package("a", Some("1.85"), &["lib"]);
+        crate_a["dependencies"] = json!([{ "name": "rustix", "kind": null }]);
+        let metadata = json!({ "packages": [
+            package("xtask", Some(env!("CARGO_PKG_RUST_VERSION")), &["bin"]),
+            crate_a,
+        ]});
+
+        let actual = profile_crates(&metadata).unwrap();
+
+        assert_eq!(actual, vec!["a".to_owned()]);
     }
 
     #[test]

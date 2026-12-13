@@ -1,0 +1,18 @@
+[package]
+name = "lg1xx-winsys"
+version = "0.1.0"
+description = "The LG110 winsys: the DRM ioctl layer and the buffer object, VA manager, context, submit, fence and syncobj objects over the gsgpu kernel driver"
+publish = false
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rustix = { workspace = true }
+
+[lints]
+workspace = true
