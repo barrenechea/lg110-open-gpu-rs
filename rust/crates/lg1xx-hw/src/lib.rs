@@ -18,6 +18,7 @@
 pub mod apply;
 pub mod arena;
 pub mod pitch;
+pub mod readback;
 pub mod slots;
 pub mod srd;
 pub mod surface;
