@@ -19,5 +19,6 @@ pub mod apply;
 pub mod pitch;
 pub mod slots;
 pub mod srd;
+pub mod surface;
 pub mod tile;
 pub mod types;
