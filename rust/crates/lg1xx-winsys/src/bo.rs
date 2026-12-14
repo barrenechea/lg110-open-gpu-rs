@@ -5,24 +5,29 @@
 //! the device it was created on. It ports `lg1xx_bo_create` (`:551`),
 //! `lg1xx_bo_from_handle` (`:970`), `lg1xx_bo_handle` (`:630`),
 //! `lg1xx_bo_size` (`:636`), `lg1xx_bo_winsys` (`:642`), `lg1xx_bo_va`
-//! (`:809`) and `lg1xx_bo_query_info` (`:990`).
+//! (`:809`), `lg1xx_bo_query_info` (`:990`), `lg1xx_bo_map` (`:648`),
+//! `lg1xx_bo_map_fresh` (`:699`) and `lg1xx_bo_unmap` (`:724`).
 //!
 //! Unit 15c lands the buffer object core: the GEM create and the handle wrap,
-//! the accessors and the creation-info query. The CPU mapping lands with the
-//! `BoMapping` slice, the GPU VA mapping with a later slice, and the destroy,
-//! the reference, the wait-idle, the metadata and the prime export/import with
-//! later slices. The create-failure `fprintf` (`lg1xx_winsys.c:577`) lands with
-//! the log sink at P7 (`RUST_PORT.md` 6.5).
+//! the accessors and the creation-info query. Unit 15d lands the CPU mapping:
+//! the `map` field as an owned `CpuMap` RAII mapping and `map`, `map_fresh`
+//! and `unmap` over `GEM_MMAP` and `mmap`. The GPU VA mapping lands with a
+//! later slice, and the destroy, the reference, the wait-idle, the metadata
+//! and the prime export/import with later slices. The create-failure `fprintf`
+//! (`:577`) and the map diagnostics (`:689`, `:711`, `:718`) land with the log
+//! sink at P7 (`RUST_PORT.md` 6.5).
 
 use core::mem;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lg1xx_uapi::{
-    DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_OP, GSGPU_GEM_OP_GET_GEM_CREATE_INFO,
-    GemCreate, GemCreateIn, GemOp,
+    DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_MMAP, DRM_IOCTL_GSGPU_GEM_OP,
+    GSGPU_GEM_OP_GET_GEM_CREATE_INFO, GemCreate, GemCreateIn, GemMmap, GemOp,
 };
 use rustix::io::Errno;
+use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use crate::device::Device;
 use crate::ioctl::lg1xx_ioctl;
@@ -39,11 +44,61 @@ pub struct BoInfo {
     pub flags: u64,
 }
 
+/// An owned CPU mapping of a BO, `mmap`'d over the GEM and `munmap`'d on drop.
+///
+/// The RAII form of the C `void *map` field (`lg1xx_winsys.c:545`), which the C
+/// releases with `munmap` in `lg1xx_bo_unmap` (`:727`) and `lg1xx_bo_destroy`
+/// (`:602`). The `Drop` releases the mapping once, so a BO cannot leak it. The
+/// `len` is captured at map time. The C `munmap`s with the live `bo->size`, which
+/// the create and import fix (`:562`, `:942`), so the captured length equals the
+/// C re-read and a size mutation after mapping would diverge.
+#[derive(Debug)]
+pub struct CpuMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl CpuMap {
+    /// The mapped byte pointer, the C `void *` (`lg1xx_winsys.c:545`).
+    #[must_use]
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+}
+
+impl Drop for CpuMap {
+    fn drop(&mut self) {
+        // SAFETY: the kernel rounds the mmap length up to the page size, so
+        // `ptr` is a live region of at least `len` bytes, and `munmap` releases
+        // it once. The C ignores the `munmap` return at `lg1xx_winsys.c:727` and
+        // `:602`, so the port ignores it too.
+        unsafe {
+            let _ = munmap(self.ptr.cast::<core::ffi::c_void>(), self.len);
+        }
+    }
+}
+
+// SAFETY: the C `bo->map` is a plain `void *` the driver shares across its
+// threads, the `refcnt` the driver updates atomically at `lg1xx_winsys.c:595`
+// and `:621` and the `__sync_synchronize` at `:1870` and `:2105` showing the
+// cross-thread use, and the mmap region is a process-wide stable address. The C
+// mutates the pointer through a shared pointer. The port mutates it through
+// `&mut self`, which is at least as exclusive, so moving the pointer across
+// threads is safe.
+unsafe impl Send for CpuMap {}
+// SAFETY: `&CpuMap` exposes the stable pointer through `as_ptr` and the pointee
+// is writable, matching the C shared `void *` that the driver writes the IB ring
+// at `lg1xx_winsys.c:1803` and reads the fence across the `__sync_synchronize`
+// barriers at `:1870` and `:2105`, so the cross-thread synchronization matches
+// the C barriers.
+unsafe impl Sync for CpuMap {}
+
 /// The buffer object: owns a GEM handle and the device it was created on.
 ///
 /// Subset mirror of the C `struct lg1xx_bo` (`lg1xx_winsys.c:541`) reduced to
-/// the fields this slice ports. The `map` field, the CPU mapping, lands with
-/// the `BoMapping` slice, and the `refcnt` is replaced by `Arc`.
+/// the fields the ported slices cover. The `map` field, the CPU mapping, is an
+/// owned `CpuMap` RAII mapping, the C `void *map` (`:545`) with its
+/// `MAP_FAILED` sentinel. The `refcnt` (`:547`) is replaced by `Arc`.
 #[derive(Debug)]
 pub struct Bo {
     /// The device the BO lives on, shared so the BO reaches the fd. The C
@@ -54,9 +109,60 @@ pub struct Bo {
     handle: u32,
     /// The allocation size in bytes (`lg1xx_winsys.c:544`).
     size: u64,
+    /// The CPU mapping, an owned `CpuMap`, `None` when unmapped
+    /// (`lg1xx_winsys.c:545`). The C uses a `void *` with the `MAP_FAILED`
+    /// sentinel. `None` is the Rust form of that sentinel.
+    map: Option<CpuMap>,
     /// The GPU VA if mapped, 0 if not (`lg1xx_winsys.c:546`). Raw `u64`,
     /// joining the planned `GpuVa` newtype in `RUST_PORT.md` 5.2.
     va: u64,
+}
+
+/// The retry count for one `lg1xx_bo_map` call, the C S4 map-retry self-check
+/// (`lg1xx_winsys.c:660`), extracted as a pure function over the env bytes so a
+/// test pins it, the `should_retry` shape (`ioctl.rs`). The C defaults 3 and
+/// lets `LG1XX_MAP_RETRY` override the count clamped to at least 1
+/// (`lg1xx_winsys.c:654`, `:668-672`).
+fn parse_retry_count(env: Option<&[u8]>) -> i32 {
+    // The C skips the override for an unset (NULL) or empty value, so both keep
+    // the default 3 (lg1xx_winsys.c:669).
+    let bytes = match env {
+        Some(b) if !b.is_empty() => b,
+        _ => return 3,
+    };
+    // The C `atoi` at lg1xx_winsys.c:670 is (int)strtol over the getenv bytes:
+    // skip the C isspace set, read an optional sign and the digit run, stop at
+    // the first non-digit, and truncate the accumulated value to int. The i32
+    // wrapping accumulation is that low-32-bit truncation, so a value past
+    // i32::MAX wraps like the C cast ("4294967298" gives 2). This matches the C
+    // for the whole i64 range. A value past i64::MAX diverges from the C ERANGE
+    // saturation, an edge the debug knob never reaches.
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], 0x09..=0x0d | 0x20) {
+        i += 1;
+    }
+    let negative = i < bytes.len() && bytes[i] == b'-';
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut acc: i32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        acc = acc
+            .wrapping_mul(10)
+            .wrapping_add(i32::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    let value = if negative { acc.wrapping_neg() } else { acc };
+    value.max(1)
+}
+
+/// Reads `LG1XX_MAP_RETRY` per call, matching the C `getenv` inside
+/// `lg1xx_bo_map` (`lg1xx_winsys.c:668`), and returns the clamped count. The
+/// `var_os` read hands the parse the encoded bytes, the isel.rs getenv-knob
+/// pattern, so a non-UTF-8 value reaches the parse as bytes like the C `getenv`.
+fn map_retry_attempts() -> i32 {
+    let raw = std::env::var_os("LG1XX_MAP_RETRY");
+    parse_retry_count(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 impl Bo {
@@ -109,19 +215,22 @@ impl Bo {
             device,
             handle,
             size,
+            map: None,
             va: 0,
         }))
     }
 
     /// Mirror of the C `lg1xx_bo_from_handle` (`lg1xx_winsys.c:970`): wrap an
     /// already-valid GEM handle as a BO without a GEM create. The C zeroes the
-    /// struct (`:972`), so the size and the VA start at 0.
+    /// struct (`:972`) and sets the map to `MAP_FAILED` (`:979`), so the port
+    /// starts the size, the VA and the map at 0, 0 and `None`.
     #[must_use]
     pub fn from_handle(device: Arc<Device>, handle: u32) -> Arc<Bo> {
         Arc::new(Bo {
             device,
             handle,
             size: 0,
+            map: None,
             va: 0,
         })
     }
@@ -201,11 +310,169 @@ impl Bo {
         info.flags = create.domain_flags;
         Ok(())
     }
+
+    /// Mirror of the C `lg1xx_bo_map` (`lg1xx_winsys.c:648`): map the BO into
+    /// the CPU address space and cache the mapping, returning the byte view of
+    /// the C `void *` return, which the C callers assign to the `uint32_t *`
+    /// `ib_map` field (declared `lg1xx_winsys.c:1720`, assigned `:1769`).
+    ///
+    /// A cached mapping is returned without a new ioctl, matching the C
+    /// `if (bo->map != MAP_FAILED) return bo->map` (`:657`). The S4 map-retry
+    /// self-check (`lg1xx_winsys.c:660`) bounds the retry (`:674`) to 3 attempts,
+    /// `LG1XX_MAP_RETRY` overrides the count and clamps it to at least 1
+    /// (`:668-672`), and a failed attempt backs off 1 ms (`:686`). A failed map
+    /// is never cached, so the next call retries, matching the C (`:680-683`). The
+    /// C gates each attempt on the ioctl return (`r == 0`, `:677`). `lg1xx_ioctl`
+    /// returns `Ok` only for a non-negative kernel return and `GEM_MMAP` returns 0
+    /// on success, so the `Ok` arm is that gate. The C failure `fprintf` (`:689`)
+    /// lands with the log sink at P7.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when every attempt fails, carrying the errno of the last
+    /// failure, matching the C `MAP_FAILED` return with `errno` set.
+    pub fn map(&mut self) -> std::io::Result<*mut u8> {
+        if let Some(map) = &self.map {
+            return Ok(map.ptr);
+        }
+
+        let attempts = map_retry_attempts();
+
+        // The C passes bo->size straight to mmap as a size_t (lg1xx_winsys.c:678).
+        // On the 64-bit targets usize and u64 are the same width, so the try is
+        // lossless and the error arm is defensive.
+        let len = usize::try_from(self.size).map_err(|_| std::io::Error::from(Errno::INVAL))?;
+
+        // The C leaves errno from the last failed attempt (lg1xx_winsys.c:674).
+        let mut last_err: Option<Errno> = None;
+        // SAFETY: GemMmap is a union of zeroable integer fields, so the
+        // zeroed value is valid, matching the C `= {0}` at :650. The C zeroes
+        // the union once and re-sets only in.handle per attempt (:675).
+        let mut mm = unsafe { mem::zeroed::<GemMmap>() };
+        for attempt in 0..attempts {
+            mm.r#in.handle = self.handle;
+
+            // SAFETY: the request matches the gsgpu GEM_MMAP numbering and the
+            // argument pointer is a live GemMmap the kernel reads and writes,
+            // matching the lg1xx_ioctl contract.
+            match unsafe {
+                lg1xx_ioctl(
+                    &self.device.fd,
+                    DRM_IOCTL_GSGPU_GEM_MMAP,
+                    core::ptr::from_mut(&mut mm).cast::<core::ffi::c_void>(),
+                )
+            } {
+                Ok(_) => {
+                    // SAFETY: the GEM_MMAP ioctl wrote the address into the
+                    // union's out arm, so reading it is safe.
+                    let addr = unsafe { mm.out.addr_ptr };
+                    // SAFETY: a null pointer lets the kernel pick the address,
+                    // the descriptor is the device fd and the offset is the GEM
+                    // address the ioctl returned, matching the C mmap at :678.
+                    match unsafe {
+                        mmap(
+                            core::ptr::null_mut(),
+                            len,
+                            ProtFlags::READ | ProtFlags::WRITE,
+                            MapFlags::SHARED,
+                            &self.device.fd,
+                            addr,
+                        )
+                    } {
+                        Ok(ptr) => {
+                            let map_ptr = ptr.cast::<u8>();
+                            self.map = Some(CpuMap { ptr: map_ptr, len });
+                            return Ok(map_ptr);
+                        }
+                        Err(errno) => last_err = Some(errno),
+                    }
+                }
+                Err(errno) => last_err = Some(errno),
+            }
+
+            if attempt + 1 < attempts {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // INFALLIBLE: `map_retry_attempts` returns at least 1 (`parse_retry_count`
+        // clamps it), so the loop body runs at least once and every non-returning
+        // path sets `last_err`.
+        Err(std::io::Error::from(last_err.unwrap_or(Errno::INTR)))
+    }
+
+    /// Mirror of the C `lg1xx_bo_map_fresh` (`lg1xx_winsys.c:699`): map the BO
+    /// into the CPU address space without caching, returning an owned mapping
+    /// the caller releases with its `Drop`. The C returns a fresh `void *` the
+    /// caller `munmap`s (`lg1xx_winsys.c:953`, `:960`). The owned `CpuMap`
+    /// replaces that manual `munmap`. The C `if (!bo)` guard at `:705-706` is
+    /// carried by the reference type, a reference is never null. The C gates on
+    /// the ioctl return (`if (r)`, `:710`). `lg1xx_ioctl` returns `Ok` only for a
+    /// non-negative kernel return and `GEM_MMAP` returns 0 on success, so `?`
+    /// propagates the C failure. The C diagnostics (`:711`, `:718`) land with the
+    /// log sink at P7.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the `GEM_MMAP` or the `mmap` fails, matching the C
+    /// `MAP_FAILED` return.
+    pub fn map_fresh(&self) -> std::io::Result<CpuMap> {
+        // SAFETY: GemMmap is a union of zeroable integer fields, so the zeroed
+        // value is valid, matching the C `= {0}` at :701.
+        let mut mm = unsafe { mem::zeroed::<GemMmap>() };
+        mm.r#in.handle = self.handle;
+
+        // SAFETY: the request matches the gsgpu GEM_MMAP numbering and the
+        // argument pointer is a live GemMmap the kernel reads and writes,
+        // matching the lg1xx_ioctl contract.
+        unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_GEM_MMAP,
+                core::ptr::from_mut(&mut mm).cast::<core::ffi::c_void>(),
+            )?;
+        }
+
+        // SAFETY: the GEM_MMAP ioctl wrote the address into the union's out arm.
+        let addr = unsafe { mm.out.addr_ptr };
+        // The C passes bo->size straight to mmap as a size_t (lg1xx_winsys.c:715).
+        // On the 64-bit targets usize and u64 are the same width, so the try is
+        // lossless and the error arm is defensive.
+        let len = usize::try_from(self.size).map_err(|_| std::io::Error::from(Errno::INVAL))?;
+        // SAFETY: a null pointer lets the kernel pick the address, the descriptor
+        // is the device fd and the offset is the GEM address the ioctl returned,
+        // matching the C mmap at :715.
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &self.device.fd,
+                addr,
+            )
+        }?;
+
+        Ok(CpuMap {
+            ptr: ptr.cast::<u8>(),
+            len,
+        })
+    }
+
+    /// Mirror of the C `lg1xx_bo_unmap` (`lg1xx_winsys.c:724`): release the
+    /// cached CPU mapping. Dropping the `Option` runs the `CpuMap` `Drop`, which
+    /// `munmap`s the region, matching the C `munmap(bo->map, bo->size)` at
+    /// `:727` and the reset to `MAP_FAILED` at `:728`. An unmapped BO is a
+    /// no-op, matching the C `if (bo->map != MAP_FAILED)` guard at `:726`.
+    pub fn unmap(&mut self) {
+        self.map = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::mm::{MprotectFlags, mprotect};
 
     /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
     /// so the device info falls back to the C defaults.
@@ -287,5 +554,132 @@ mod tests {
         let result = bo.query_info(&mut info);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// Maps an anonymous region and wraps it as a `CpuMap`, a valid mapping for
+    /// the cache and unmap tests, which need a mapped BO without a kernel GEM.
+    fn anon_map(len: usize) -> CpuMap {
+        // SAFETY: a null pointer lets the kernel pick the address, the length
+        // and the protections are the caller's, and a private anonymous mapping
+        // needs no descriptor, so the mmap is valid.
+        let ptr = unsafe {
+            rustix::mm::mmap_anonymous(
+                core::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE,
+            )
+        }
+        .expect("anonymous mmap");
+        CpuMap {
+            ptr: ptr.cast::<u8>(),
+            len,
+        }
+    }
+
+    /// When the kernel does not answer the `GEM_MMAP`, the map fails and the
+    /// error reaches the caller, matching the C `MAP_FAILED` return.
+    /// Negative control: returning `Ok` on the failure path instead of `Err`
+    /// fails the `is_err` assert.
+    #[test]
+    fn bo_map_rejects_when_the_gem_mmap_is_rejected() {
+        let device = Arc::new(null_device());
+        let mut bo = Bo::from_handle(device, 0x1234);
+        let result = Arc::get_mut(&mut bo).expect("unique bo").map();
+        assert!(result.is_err());
+    }
+
+    /// When the kernel does not answer the `GEM_MMAP`, the fresh map fails and
+    /// the error reaches the caller, matching the C `MAP_FAILED` return.
+    /// Negative control: returning `Ok` on the failure path instead of `Err`
+    /// fails the `is_err` assert.
+    #[test]
+    fn bo_map_fresh_rejects_when_the_gem_mmap_is_rejected() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        let result = bo.map_fresh();
+        assert!(result.is_err());
+    }
+
+    /// A cached mapping is returned without a new ioctl, matching the C
+    /// `if (bo->map != MAP_FAILED) return bo->map`. The pre-set mapping is an
+    /// anonymous region, so the cached path needs no kernel GEM.
+    /// Negative control: dropping the cached short-circuit makes the map reach
+    /// the `GEM_MMAP` ioctl and return `Err` on `/dev/null`, which fails the
+    /// `is_ok` assert.
+    #[test]
+    fn bo_map_returns_the_cached_mapping_without_an_ioctl() {
+        let device = Arc::new(null_device());
+        let mut bo = Bo::from_handle(device, 0x1234);
+        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        b.map = Some(anon_map(4096));
+        let cached = b.map.as_ref().expect("cached").as_ptr();
+        let result = b.map();
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), cached);
+    }
+
+    /// `unmap` releases the cached mapping so the next `map` re-attempts the
+    /// ioctl, matching the C `munmap` and the `MAP_FAILED` reset guarded by
+    /// `if (bo->map != MAP_FAILED)` at `lg1xx_winsys.c:726-728`.
+    /// Negative control: an `unmap` that does not clear the cache makes the next
+    /// `map` return the cached pointer (`Ok`), which fails the `is_err` assert.
+    #[test]
+    fn bo_unmap_releases_the_mapping_so_the_next_map_retries() {
+        let device = Arc::new(null_device());
+        let mut bo = Bo::from_handle(device, 0x1234);
+        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        b.map = Some(anon_map(4096));
+        b.unmap();
+        // The cache is gone, so the next map reaches the GEM_MMAP ioctl and
+        // fails on /dev/null.
+        let result = b.map();
+        assert!(result.is_err());
+    }
+
+    /// The retry count pins the C default and clamp over a table, byte-for-byte
+    /// with the C `atoi`: an unset or empty value keeps 3, "0" and "-3" clamp to
+    /// 1, " 3 " parses to 3, "abc" clamps to 1, "3abc" gives 3 (atoi stops at the
+    /// first non-digit) and the out-of-range "4294967298" gives 2 (the C
+    /// `(int)strtol` truncates the low 32 bits). A non-UTF-8 first byte gives 1,
+    /// atoi reading no digit. The clone matches the C for the whole i64 range. A
+    /// value past `i64::MAX` diverges, recorded at `parse_retry_count`.
+    /// Negative control: dropping the `.max(1)` clamp makes the "0", "-3" and
+    /// "abc" arms return 0, -3 and 0, which fails their asserts, and replacing
+    /// the `atoi` clone with the strict `parse::<i32>` makes the "3abc" and
+    /// "4294967298" arms return 1 and 1, which fails their asserts.
+    #[test]
+    fn map_retry_count_pins_the_c_default_and_clamp() {
+        assert_eq!(parse_retry_count(None), 3);
+        assert_eq!(parse_retry_count(Some(b"")), 3);
+        assert_eq!(parse_retry_count(Some(b"0")), 1);
+        assert_eq!(parse_retry_count(Some(b"-3")), 1);
+        assert_eq!(parse_retry_count(Some(b" 3 ")), 3);
+        assert_eq!(parse_retry_count(Some(b"abc")), 1);
+        assert_eq!(parse_retry_count(Some(b"3abc")), 3);
+        assert_eq!(parse_retry_count(Some(b"4294967298")), 2);
+        assert_eq!(parse_retry_count(Some(b"\x803")), 1);
+    }
+
+    /// The `CpuMap` `Drop` releases the region with `munmap`, matching the C
+    /// `munmap` at `lg1xx_winsys.c:727` and `:602`. An unmapped region makes
+    /// `mprotect` return ENOMEM, while a leaked region would succeed. The length
+    /// is 64 KiB, well above the sibling `anon_map(4096)` regions, so no parallel
+    /// mapping re-covers the whole dropped range and the `mprotect` probe stays
+    /// deterministic.
+    /// Negative control: removing the `munmap` from `Drop` leaves the region
+    /// mapped, the post-drop `mprotect` succeeds, which fails the `is_err`
+    /// assert.
+    #[test]
+    fn cpu_map_drop_releases_the_region() {
+        let map = anon_map(65536);
+        let ptr = map.as_ptr();
+        drop(map);
+        // SAFETY: `ptr` is a page-aligned region of 65536 bytes that the `Drop`
+        // unmapped, so `mprotect` on the now-unmapped range is a valid call.
+        let result =
+            unsafe { mprotect(ptr.cast::<core::ffi::c_void>(), 65536, MprotectFlags::READ) };
+        assert!(result.is_err(), "the dropped region should be unmapped");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
     }
 }
