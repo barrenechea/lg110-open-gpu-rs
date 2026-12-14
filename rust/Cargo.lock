@@ -60,6 +60,7 @@ version = "0.1.0"
 name = "lg1xx-winsys"
 version = "0.1.0"
 dependencies = [
+ "lg1xx-uapi",
  "rustix",
 ]
 

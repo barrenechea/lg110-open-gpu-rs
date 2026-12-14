@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+lg1xx-uapi = { path = "../lg1xx-uapi" }
 rustix = { workspace = true }
 
 [lints]

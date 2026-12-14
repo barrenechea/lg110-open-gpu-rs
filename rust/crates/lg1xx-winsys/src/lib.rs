@@ -12,9 +12,10 @@
 //! heap the C reference uses.
 //!
 //! Unit 15a lands the crate skeleton and the ioctl retry layer, the
-//! `lg1xx_ioctl` wrapper every winsys call goes through. The device, buffer
-//! object, VA manager, context, submit, fence and syncobj objects land across
-//! the rest of unit 15, each checked against the C reference
-//! (`RUST_PORT.md` 6.4).
+//! `lg1xx_ioctl` wrapper every winsys call goes through. Unit 15b lands the
+//! device object and the device info query. The buffer object, VA manager,
+//! context, submit, fence and syncobj objects land across the rest of unit 15,
+//! each checked against the C reference (`RUST_PORT.md` 6.4).
 
+pub mod device;
 mod ioctl;

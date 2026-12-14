@@ -24,15 +24,6 @@ use rustix::ioctl::{Ioctl, Opcode, ioctl};
 /// The caller supplies a valid `fd`, a `request` that matches the gsgpu ioctl
 /// numbering, and an `arg` pointer whose size and mutability the ioctl expects.
 /// This is the same contract the C `lg1xx_ioctl` relies on.
-// The expect applies only outside `cfg(test)`, because a test calls this and
-// the winsys callers land in the later unit 15 slices.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "its winsys callers land in the later unit 15 slices"
-    )
-)]
 pub(crate) unsafe fn lg1xx_ioctl<F: AsFd>(
     fd: F,
     request: u32,
@@ -45,8 +36,11 @@ pub(crate) unsafe fn lg1xx_ioctl<F: AsFd>(
 
     // SAFETY: the request and the arg pointer come from the caller and match
     // the C `lg1xx_ioctl` contract, and the gsgpu driver upholds its side.
-    // `IS_MUTATING` is true, the safe default, and correct for the gsgpu
-    // `IOWR` ioctls that write results back into the buffer.
+    // `IS_MUTATING` is true, the safe default that serves this shared wrapper.
+    // The gsgpu `IOWR` ioctls write results back into the buffer. The three
+    // gsgpu `IOW` ioctls (`INFO`, `GEM_VA` and `SCHED`) do not. The kernel
+    // reads the buffer and does not write it back, so true over-approximates
+    // those calls safely.
     unsafe impl Ioctl for RawIoctl {
         type Output = i32;
         const IS_MUTATING: bool = true;
