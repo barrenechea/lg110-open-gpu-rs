@@ -14,9 +14,10 @@
 //! Unit 15a lands the crate skeleton and the ioctl retry layer, the
 //! `lg1xx_ioctl` wrapper every winsys call goes through. Unit 15b lands the
 //! device object and the device info query. Unit 15c lands the buffer object
-//! core. Unit 15d lands the buffer object CPU mapping. The VA manager, context,
-//! submit, fence and syncobj objects land across the rest of unit 15, each
-//! checked against the C reference (`RUST_PORT.md` 6.4).
+//! core. Unit 15d lands the buffer object CPU mapping. Unit 15e lands the
+//! buffer object GPU VA mapping. The VA manager, context, submit, fence and
+//! syncobj objects land across the rest of unit 15, each checked against the C
+//! reference (`RUST_PORT.md` 6.4).
 
 pub mod bo;
 pub mod device;

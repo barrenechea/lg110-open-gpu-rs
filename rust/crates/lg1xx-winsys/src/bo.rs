@@ -6,16 +6,18 @@
 //! `lg1xx_bo_from_handle` (`:970`), `lg1xx_bo_handle` (`:630`),
 //! `lg1xx_bo_size` (`:636`), `lg1xx_bo_winsys` (`:642`), `lg1xx_bo_va`
 //! (`:809`), `lg1xx_bo_query_info` (`:990`), `lg1xx_bo_map` (`:648`),
-//! `lg1xx_bo_map_fresh` (`:699`) and `lg1xx_bo_unmap` (`:724`).
+//! `lg1xx_bo_map_fresh` (`:699`), `lg1xx_bo_unmap` (`:724`),
+//! `lg1xx_bo_va_map` (`:733`) and `lg1xx_bo_va_unmap` (`:762`).
 //!
 //! Unit 15c lands the buffer object core: the GEM create and the handle wrap,
 //! the accessors and the creation-info query. Unit 15d lands the CPU mapping:
 //! the `map` field as an owned `CpuMap` RAII mapping and `map`, `map_fresh`
-//! and `unmap` over `GEM_MMAP` and `mmap`. The GPU VA mapping lands with a
-//! later slice, and the destroy, the reference, the wait-idle, the metadata
-//! and the prime export/import with later slices. The create-failure `fprintf`
-//! (`:577`) and the map diagnostics (`:689`, `:711`, `:718`) land with the log
-//! sink at P7 (`RUST_PORT.md` 6.5).
+//! and `unmap` over `GEM_MMAP` and `mmap`. Unit 15e lands the GPU VA mapping:
+//! `va_map` and `va_unmap` over `GEM_VA`. The destroy, the reference, the
+//! wait-idle, the metadata and the prime export/import with later slices. The
+//! create-failure `fprintf` (`:577`), the map diagnostics (`:689`, `:711`,
+//! `:718`), the va-map diagnostics (`:748`) and the unmap-failure trace (`:786`)
+//! land with the log sink at P7 (`RUST_PORT.md` 6.5).
 
 use core::mem;
 
@@ -24,7 +26,8 @@ use std::time::Duration;
 
 use lg1xx_uapi::{
     DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_MMAP, DRM_IOCTL_GSGPU_GEM_OP,
-    GSGPU_GEM_OP_GET_GEM_CREATE_INFO, GemCreate, GemCreateIn, GemMmap, GemOp,
+    DRM_IOCTL_GSGPU_GEM_VA, GSGPU_GEM_OP_GET_GEM_CREATE_INFO, GSGPU_VA_OP_MAP, GSGPU_VA_OP_UNMAP,
+    GSGPU_VM_PAGE_READABLE, GSGPU_VM_PAGE_WRITEABLE, GemCreate, GemCreateIn, GemMmap, GemOp, GemVa,
 };
 use rustix::io::Errno;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -467,6 +470,97 @@ impl Bo {
     pub fn unmap(&mut self) {
         self.map = None;
     }
+
+    /// Mirror of the C `lg1xx_bo_va_map` (`lg1xx_winsys.c:733`): map the BO into
+    /// the GPU virtual address space at `va_address` and record the VA on the
+    /// BO. The C returns the VA on success and 0 on failure after an `fprintf`
+    /// (`:748`). `lg1xx_ioctl` returns `Ok` only for a non-negative kernel
+    /// return and the kernel `gsgpu_gem_va_ioctl` returns 0 on success, so `?`
+    /// is the C `if (r)` gate (`:747`). The C failure `fprintf` lands with the
+    /// log sink at P7.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the `GEM_VA` map fails, matching the C 0 return.
+    pub fn va_map(
+        &mut self,
+        va_address: u64,
+        offset_in_bo: u64,
+        map_size: u64,
+        flags: u32,
+    ) -> std::io::Result<u64> {
+        // The C zeroes the GemVa at lg1xx_winsys.c:736 and sets the six fields
+        // below, so pad stays 0.
+        let mut va = GemVa {
+            handle: self.handle,
+            pad: 0,
+            operation: GSGPU_VA_OP_MAP,
+            flags,
+            va_address,
+            offset_in_bo,
+            map_size,
+        };
+
+        // SAFETY: the request matches the gsgpu GEM_VA numbering and the
+        // argument pointer is a live GemVa the kernel reads, matching the
+        // lg1xx_ioctl contract.
+        unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_GEM_VA,
+                core::ptr::from_mut(&mut va).cast::<core::ffi::c_void>(),
+            )
+        }?;
+
+        self.va = va_address;
+        Ok(va_address)
+    }
+
+    /// Mirror of the C `lg1xx_bo_va_unmap` (`lg1xx_winsys.c:762`): unmap the BO
+    /// from the GPU VA at `va_address` and clear the BO's VA when it matches.
+    /// The C returns void and fires the `GEM_VA` unmap. Its only use of the
+    /// result is a byte-neutral failure trace gated by the knob at `:784`, which
+    /// lands with the log sink at P7, so the port discards the result. The C
+    /// `if (!va_address)` guard (`:766`) makes a zero address a no-op. The
+    /// T-VA-FREE path (`:797`) returns the VA interval to the `VaManager` when
+    /// `LG1XX_VA_FREE` is on and lands with the `VaManager` slice, and the
+    /// unmap-failure trace lands with the log sink at P7.
+    pub fn va_unmap(&mut self, va_address: u64) {
+        if va_address == 0 {
+            return;
+        }
+
+        // The C zeroes the GemVa at lg1xx_winsys.c:764 and sets the six fields
+        // below, so pad stays 0.
+        let mut va = GemVa {
+            handle: self.handle,
+            pad: 0,
+            operation: GSGPU_VA_OP_UNMAP,
+            flags: GSGPU_VM_PAGE_READABLE | GSGPU_VM_PAGE_WRITEABLE,
+            va_address,
+            offset_in_bo: 0,
+            map_size: self.size,
+        };
+
+        // The C only reads the unmap result for a failure trace, so the port
+        // discards it.
+        // SAFETY: the request matches the gsgpu GEM_VA numbering and the
+        // argument pointer is a live GemVa the kernel reads, matching the
+        // lg1xx_ioctl contract.
+        let _ = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_GEM_VA,
+                core::ptr::from_mut(&mut va).cast::<core::ffi::c_void>(),
+            )
+        };
+
+        // T-VA-FREE (:797) lands here with the VaManager slice.
+
+        if self.va == va_address {
+            self.va = 0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -681,5 +775,44 @@ mod tests {
             unsafe { mprotect(ptr.cast::<core::ffi::c_void>(), 65536, MprotectFlags::READ) };
         assert!(result.is_err(), "the dropped region should be unmapped");
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+    }
+
+    /// When the kernel does not answer the `GEM_VA`, the map fails and the
+    /// error reaches the caller, matching the C 0 return at `lg1xx_winsys.c:754`,
+    /// and the BO's VA stays unchanged, matching the C setting `bo->va` only
+    /// after the ioctl succeeds (`:757`).
+    /// Negative control: dropping the `?` on the ioctl makes the map return
+    /// `Ok`, which fails the `is_err` assert, and setting `va` before the ioctl
+    /// stores the requested VA on the failed map, which fails the `assert_eq`.
+    #[test]
+    fn bo_va_map_rejects_and_leaves_the_va_unchanged() {
+        let device = Arc::new(null_device());
+        let mut bo = Bo::from_handle(device, 0x1234);
+        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        let result = b.va_map(0x1000_0000, 0, 4096, 0);
+        assert!(result.is_err());
+        assert_eq!(b.va(), 0);
+    }
+
+    /// `va_unmap` clears the BO's VA when it matches the mapped address and
+    /// leaves it when it does not, matching the C `if (bo->va == va_address)`
+    /// guard at `lg1xx_winsys.c:804`.
+    /// Negative control: dropping the VA reset leaves the old VA on the match
+    /// case, and resetting the VA unconditionally clears it on the mismatch
+    /// case, each failing its `assert_eq`.
+    #[test]
+    fn bo_va_unmap_guards_the_va_reset_on_a_match() {
+        let device = Arc::new(null_device());
+        let mut bo = Bo::from_handle(Arc::clone(&device), 0x1234);
+        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        b.va = 0x1000_0000;
+        b.va_unmap(0x1000_0000);
+        assert_eq!(b.va(), 0);
+
+        let mut bo2 = Bo::from_handle(Arc::clone(&device), 0x1234);
+        let b2 = Arc::get_mut(&mut bo2).expect("unique bo");
+        b2.va = 0x2000_0000;
+        b2.va_unmap(0x1000_0000);
+        assert_eq!(b2.va(), 0x2000_0000);
     }
 }
