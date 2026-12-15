@@ -323,7 +323,7 @@ pub fn image_srd_level(
 }
 
 // P-SRD: the closed SRD constructors, bit-faithful ports of the closed
-// gsgpu_dri.so functions. The C block at lg1xx_state_map.c:527 cites the ELF
+// gsgpu driver functions. The C block at lg1xx_state_map.c:527 cites the ELF
 // addresses and the corpus constants. The tables and literals below are copied
 // from the closed .rodata and the disassembly, not rewritten.
 
