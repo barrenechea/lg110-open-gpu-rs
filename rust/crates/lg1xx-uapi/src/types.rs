@@ -54,6 +54,17 @@ pub union GemCreate {
     pub out: GemCreateOut,
 }
 
+/// The core DRM `struct drm_gem_close` (`bridge/libdrm-gsgpu/include/drm/drm.h:601`),
+/// the argument of `DRM_IOCTL_GEM_CLOSE`. The core DRM ioctls live in `drm.h`,
+/// not the gsgpu `gsgpu_drm.h`, and the Bo destroy fires it to release the GEM
+/// handle, since the kernel does not reference-count handles (`drm.h:1106`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GemClose {
+    pub handle: u32,
+    pub pad: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoListIn {

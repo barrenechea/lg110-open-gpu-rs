@@ -61,6 +61,13 @@ const LIBDRM_ONLY: &[&str] = &[
     "GSGPU_FAMILY_GS",
 ];
 
+/// Core `drm.h` aggregates the Rust uAPI mirrors, not `gsgpu_drm.h` types. The
+/// kernel `gsgpu_drm.h` includes `drm.h`, so these are part of the kernel uAPI
+/// surface, but the `gsgpu_drm.h` scan strips the included `drm.h`, so the
+/// rust-only check would flag them. The compiler still sees the `drm.h` through
+/// the include, so the layout and constant facts verify them.
+const DRM_H_AGGREGATES: &[&str] = &["struct drm_gem_close"];
+
 trait CType {
     fn base() -> String;
 
@@ -339,6 +346,7 @@ fn check_completeness(
     let mut problems: Vec<String> = header_only_problems(&kernel, &rust, &[])
         .into_iter()
         .chain(rust_only_problems(&kernel, &rust))
+        .chain(drm_h_aggregates_problems(&rust))
         .map(|problem| format!("{KERNEL_HEADER}: {problem}"))
         .collect();
     problems.extend(
@@ -607,9 +615,13 @@ fn rust_only_problems(header: &CHeader, rust: &RustMirror) -> Vec<String> {
     }
     for (c_type, rust_members) in &rust.members {
         let Some(c_members) = header.types.aggregates.get(c_type) else {
-            problems.push(format!(
-                "{c_type} is listed in Rust, but the header lacks it"
-            ));
+            // A core drm.h aggregate is on DRM_H_AGGREGATES, the gsgpu_drm.h
+            // scan strips the included drm.h, and the compiler verifies it.
+            if !DRM_H_AGGREGATES.contains(&c_type.as_str()) {
+                problems.push(format!(
+                    "{c_type} is listed in Rust, but the header lacks it"
+                ));
+            }
             continue;
         };
         for member in rust_members
@@ -622,6 +634,16 @@ fn rust_only_problems(header: &CHeader, rust: &RustMirror) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Lists stale `DRM_H_AGGREGATES` entries, those with no Rust mirror.
+fn drm_h_aggregates_problems(rust: &RustMirror) -> Vec<String> {
+    DRM_H_AGGREGATES
+        .iter()
+        .copied()
+        .filter(|&name| !rust.members.contains_key(name))
+        .map(|name| format!("allowlisted core aggregate {name} has no Rust mirror"))
+        .collect()
 }
 
 /// Emits a type-compatibility fact for a member, or None when the mirrored spelling equals the member's header type, since that fact would be a tautology and the member's own layout facts are emitted separately.
@@ -658,6 +680,7 @@ fn constants() -> Result<Vec<(&'static str, i128)>, Box<dyn Error>> {
         DRM_GSGPU_FENCE_TO_HANDLE,
         DRM_GSGPU_SCHED,
         DRM_GSGPU_HWSEMA_OP,
+        DRM_IOCTL_GEM_CLOSE,
         DRM_IOCTL_GSGPU_GEM_CREATE,
         DRM_IOCTL_GSGPU_GEM_MMAP,
         DRM_IOCTL_GSGPU_CTX,
@@ -856,6 +879,7 @@ uapi_layouts! {
     struct GemCreateIn = "struct drm_gsgpu_gem_create_in", { bo_size, alignment, domains, domain_flags },
     struct GemCreateOut = "struct drm_gsgpu_gem_create_out", { handle, pad = "_pad" },
     union GemCreate = "union drm_gsgpu_gem_create", { r#in, out },
+    struct GemClose = "struct drm_gem_close", { handle, pad },
     struct BoListIn = "struct drm_gsgpu_bo_list_in", { operation, list_handle, bo_number, bo_info_size, bo_info_ptr },
     struct BoListEntry = "struct drm_gsgpu_bo_list_entry", { bo_handle, bo_priority },
     struct BoListOut = "struct drm_gsgpu_bo_list_out", { list_handle, pad = "_pad" },

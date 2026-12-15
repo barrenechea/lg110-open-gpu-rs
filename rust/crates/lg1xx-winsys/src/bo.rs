@@ -7,7 +7,8 @@
 //! `lg1xx_bo_size` (`:636`), `lg1xx_bo_winsys` (`:642`), `lg1xx_bo_va`
 //! (`:809`), `lg1xx_bo_query_info` (`:990`), `lg1xx_bo_map` (`:648`),
 //! `lg1xx_bo_map_fresh` (`:699`), `lg1xx_bo_unmap` (`:724`),
-//! `lg1xx_bo_va_map` (`:733`) and `lg1xx_bo_va_unmap` (`:762`).
+//! `lg1xx_bo_va_map` (`:733`), `lg1xx_bo_va_unmap` (`:762`) and
+//! `lg1xx_bo_destroy` (`:587`).
 //!
 //! Unit 15c lands the buffer object core: the GEM create and the handle wrap,
 //! the accessors and the creation-info query. Unit 15d lands the CPU mapping:
@@ -15,11 +16,13 @@
 //! and `unmap` over `GEM_MMAP` and `mmap`. Unit 15e lands the GPU VA mapping:
 //! `va_map` and `va_unmap` over `GEM_VA`. Unit 15g lands the T-VA-FREE path in
 //! `va_unmap`, returning the VA interval to the manager under `LG1XX_VA_FREE`.
-//! The destroy, the reference, the
-//! wait-idle, the metadata and the prime export/import with later slices. The
-//! create-failure `fprintf` (`:577`), the map diagnostics (`:689`, `:711`,
-//! `:718`), the va-map diagnostics (`:748`) and the unmap-failure trace (`:786`)
-//! land with the log sink at P7 (`RUST_PORT.md` 6.5).
+//! Unit 15i lands the destroy: the `Drop` runs the C `bo_destroy` release path,
+//! the va unmap, the munmap and the `GEM_CLOSE`, with the `Arc` replacing the
+//! C `refcnt`. The reference, the wait-idle, the metadata and the prime
+//! export/import land with later slices. The create-failure `fprintf` (`:577`),
+//! the map diagnostics (`:689`, `:711`, `:718`), the va-map diagnostics (`:748`)
+//! and the unmap-failure trace (`:786`) land with the log sink at P7
+//! (`RUST_PORT.md` 6.5).
 
 use core::mem;
 
@@ -27,9 +30,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lg1xx_uapi::{
-    DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_MMAP, DRM_IOCTL_GSGPU_GEM_OP,
-    DRM_IOCTL_GSGPU_GEM_VA, GSGPU_GEM_OP_GET_GEM_CREATE_INFO, GSGPU_VA_OP_MAP, GSGPU_VA_OP_UNMAP,
-    GSGPU_VM_PAGE_READABLE, GSGPU_VM_PAGE_WRITEABLE, GemCreate, GemCreateIn, GemMmap, GemOp, GemVa,
+    DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_MMAP,
+    DRM_IOCTL_GSGPU_GEM_OP, DRM_IOCTL_GSGPU_GEM_VA, GSGPU_GEM_OP_GET_GEM_CREATE_INFO,
+    GSGPU_VA_OP_MAP, GSGPU_VA_OP_UNMAP, GSGPU_VM_PAGE_READABLE, GSGPU_VM_PAGE_WRITEABLE, GemClose,
+    GemCreate, GemCreateIn, GemMmap, GemOp, GemVa,
 };
 use rustix::io::Errno;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -574,10 +578,57 @@ impl Bo {
     }
 }
 
+/// The release path of the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). The C
+/// decrements `refcnt` and returns early while it is still above zero, then at
+/// zero unmaps the GPU VA, munmaps the CPU mapping, fires `GEM_CLOSE` on the
+/// handle and frees the struct. The Rust `Arc` replaces the `refcnt`, so this
+/// Drop is the zero point and runs that release path. The C `FREE` at `:609` is
+/// the struct drop itself.
+impl Drop for Bo {
+    fn drop(&mut self) {
+        // The C guards `if (bo->va)` at lg1xx_winsys.c:598 before the va
+        // unmap, so the port guards the same.
+        if self.va != 0 {
+            self.va_unmap(self.va);
+        }
+
+        // The C munmaps a live mapping at lg1xx_winsys.c:602 before the
+        // GEM_CLOSE at `:606`. Setting the map to None runs the `CpuMap` munmap
+        // now, keeping that order, and an already-None map is a no-op that
+        // matches the C `MAP_FAILED` guard.
+        self.map = None;
+
+        // The C fires GEM_CLOSE at lg1xx_winsys.c:606 and ignores its result,
+        // so the port discards it.
+        if self.handle != 0 {
+            let mut close = GemClose {
+                handle: self.handle,
+                pad: 0,
+            };
+            // SAFETY: the request matches the core DRM GEM_CLOSE numbering and
+            // the argument pointer is a live GemClose the kernel reads, matching
+            // the lg1xx_ioctl contract.
+            let _ = unsafe {
+                lg1xx_ioctl(
+                    &self.device.fd,
+                    DRM_IOCTL_GEM_CLOSE,
+                    core::ptr::from_mut(&mut close).cast::<core::ffi::c_void>(),
+                )
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustix::mm::{MprotectFlags, mprotect};
+    use std::sync::Mutex;
+
+    /// Serializes the tests that drive `LG1XX_VA_FREE`, so one test's `set_var`
+    /// cannot land between another's `set_var` and its read of the knob, which
+    /// would otherwise hand the wrong value to a parallel drop or unmap.
+    static VA_FREE_KNOB: Mutex<()> = Mutex::new(());
 
     /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
     /// so the device info falls back to the C defaults.
@@ -836,6 +887,7 @@ mod tests {
     /// off arm, failing the one assert.
     #[test]
     fn bo_va_unmap_frees_the_interval_under_the_knob() {
+        let _knob = VA_FREE_KNOB.lock().expect("VA_FREE_KNOB not poisoned");
         // SAFETY: edition 2024 makes set_var unsafe because setenv can
         // reallocate the environ array while another thread reads it in var_os.
         // The suite runs in parallel, so the race exists. It is test-only, a
@@ -858,6 +910,38 @@ mod tests {
         let b2 = Arc::get_mut(&mut bo2).expect("unique bo");
         b2.va_unmap(va2);
         assert_eq!(device2.with_vamgr(|m| m.live_count()), 1);
+
+        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_VA_FREE") };
+    }
+
+    /// The Bo Drop runs the C `bo_destroy` release path (`lg1xx_winsys.c:598`).
+    /// With `LG1XX_VA_FREE` on, dropping a BO that holds a VA returns the
+    /// interval to the manager, which the live count shows. The C fires the va
+    /// unmap at `:598` when the refcnt hits zero, which in Rust is the Drop. The
+    /// `GEM_CLOSE` arm at `:606` finds no handler on the null device, so its
+    /// number and layout are pinned by the uapi test and its success path is
+    /// unexercised until the parity harness lands. Negative control: removing the
+    /// va unmap arm from the Drop leaves the interval live, failing the zero
+    /// assert.
+    #[test]
+    fn bo_drop_returns_the_va_to_the_manager() {
+        let _knob = VA_FREE_KNOB.lock().expect("VA_FREE_KNOB not poisoned");
+        // SAFETY: edition 2024 makes set_var unsafe because setenv can
+        // reallocate the environ array while another thread reads it in var_os.
+        // The suite runs in parallel, so the race exists. It is test-only, a
+        // concurrent read may see a stale or absent entry, and it is accepted.
+        unsafe { std::env::set_var("LG1XX_VA_FREE", "1") };
+        let device = Arc::new(null_device());
+        let va = device.with_vamgr(|m| m.alloc(4096));
+        assert_eq!(va, 0x1_0000_0000);
+        let mut bo = Bo::from_handle(Arc::clone(&device), 0x1234);
+        {
+            let b = Arc::get_mut(&mut bo).expect("unique bo");
+            b.va = va;
+        }
+        drop(bo);
+        assert_eq!(device.with_vamgr(|m| m.live_count()), 0);
 
         // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
         unsafe { std::env::remove_var("LG1XX_VA_FREE") };

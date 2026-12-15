@@ -141,6 +141,57 @@ fn header_only_allowlist_hides_its_entries() {
     );
 }
 
+#[test]
+fn rust_only_allowlist_hides_a_core_drm_aggregate() {
+    let header = synthetic_header();
+    let rust = RustMirror::new().unwrap();
+    let actual = rust_only_problems(&header, &rust);
+
+    // struct drm_gem_close is a core drm.h aggregate on DRM_H_AGGREGATES, the
+    // synthetic header lacks it, and the allowlist keeps it out of the problems.
+    assert!(
+        !actual
+            .iter()
+            .any(|problem| problem.contains("struct drm_gem_close")),
+        "{actual:#?}"
+    );
+    // A Rust type the synthetic header lacks and is not allowlisted is still
+    // flagged, so the allowlist does not skip the whole check. Negative control:
+    // dropping the DRM_H_AGGREGATES guard flags struct drm_gem_close and fails
+    // the first assert.
+    assert!(
+        actual
+            .iter()
+            .any(|problem| problem.contains("is listed in Rust, but the header lacks it")),
+        "{actual:#?}"
+    );
+}
+
+#[test]
+fn drm_h_aggregates_allowlist_flags_a_stale_entry() {
+    let mut rust = RustMirror::new().unwrap();
+    // The real mirror carries struct drm_gem_close, so the entry is not stale.
+    let live = drm_h_aggregates_problems(&rust);
+    assert!(
+        !live
+            .iter()
+            .any(|problem| problem.contains("struct drm_gem_close")),
+        "{live:#?}"
+    );
+
+    // Negative control: clearing the mirrors leaves the entry stale and the
+    // check flags it. A check that never flags fails this assert, and one that
+    // flags the live mirror fails the first.
+    rust.members.clear();
+    let stale = drm_h_aggregates_problems(&rust);
+    assert!(
+        stale
+            .iter()
+            .any(|problem| problem.contains("struct drm_gem_close")),
+        "{stale:#?}"
+    );
+}
+
 fn libdrm_header_with_enum_constant(name: &str) -> CHeader {
     CHeader {
         types: scan(&format!("enum {{ {name} = 999 }};")).unwrap(),

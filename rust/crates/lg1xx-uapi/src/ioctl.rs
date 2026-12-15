@@ -1,6 +1,6 @@
 use crate::types::{
-    BoList, Cs, Ctx, FenceToHandle, GemCreate, GemMetadata, GemMmap, GemOp, GemUserptr, GemVa,
-    GemWaitIdle, HwSema, Info, Sched, Vm, WaitCs, WaitFences,
+    BoList, Cs, Ctx, FenceToHandle, GemClose, GemCreate, GemMetadata, GemMmap, GemOp, GemUserptr,
+    GemVa, GemWaitIdle, HwSema, Info, Sched, Vm, WaitCs, WaitFences,
 };
 
 pub const DRM_GSGPU_GEM_CREATE: u32 = 0x00;
@@ -40,6 +40,11 @@ pub const DRM_IOCTL_GSGPU_FENCE_TO_HANDLE: u32 =
 pub const DRM_IOCTL_GSGPU_SCHED: u32 = drm_iow::<Sched>(DRM_GSGPU_SCHED);
 pub const DRM_IOCTL_GSGPU_HWSEMA_OP: u32 = drm_iowr::<HwSema>(DRM_GSGPU_HWSEMA_OP);
 
+/// The core DRM `DRM_IOCTL_GEM_CLOSE` (`bridge/libdrm-gsgpu/include/drm/drm.h:1116`),
+/// `DRM_IOW(0x09, struct drm_gem_close)`. The core DRM ioctls sit below
+/// `DRM_COMMAND_BASE`, so this uses `ioc_core`, not `ioc`.
+pub const DRM_IOCTL_GEM_CLOSE: u32 = ioc_core::<GemClose>(IOC_WRITE, 0x09);
+
 const DRM_IOCTL_BASE: u32 = 0x64;
 const DRM_COMMAND_BASE: u32 = 0x40;
 const IOC_WRITE: u32 = 1;
@@ -54,15 +59,21 @@ const fn drm_iowr<T>(nr: u32) -> u32 {
     ioc::<T>(IOC_READ | IOC_WRITE, nr)
 }
 
+const fn ioc<T>(dir: u32, nr: u32) -> u32 {
+    ioc_core::<T>(dir, DRM_COMMAND_BASE + nr)
+}
+
+/// Core DRM ioctl encoding (`drm.h`). The core ioctls, unlike the gsgpu driver
+/// ioctls, do not add `DRM_COMMAND_BASE` to the nr, so this omits it.
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     reason = "const fn cannot use TryFrom, and the assert bounds the size to 14 bits"
 )]
-const fn ioc<T>(dir: u32, nr: u32) -> u32 {
+const fn ioc_core<T>(dir: u32, nr: u32) -> u32 {
     let size = size_of::<T>();
     assert!(size < IOC_SIZE_LIMIT);
-    (dir << 30) | ((size as u32) << 16) | (DRM_IOCTL_BASE << 8) | (DRM_COMMAND_BASE + nr)
+    (dir << 30) | ((size as u32) << 16) | (DRM_IOCTL_BASE << 8) | nr
 }
 
 #[cfg(test)]
@@ -76,5 +87,15 @@ mod tests {
         let actual = DRM_IOCTL_GSGPU_GEM_CREATE;
 
         assert_eq!(actual, expected_amdgpu_gem_create);
+    }
+
+    /// The core `DRM_IOCTL_GEM_CLOSE` is `DRM_IOW(0x09, drm_gem_close)`, which on
+    /// the asm-generic encoding is `0x4008_6409`, and `drm_gem_close` is two u32
+    /// (`drm.h:601`). Negative control: using `ioc` instead of `ioc_core`
+    /// adds `DRM_COMMAND_BASE`, giving `0x4008_6449`, which fails the number.
+    #[test]
+    fn gem_close_matches_the_core_drm_number_and_layout() {
+        assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
+        assert_eq!(size_of::<GemClose>(), 8);
     }
 }
