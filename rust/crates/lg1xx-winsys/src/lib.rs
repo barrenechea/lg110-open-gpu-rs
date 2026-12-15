@@ -21,11 +21,14 @@
 //! and VMID accessors, `lg1xx_winsys_va_alloc`, `lg1xx_winsys_va_reserve`,
 //! `lg1xx_winsys_reserve_vmid` and `lg1xx_winsys_unreserve_vmid`. Unit 15i lands
 //! the buffer object destroy, the `Drop` release path of `lg1xx_bo_destroy` with
-//! the core `DRM_IOCTL_GEM_CLOSE`. The context, submit, fence and syncobj
-//! objects land across the rest of unit 15, each checked against the C reference
-//! (`RUST_PORT.md` 6.4).
+//! the core `DRM_IOCTL_GEM_CLOSE`. Unit 15j lands the context core, the `Ctx`
+//! object that builds the shared fence and ring BOs and frees them, mirroring
+//! the C `struct lg1xx_ctx` create, destroy and accessors. The bo list, submit,
+//! fence and syncobj objects land across the rest of unit 15, each checked
+//! against the C reference (`RUST_PORT.md` 6.4).
 
 pub mod bo;
+pub mod ctx;
 pub mod device;
 mod ioctl;
 pub mod vamgr;
