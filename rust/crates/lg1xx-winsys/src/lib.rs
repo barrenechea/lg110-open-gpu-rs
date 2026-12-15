@@ -26,11 +26,15 @@
 //! the C `struct lg1xx_ctx` create, destroy and accessors. Unit 15k lands the
 //! context bo-list group, the shared bo-list set, the residency entry build and
 //! the `BO_LIST` create and destroy ioctls, with the update branch staged for
-//! the submit unit, mirroring the C `lg1xx_ctx_bo_list_*` functions. The submit,
-//! fence and syncobj objects land across the rest of unit 15, each checked
-//! against the C reference (`RUST_PORT.md` 6.4).
+//! the submit unit, mirroring the C `lg1xx_ctx_bo_list_*` functions. Unit 15l
+//! lands the command stream, the `Cs` object that borrows the context ring and
+//! fence BOs and builds the index buffer, mirroring the C `struct lg1xx_cs`
+//! create, destroy and accessor functions. The submit, fence and syncobj objects
+//! land across the rest of unit 15, each checked against the C reference
+//! (`RUST_PORT.md` 6.4).
 
 pub mod bo;
+pub mod cs;
 pub mod ctx;
 pub mod device;
 mod ioctl;

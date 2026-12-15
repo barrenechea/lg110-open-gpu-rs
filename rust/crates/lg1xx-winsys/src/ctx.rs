@@ -29,10 +29,14 @@ use crate::device::Device;
 use crate::ioctl::lg1xx_ioctl;
 
 /// Ring BO size, the C `LG1XX_RING_SIZE` (`lg1xx_winsys.c:1042`). The ring BO
-/// must be at least 64 KiB (§75) and the closed stack uses 192 KiB.
-const RING_SIZE: u64 = 196_608;
-/// Shared fence BO size, the C `LG1XX_FENCE_SZ` (`lg1xx_winsys.c:1043`).
-const FENCE_SZ: u64 = 16_384;
+/// must be at least 64 KiB (§75) and the closed stack uses 192 KiB. The command
+/// stream memsets this length over the ring map at `lg1xx_winsys.c:1772` and
+/// `:1835`, so it is the one owner of the value.
+pub(crate) const RING_SIZE: u64 = 196_608;
+/// Shared fence BO size, the C `LG1XX_FENCE_SZ` (`lg1xx_winsys.c:1043`). The
+/// command stream reads the fence value over this map at `lg1xx_winsys.c:1866`,
+/// so it is the one owner of the value.
+pub(crate) const FENCE_SZ: u64 = 16_384;
 /// Fixed GFX ring VA, the C `LG1XX_RING_GFX_VA` (`lg1xx_winsys.c:1052`).
 const RING_GFX_VA: u64 = 0x1_0106_0000;
 /// Fixed DMA ring VA, the C `LG1XX_RING_DMA_VA` (`lg1xx_winsys.c:1053`).
@@ -246,6 +250,57 @@ impl Ctx {
         }
         self.bo_list_handle
     }
+
+    /// The GFX ring BO, the C `ctx->ring_gfx_bo` (`lg1xx_winsys.c:1060`). The
+    /// command stream borrows it at `:1767` and `:1830`. The C reaches it by
+    /// direct field access in the same file, the crate-internal method gives the
+    /// cross-module reach with the Ctx fields staying private.
+    pub(crate) fn ring_gfx_bo(&self) -> &Arc<Bo> {
+        &self.ring_gfx_bo
+    }
+
+    /// The GFX ring VA, the C `ctx->ring_gfx_va` (`lg1xx_winsys.c:1061`). The
+    /// command stream copies it at `:1768` and `:1831`.
+    pub(crate) fn ring_gfx_va(&self) -> u64 {
+        self.ring_gfx_va
+    }
+
+    /// The DMA ring BO, the C `ctx->ring_dma_bo` (`lg1xx_winsys.c:1062`). The
+    /// command stream borrows it at `:1827`.
+    pub(crate) fn ring_dma_bo(&self) -> &Arc<Bo> {
+        &self.ring_dma_bo
+    }
+
+    /// The DMA ring VA, the C `ctx->ring_dma_va` (`lg1xx_winsys.c:1063`). The
+    /// command stream copies it at `:1828`.
+    pub(crate) fn ring_dma_va(&self) -> u64 {
+        self.ring_dma_va
+    }
+
+    /// The shared fence BO, the C `ctx->fence_bo` (`lg1xx_winsys.c:1059`). The
+    /// command stream reads it in `cs_read_fence` at `:1866`.
+    pub(crate) fn fence_bo(&self) -> &Arc<Bo> {
+        &self.fence_bo
+    }
+
+    /// Build a context on a null device with the BO fields wrapped from handles,
+    /// bypassing the Ctx create, which needs the kernel CTX ioctl the null
+    /// device lacks. The ring VAs are zero, so the Drop returns no reservation.
+    /// The context and command-stream tests build a context this way.
+    #[cfg(test)]
+    pub(crate) fn null(device: &Arc<Device>, ctx_id: u32) -> Ctx {
+        Ctx {
+            device: Arc::clone(device),
+            ctx_id,
+            fence_bo: Bo::from_handle(Arc::clone(device), 0x100),
+            ring_gfx_bo: Bo::from_handle(Arc::clone(device), 0x200),
+            ring_gfx_va: 0,
+            ring_dma_bo: Bo::from_handle(Arc::clone(device), 0x300),
+            ring_dma_va: 0,
+            bo_list_handle: 0,
+            global_bos: Vec::new(),
+        }
+    }
 }
 
 /// Borrow the sole-owner Bo mutably. `Bo::create` returns the only `Arc`
@@ -453,23 +508,6 @@ mod tests {
         Device::new(&fd).expect("device new")
     }
 
-    /// Build a context on a null device with the BO fields wrapped from handles,
-    /// bypassing the Ctx create, which needs the kernel CTX ioctl the null
-    /// device lacks. The ring VAs are zero, so the Drop returns no reservation.
-    fn null_ctx(device: &Arc<Device>, ctx_id: u32) -> Ctx {
-        Ctx {
-            device: Arc::clone(device),
-            ctx_id,
-            fence_bo: Bo::from_handle(Arc::clone(device), 0x100),
-            ring_gfx_bo: Bo::from_handle(Arc::clone(device), 0x200),
-            ring_gfx_va: 0,
-            ring_dma_bo: Bo::from_handle(Arc::clone(device), 0x300),
-            ring_dma_va: 0,
-            bo_list_handle: 0,
-            global_bos: Vec::new(),
-        }
-    }
-
     /// `ctx_ring_va` reserves the fixed VA on a free window and falls back to a
     /// first-fit alloc when the reserve returns zero, matching the C
     /// `lg1xx_ctx_ring_va` (`lg1xx_winsys.c:1071`). The null device seeds the
@@ -495,7 +533,7 @@ mod tests {
     #[test]
     fn ctx_accessors_return_the_id_and_the_device() {
         let device = Arc::new(null_device());
-        let ctx = null_ctx(&device, 7);
+        let ctx = Ctx::null(&device, 7);
         assert_eq!(ctx.ctx_id(), 7);
         assert_eq!(ctx.winsys().fd(), device.fd());
     }
@@ -515,7 +553,7 @@ mod tests {
         let dma_va = device.with_vamgr(|m| m.alloc(RING_SIZE));
         assert_eq!(gfx_va, 0x1_0000_0000);
         assert_eq!(dma_va, 0x1_0003_0000);
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         ctx.ring_gfx_va = gfx_va;
         ctx.ring_dma_va = dma_va;
         drop(ctx);
@@ -530,7 +568,7 @@ mod tests {
     #[test]
     fn bo_list_add_dedups_by_identity() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         let a = Bo::from_handle(Arc::clone(&device), 0x400);
         let b = Bo::from_handle(Arc::clone(&device), 0x500);
         let c = Bo::from_handle(Arc::clone(&device), 0x600);
@@ -550,7 +588,7 @@ mod tests {
     #[test]
     fn bo_list_add_caps_at_max_bos() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         for i in 0u32..33 {
             ctx.bo_list_add(&Bo::from_handle(Arc::clone(&device), 0x1000 + i));
         }
@@ -565,7 +603,7 @@ mod tests {
     #[test]
     fn bo_list_add_holds_a_strong_reference() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         let bo = Bo::from_handle(Arc::clone(&device), 0x900);
         assert_eq!(Arc::strong_count(&bo), 1);
         ctx.bo_list_add(&bo);
@@ -588,7 +626,7 @@ mod tests {
     #[test]
     fn build_bo_list_entries() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         let mut entries = [BoListEntry::default(); MAX_BOS + 3];
         let n = ctx.build_bo_list(&[], &mut entries);
         assert_eq!(n, 3);
@@ -619,7 +657,7 @@ mod tests {
     #[test]
     fn bo_list_create_returns_the_existing_handle() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         ctx.bo_list_handle = 42;
         assert_eq!(ctx.bo_list_create(), 42);
     }
@@ -631,7 +669,7 @@ mod tests {
     #[test]
     fn bo_list_create_fails_on_the_null_device() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         assert_eq!(ctx.bo_list_create(), 0);
         assert_eq!(ctx.bo_list_handle, 0);
     }
@@ -648,7 +686,7 @@ mod tests {
     #[test]
     fn ctx_drop_runs_the_bo_list_destroy_path() {
         let device = Arc::new(null_device());
-        let mut ctx = null_ctx(&device, 7);
+        let mut ctx = Ctx::null(&device, 7);
         ctx.bo_list_handle = 42;
         let bo = Bo::from_handle(Arc::clone(&device), 0x900);
         ctx.bo_list_add(&bo);

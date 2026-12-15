@@ -26,7 +26,7 @@
 
 use core::mem;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lg1xx_uapi::{
@@ -91,16 +91,10 @@ impl Drop for CpuMap {
 // threads, the `refcnt` the driver updates atomically at `lg1xx_winsys.c:595`
 // and `:621` and the `__sync_synchronize` at `:1870` and `:2105` showing the
 // cross-thread use, and the mmap region is a process-wide stable address. The C
-// mutates the pointer through a shared pointer. The port mutates it through
-// `&mut self`, which is at least as exclusive, so moving the pointer across
-// threads is safe.
+// mutates the pointer through a shared pointer. The port mutates it through the
+// `Mutex` under `&self`, which serialises every access and is at least as
+// exclusive, so moving the pointer across threads is safe.
 unsafe impl Send for CpuMap {}
-// SAFETY: `&CpuMap` exposes the stable pointer through `as_ptr` and the pointee
-// is writable, matching the C shared `void *` that the driver writes the IB ring
-// at `lg1xx_winsys.c:1803` and reads the fence across the `__sync_synchronize`
-// barriers at `:1870` and `:2105`, so the cross-thread synchronization matches
-// the C barriers.
-unsafe impl Sync for CpuMap {}
 
 /// The buffer object: owns a GEM handle and the device it was created on.
 ///
@@ -120,8 +114,10 @@ pub struct Bo {
     size: u64,
     /// The CPU mapping, an owned `CpuMap`, `None` when unmapped
     /// (`lg1xx_winsys.c:545`). The C uses a `void *` with the `MAP_FAILED`
-    /// sentinel. `None` is the Rust form of that sentinel.
-    map: Option<CpuMap>,
+    /// sentinel. `None` is the Rust form of that sentinel. The `Mutex` lets a
+    /// caller holding the BO through an `Arc` map and read it through `&self`,
+    /// matching the C `bo->map` shared across the driver threads.
+    map: Mutex<Option<CpuMap>>,
     /// The GPU VA if mapped, 0 if not (`lg1xx_winsys.c:546`). Raw `u64`,
     /// joining the planned `GpuVa` newtype in `RUST_PORT.md` 5.2.
     va: u64,
@@ -224,7 +220,7 @@ impl Bo {
             device,
             handle,
             size,
-            map: None,
+            map: Mutex::new(None),
             va: 0,
         }))
     }
@@ -239,7 +235,7 @@ impl Bo {
             device,
             handle,
             size: 0,
-            map: None,
+            map: Mutex::new(None),
             va: 0,
         })
     }
@@ -325,6 +321,11 @@ impl Bo {
     /// the C `void *` return, which the C callers assign to the `uint32_t *`
     /// `ib_map` field (declared `lg1xx_winsys.c:1720`, assigned `:1769`).
     ///
+    /// The `&self` signature and the `Mutex` cache let a caller holding the BO
+    /// through an `Arc` map and read it, matching the C `bo->map` shared across
+    /// the driver threads. The lock serialises the map so two threads cannot map
+    /// the same BO twice, a safe tightening of the unlocked C race.
+    ///
     /// A cached mapping is returned without a new ioctl, matching the C
     /// `if (bo->map != MAP_FAILED) return bo->map` (`:657`). The S4 map-retry
     /// self-check (`lg1xx_winsys.c:660`) bounds the retry (`:674`) to 3 attempts,
@@ -340,8 +341,11 @@ impl Bo {
     ///
     /// Returns `Err` when every attempt fails, carrying the errno of the last
     /// failure, matching the C `MAP_FAILED` return with `errno` set.
-    pub fn map(&mut self) -> std::io::Result<*mut u8> {
-        if let Some(map) = &self.map {
+    pub fn map(&self) -> std::io::Result<*mut u8> {
+        // The poison recovery keeps the guard on a poisoned lock instead of
+        // panicking, the house rule for a fallible path.
+        let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(map) = &*guard {
             return Ok(map.ptr);
         }
 
@@ -390,7 +394,7 @@ impl Bo {
                     } {
                         Ok(ptr) => {
                             let map_ptr = ptr.cast::<u8>();
-                            self.map = Some(CpuMap { ptr: map_ptr, len });
+                            *guard = Some(CpuMap { ptr: map_ptr, len });
                             return Ok(map_ptr);
                         }
                         Err(errno) => last_err = Some(errno),
@@ -473,8 +477,8 @@ impl Bo {
     /// `munmap`s the region, matching the C `munmap(bo->map, bo->size)` at
     /// `:727` and the reset to `MAP_FAILED` at `:728`. An unmapped BO is a
     /// no-op, matching the C `if (bo->map != MAP_FAILED)` guard at `:726`.
-    pub fn unmap(&mut self) {
-        self.map = None;
+    pub fn unmap(&self) {
+        *self.map.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Mirror of the C `lg1xx_bo_va_map` (`lg1xx_winsys.c:733`): map the BO into
@@ -576,6 +580,31 @@ impl Bo {
             self.va = 0;
         }
     }
+
+    /// Test-only: cache an anonymous mapping so a later `map` returns it without
+    /// a kernel GEM, standing in for the real `lg1xx_bo_map` on a device without
+    /// the gsgpu ioctl. The command-stream tests build a context whose ring and
+    /// fence BOs have no kernel GEM, so they seed the cache this way, the
+    /// `anon_map` shape the bo tests use.
+    #[cfg(test)]
+    pub(crate) fn cache_map_for_test(&self, len: usize) {
+        // SAFETY: a null pointer lets the kernel pick the address and a private
+        // anonymous mapping needs no descriptor, so the mmap is valid.
+        let ptr = unsafe {
+            rustix::mm::mmap_anonymous(
+                core::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE,
+            )
+        }
+        .expect("anonymous mmap");
+        // The poison recovery keeps the guard on a poisoned lock, the house rule.
+        *self.map.lock().unwrap_or_else(PoisonError::into_inner) = Some(CpuMap {
+            ptr: ptr.cast::<u8>(),
+            len,
+        });
+    }
 }
 
 /// The release path of the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). The C
@@ -596,7 +625,7 @@ impl Drop for Bo {
         // GEM_CLOSE at `:606`. Setting the map to None runs the `CpuMap` munmap
         // now, keeping that order, and an already-None map is a no-op that
         // matches the C `MAP_FAILED` guard.
-        self.map = None;
+        *self.map.lock().unwrap_or_else(PoisonError::into_inner) = None;
 
         // The C fires GEM_CLOSE at lg1xx_winsys.c:606 and ignores its result,
         // so the port discards it.
@@ -768,8 +797,8 @@ mod tests {
         let device = Arc::new(null_device());
         let mut bo = Bo::from_handle(device, 0x1234);
         let b = Arc::get_mut(&mut bo).expect("unique bo");
-        b.map = Some(anon_map(4096));
-        let cached = b.map.as_ref().expect("cached").as_ptr();
+        *b.map.lock().unwrap() = Some(anon_map(4096));
+        let cached = b.map.lock().unwrap().as_ref().expect("cached").as_ptr();
         let result = b.map();
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), cached);
@@ -785,7 +814,7 @@ mod tests {
         let device = Arc::new(null_device());
         let mut bo = Bo::from_handle(device, 0x1234);
         let b = Arc::get_mut(&mut bo).expect("unique bo");
-        b.map = Some(anon_map(4096));
+        *b.map.lock().unwrap() = Some(anon_map(4096));
         b.unmap();
         // The cache is gone, so the next map reaches the GEM_MMAP ioctl and
         // fails on /dev/null.
