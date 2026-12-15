@@ -2,19 +2,24 @@
 //!
 //! This module ports the C `struct lg1xx_winsys` device layer
 //! (`lg1xx_winsys.c:197`), the winsys object that owns the dup'd file
-//! descriptor and the GPU and device info read once at creation. It ports
-//! `lg1xx_winsys_create` (`:395`), `lg1xx_winsys_fd` (`:459`),
-//! `lg1xx_winsys_get_fd` (`:490`), `lg1xx_winsys_get_device_info` (`:496`) and
-//! `lg1xx_query_dev_info` (`:286`).
+//! descriptor, the GPU and device info read once at creation and the VA
+//! manager. It ports `lg1xx_winsys_create` (`:395`), `lg1xx_winsys_fd`
+//! (`:459`), `lg1xx_winsys_get_fd` (`:490`), `lg1xx_winsys_get_device_info`
+//! (`:496`), `lg1xx_query_dev_info` (`:286`), `lg1xx_winsys_destroy` (`:465`),
+//! the VA manager seeding block (`:416`) and the shared-manager registry
+//! `struct lg1xx_va_share` (`:182`) with `lg1xx_va_share_acquire` (`:219`) and
+//! `lg1xx_va_share_release` (`:261`).
 //!
-//! Unit 15b lands the device object and the device info query. The VA manager
-//! seeding and the shared-manager registry (`lg1xx_va_share`) land with the
-//! winsys object slice, the `last_submit_*` fields with the Submit slice, the
-//! `reserve_vmid` and `unreserve_vmid` with a later slice, and the `printf`
-//! and `fprintf` diagnostics with the log sink at P7 (`RUST_PORT.md` 6.5).
+//! Unit 15b lands the device object and the device info query. Unit 15g lands
+//! the VA manager seeding and the shared-manager registry. The `last_submit_*`
+//! fields land with the Submit slice, the `reserve_vmid` and `unreserve_vmid`
+//! with a later slice, and the `printf` and `fprintf` diagnostics with the log
+//! sink at P7 (`RUST_PORT.md` 6.5).
 
 use core::ffi::c_void;
 use core::mem;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use lg1xx_uapi::{
     DRM_IOCTL_GSGPU_INFO, GSGPU_HW_IP_GFX, GSGPU_INFO_ACCEL_WORKING, GSGPU_INFO_DEV_INFO,
@@ -22,9 +27,10 @@ use lg1xx_uapi::{
     InfoRequest, InfoVramGtt,
 };
 use rustix::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use rustix::io::fcntl_dupfd_cloexec;
+use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
 use crate::ioctl::lg1xx_ioctl;
+use crate::vamgr::VaManager;
 
 /// The high-segment VA base fallback (`lg1xx_winsys.c:38`), used only when the
 /// kernel reports `high_va_offset == 0`. The real base comes from `DEV_INFO`.
@@ -72,11 +78,85 @@ pub struct DeviceInfo {
     pub dev_info_valid: bool,
 }
 
-/// The device object: owns the dup'd file descriptor and the device info.
+/// The winsys env-knob rule (`lg1xx_winsys.c:434`, `:799`): the knob is on when
+/// the value is set, non-empty and not exactly "0". Extracted as a pure
+/// function over the encoded bytes so a test pins it, the `parse_retry_count`
+/// shape (`bo.rs:131`). This is the winsys-local rule, distinct from the
+/// driver's `lg1xx_env_truthy` (`lg1xx_state_map.c:47`), which tests the first
+/// character instead of the whole value, so "00" and "01" are on here and off
+/// there.
+fn knob_on(env: Option<&[u8]>) -> bool {
+    matches!(env, Some(b) if !b.is_empty() && b != b"0")
+}
+
+/// Reads an env knob per call and applies the winsys rule, the C `getenv`
+/// inside the create (`lg1xx_winsys.c:433`) and unmap (`:798`) paths. The
+/// `var_os` read hands the rule the encoded bytes, matching the C `getenv`.
+pub(crate) fn env_knob_on(name: &str) -> bool {
+    let env = std::env::var_os(name);
+    knob_on(env.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+}
+
+/// Lock a mutex, recovering from poison. The C has no poison concept, so the
+/// registry lock always works, and recovering matches that.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The VA manager handle (`lg1xx_winsys.c:201`, `:204`). The C keeps `vamgr`
+/// as a pointer that is always set, either to a private manager the winsys owns
+/// or to the registry manager it aliases in shared mode, and `va_share`
+/// (`:204`) is non-NULL only in shared mode. The enum is that pair: the device
+/// owns the private manager, or holds the shared registry entry whose manager
+/// it aliases.
+#[derive(Debug)]
+enum Vamgr {
+    /// Private mode: the device owns the manager (`lg1xx_winsys.c:445`).
+    Private(Mutex<VaManager>),
+    /// Shared mode: the registry entry owns the manager and the device aliases
+    /// it (`lg1xx_winsys.c:443`). The entry refcount tracks the aliasing
+    /// devices and the last release destroys the manager.
+    Shared(Arc<VaShareEntry>),
+}
+
+/// Mirror of the C `struct lg1xx_va_share` (`lg1xx_winsys.c:182`): a registry
+/// entry holding a shared VA manager, keyed by the caller fd and the fstat
+/// identity, refcounted so the last release destroys it. The residual risk the
+/// C states rather than hides (`:177` to `:180`) is that closing the fd while a
+/// device from it is alive and reusing the number for the same node makes the new
+/// device wrongly share. The parallel tests inherit it through null devices.
+#[derive(Debug)]
+struct VaShareEntry {
+    /// The caller-visible fd that created the entry (`lg1xx_winsys.c:188`).
+    fd: RawFd,
+    /// The fstat `st_dev` (`lg1xx_winsys.c:185`).
+    dev: u64,
+    /// The fstat `st_ino` (`lg1xx_winsys.c:186`).
+    ino: u64,
+    /// The fstat `st_rdev` (`lg1xx_winsys.c:187`).
+    rdev: u64,
+    /// The number of devices aliasing this entry's manager (`lg1xx_winsys.c:189`).
+    /// An atomic so the refcount can be decremented through the shared `Arc`,
+    /// mirroring the C `--e->refcount` under its lock (`:270`). Every access
+    /// happens under the registry lock, so `Relaxed` ordering is enough.
+    refcount: AtomicU32,
+    /// The shared manager, owned by the entry (`lg1xx_winsys.c:184`). Behind a
+    /// lock so a BO can mutate it through the shared `Arc<Device>`. The C
+    /// mutates it unlocked.
+    vamgr: Mutex<VaManager>,
+}
+
+/// The process-static registry (`lg1xx_winsys.c:194`), guarded by the lock
+/// (`:195`), since winsys creation and destruction can race between threads.
+static VA_SHARES: Mutex<Vec<Arc<VaShareEntry>>> = Mutex::new(Vec::new());
+
+/// The device object: owns the dup'd file descriptor, the device info and the
+/// VA manager.
 ///
 /// Mirror of the C `struct lg1xx_winsys` (`lg1xx_winsys.c:197`) reduced to the
-/// fields this slice ports. The `vamgr` and `va_share` fields land with the
-/// winsys object slice and the `last_submit_*` fields with the Submit slice.
+/// fields this slice ports. The `vamgr` field (`:201`) is the `Vamgr` handle,
+/// the C `va_share` field (`:204`) is the `Shared` variant's registry entry, and
+/// the `last_submit_*` fields (`:212` to `:214`) land with the Submit slice.
 #[derive(Debug)]
 pub struct Device {
     /// The dup'd descriptor, owned so the screen lifetime is independent of the
@@ -84,32 +164,44 @@ pub struct Device {
     /// the C `close(ws->fd)` in `lg1xx_winsys_destroy` (`:486`).
     pub(crate) fd: OwnedFd,
     pub(crate) info: DeviceInfo,
+    /// The VA manager (`lg1xx_winsys.c:201`). Private mode owns a manager,
+    /// shared mode aliases the registry entry's manager.
+    vamgr: Vamgr,
 }
 
 impl Device {
     /// Mirror of the C `lg1xx_winsys_create` (`lg1xx_winsys.c:395`): own a
-    /// private fd and read the device info once.
+    /// private fd, read the device info once and seed the VA manager.
     ///
     /// The C dup's the caller fd with `fcntl(fd, F_DUPFD_CLOEXEC, 0)` so the
     /// screen lifetime is independent of the loader. The port dup's it with
     /// `fcntl_dupfd_cloexec`, the same call. The C then queries the device info
-    /// and seeds the VA manager. The VA manager seeding lands with the
-    /// winsys object slice, so this ports the dup and the query only.
+    /// and seeds the VA manager from it (`seed_vamgr`).
     ///
     /// The C returns `NULL` when the dup fails. The port returns the `io::Error`
     /// from the dup. The device info query never fails the create, it applies
     /// fallbacks when the kernel does not answer, so the query result is not
-    /// propagated.
+    /// propagated. The seed returns `Err` when the manager init fails, matching
+    /// the C NULL return from the `!ws->vamgr` arm (`:448`).
     ///
     /// # Errors
     ///
     /// Returns `Err` when the dup of the caller fd fails, matching the C NULL
-    /// return from the dup failure.
+    /// return from the dup failure, or when the VA manager seed fails, matching
+    /// the C NULL return from the manager init failure.
     pub fn new(fd: impl AsFd) -> std::io::Result<Device> {
-        let owned = fcntl_dupfd_cloexec(fd, 0)?;
+        // Borrow the caller fd so the dup does not consume it. The seed fstat's
+        // and keys the registry on the original fd, matching the C passing `fd`
+        // (not `ws->fd`) to `lg1xx_va_share_acquire` at lg1xx_winsys.c:435.
+        let owned = fcntl_dupfd_cloexec(&fd, 0)?;
         let mut info = DeviceInfo::default();
         query_dev_info(&owned, &mut info);
-        Ok(Device { fd: owned, info })
+        let vamgr = seed_vamgr(fd, &info)?;
+        Ok(Device {
+            fd: owned,
+            info,
+            vamgr,
+        })
     }
 
     /// Mirror of the C `lg1xx_winsys_fd` (`lg1xx_winsys.c:459`) and
@@ -125,6 +217,144 @@ impl Device {
     #[must_use]
     pub fn device_info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    /// Run `f` against the VA manager, the C `ws->vamgr` access
+    /// (`lg1xx_winsys.c:201`). The manager sits behind a lock so the `Bo` can
+    /// mutate it through the shared `Arc<Device>`. The C mutates it unlocked.
+    /// The private and shared arms both hand `f` the manager the C would reach
+    /// through `ws->vamgr`.
+    pub(crate) fn with_vamgr<R>(&self, f: impl FnOnce(&mut VaManager) -> R) -> R {
+        match &self.vamgr {
+            Vamgr::Private(mgr) => f(&mut lock(mgr)),
+            Vamgr::Shared(entry) => f(&mut lock(&entry.vamgr)),
+        }
+    }
+}
+
+impl Drop for Device {
+    /// Mirror of the C `lg1xx_winsys_destroy` (`lg1xx_winsys.c:465`): release
+    /// the shared registry reference in shared mode, else the private manager
+    /// drops with the struct. The fd closes through the `OwnedFd` field. The
+    /// fields drop in declaration order, so the fd closes ahead of the private
+    /// manager, the reverse of the C order (destroy `ws->vamgr` at `:483`, then
+    /// `close(ws->fd)` at `:486`), harmless because the `VaManager` holds no fd.
+    /// In shared mode the registry owns the manager and the last release frees
+    /// it. In private mode the `VaManager` drops its `Vec`s, the C
+    /// `lg1xx_vamgr_destroy` (`:322`). The T-WAIT-TRACE dump (`:472`) lands with
+    /// the log sink at P7.
+    fn drop(&mut self) {
+        if let Vamgr::Shared(entry) = &self.vamgr {
+            va_share_release(entry);
+        }
+    }
+}
+
+/// Seed the VA manager from the device info, mirroring the C create block
+/// (`lg1xx_winsys.c:416` to `:454`). The C applies two fallbacks. The
+/// `low_max <= low_base` arm sets `low_max` to `0xfffff00000` (`:423` to `:424`)
+/// and the device query does not default `virtual_address_max`, so it is the only
+/// source. The zero-align arm sets it to 16384 (`:425` to `:426`), redundant with
+/// the device query's own align default (`:361` to `:362`) that fires first and
+/// leaves the arm dead, and with `VaManager::new`, kept for faithfulness. With the
+/// fallbacks the seed is the standard LG110 window. In shared mode
+/// (`LG1XX_VA_MGR_SHARED`) it aliases the registry manager, falling back to a
+/// private one on any acquire failure (`:428` to `:447`). The C returns NULL when
+/// the manager init fails (`:448` to `:453`), the port returns `Err`.
+fn seed_vamgr(fd: impl AsFd, info: &DeviceInfo) -> std::io::Result<Vamgr> {
+    let low_base = info.virtual_address_offset;
+    let mut low_max = info.virtual_address_max;
+    let high_base = info.high_va_offset;
+    let mut align = u64::from(info.virtual_address_alignment);
+
+    if low_max <= low_base {
+        // The C `0xfffff00000ull` fallback (lg1xx_winsys.c:424).
+        low_max = 0xff_fff0_0000;
+    }
+    if align == 0 {
+        // The C zero-align fallback (lg1xx_winsys.c:425), redundant with
+        // VaManager::new but faithful.
+        align = 16384;
+    }
+
+    // The C computes low_max - low_base in uint64_t, which wraps when the
+    // fallback ceiling 0xfffff00000 (lg1xx_winsys.c:424) sits below the kernel's
+    // low_base (:436), and lg1xx_vamgr_init rejects the wrapped size
+    // (lg1xx_vamgr.c:214-216).
+    let size = low_max.wrapping_sub(low_base);
+
+    if env_knob_on("LG1XX_VA_MGR_SHARED") {
+        if let Some(entry) = va_share_acquire(fd, low_base, size, align, high_base) {
+            return Ok(Vamgr::Shared(entry));
+        }
+    }
+
+    match VaManager::new(low_base, size, align, high_base) {
+        Some(mgr) => Ok(Vamgr::Private(Mutex::new(mgr))),
+        // The C `!ws->vamgr` arm returns NULL (lg1xx_winsys.c:448), the only
+        // failure the device query fallbacks leave reachable is a hostile kernel
+        // reporting invalid window parameters.
+        None => Err(std::io::Error::from(Errno::INVAL)),
+    }
+}
+
+/// Mirror of the C `lg1xx_va_share_acquire` (`lg1xx_winsys.c:219`): find or
+/// create the shared manager for `fd`, `None` when the fstat fails or the
+/// manager init fails, so the caller builds a private manager.
+fn va_share_acquire(
+    fd: impl AsFd,
+    base: u64,
+    size: u64,
+    align: u64,
+    high_va_offset: u64,
+) -> Option<Arc<VaShareEntry>> {
+    // The C fstats the caller fd before the lock and returns NULL on failure
+    // (lg1xx_winsys.c:226).
+    let st = rustix::fs::fstat(&fd).ok()?;
+    let raw_fd = fd.as_fd().as_raw_fd();
+    let dev = st.st_dev;
+    let ino = st.st_ino;
+    let rdev = st.st_rdev;
+
+    let mut shares = lock(&VA_SHARES);
+    for e in shares.iter() {
+        if e.fd == raw_fd && e.dev == dev && e.ino == ino && e.rdev == rdev {
+            e.refcount.fetch_add(1, Ordering::Relaxed);
+            return Some(Arc::clone(e));
+        }
+    }
+
+    // The C calloc's the entry (:239) and inits the manager (:241) inside the
+    // lock, freeing the entry when the init fails (:243).
+    let vamgr = VaManager::new(base, size, align, high_va_offset)?;
+    let entry = Arc::new(VaShareEntry {
+        fd: raw_fd,
+        dev,
+        ino,
+        rdev,
+        refcount: AtomicU32::new(1),
+        vamgr: Mutex::new(vamgr),
+    });
+    shares.push(Arc::clone(&entry));
+    Some(entry)
+}
+
+/// Mirror of the C `lg1xx_va_share_release` (`lg1xx_winsys.c:261`): drop one
+/// reference, and on the last one unlink the entry from the registry. The
+/// manager and the entry free when the last `Arc` drops, the registry's here or
+/// the device's after its `Drop`, matching the C destroy on the last reference
+/// (`:282`).
+fn va_share_release(e: &Arc<VaShareEntry>) {
+    let mut shares = lock(&VA_SHARES);
+    // INFALLIBLE: a device holds the entry, so the refcount is at least 1 and
+    // the decrement never underflows. The C `unsigned` would wrap anyway
+    // (lg1xx_winsys.c:270).
+    let old = e.refcount.fetch_sub(1, Ordering::Relaxed);
+    if old.wrapping_sub(1) > 0 {
+        return;
+    }
+    if let Some(pos) = shares.iter().position(|x| Arc::ptr_eq(x, e)) {
+        shares.remove(pos);
     }
 }
 
@@ -401,5 +631,102 @@ mod tests {
         assert_eq!(selection.r#type, GSGPU_HW_IP_GFX);
         assert_eq!(selection.ip_instance, 0);
         assert_eq!(hw_arg.query, GSGPU_INFO_HW_IP_INFO);
+    }
+
+    /// The winsys knob rule: on when set, non-empty and not exactly "0", so
+    /// "1", "00", " 0" and "01" are on and unset, empty and "0" are off. This
+    /// is the `strcmp != "0"` rule, not the driver's `lg1xx_env_truthy`, which
+    /// would make "00" and "01" off. Negative control: replacing the
+    /// `b != b"0"` check with a first-character test makes "00" off, failing
+    /// its assert, and dropping the empty check makes the empty value on,
+    /// failing its assert.
+    #[test]
+    fn knob_on_pins_the_winsys_rule() {
+        assert!(!knob_on(None));
+        assert!(!knob_on(Some(b"")));
+        assert!(!knob_on(Some(b"0")));
+        assert!(knob_on(Some(b"1")));
+        assert!(knob_on(Some(b"00")));
+        assert!(knob_on(Some(b" 0")));
+        assert!(knob_on(Some(b"01")));
+    }
+
+    /// A null device seeds the VA manager with the standard LG110 window
+    /// through the two create fallbacks: `virtual_address_max` stays 0, so
+    /// `low_max <= low_base` sets it to `0xfffff00000`, and the device query
+    /// already defaulted the offset and the align. The manager is the 15f
+    /// `std_mgr` window, so an alloc hands out the high base. Negative control:
+    /// dropping the `low_max` fallback wraps `low_max - low_base` past `u64::MAX`,
+    /// `VaManager::new` returns None and the create returns Err, so the
+    /// `null_device` expect panics.
+    #[test]
+    fn device_new_seeds_the_standard_va_window() {
+        let device = null_device();
+        let va = device.with_vamgr(|m| m.alloc(16384));
+        assert_eq!(va, 0x1_0000_0000);
+    }
+
+    /// The shared registry finds an entry by the fd and fstat identity and bumps
+    /// its refcount, and the last release unlinks it. Two acquires on one fd
+    /// give one entry, and releasing both drops it from the registry. Negative
+    /// control: dropping the refcount bump leaves it at 1, failing the second
+    /// assert, and dropping the unlink leaves the entry in the registry, failing
+    /// the last.
+    #[test]
+    fn va_share_registry_find_or_create_and_release() {
+        let fd = rustix::fs::open(
+            "/dev/null",
+            rustix::fs::OFlags::RDONLY,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("open /dev/null");
+        let e1 = va_share_acquire(&fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
+            .expect("acquire");
+        let e2 = va_share_acquire(&fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
+            .expect("acquire");
+        assert!(Arc::ptr_eq(&e1, &e2));
+        assert_eq!(e1.refcount.load(Ordering::Relaxed), 2);
+        va_share_release(&e1);
+        assert_eq!(e1.refcount.load(Ordering::Relaxed), 1);
+        va_share_release(&e2);
+        assert_eq!(e1.refcount.load(Ordering::Relaxed), 0);
+        assert!(!lock(&VA_SHARES).iter().any(|x| Arc::ptr_eq(x, &e1)));
+    }
+
+    /// In shared mode two devices on one fd alias the one registry manager, so
+    /// the second alloc follows the first on the same first-fit manager, and
+    /// dropping both devices releases the registry reference and unlinks the
+    /// entry. Negative control: making the shared path build a private manager
+    /// gives each device its own manager, the second alloc returns the high
+    /// base again, failing the second assert, and dropping the shared-release
+    /// branch in Drop leaves the entry in the registry, failing the last assert.
+    #[test]
+    fn device_shared_mode_aliases_the_registry_manager() {
+        // SAFETY: edition 2024 makes set_var unsafe because setenv can
+        // reallocate the environ array while another thread reads it in var_os.
+        // The suite runs in parallel, so the race exists. It is test-only, a
+        // concurrent read may see a stale or absent entry, and it is accepted.
+        unsafe { std::env::set_var("LG1XX_VA_MGR_SHARED", "1") };
+        let fd = rustix::fs::open(
+            "/dev/null",
+            rustix::fs::OFlags::RDONLY,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("open /dev/null");
+        let d1 = Device::new(&fd).expect("device");
+        let d2 = Device::new(&fd).expect("device");
+        let a1 = d1.with_vamgr(|m| m.alloc(16384));
+        let a2 = d2.with_vamgr(|m| m.alloc(16384));
+        assert_eq!(a1, 0x1_0000_0000);
+        assert_eq!(a2, 0x1_0000_4000);
+        let entry = match &d1.vamgr {
+            Vamgr::Shared(e) => Arc::clone(e),
+            Vamgr::Private(_) => panic!("shared mode expected"),
+        };
+        drop(d1);
+        drop(d2);
+        assert!(!lock(&VA_SHARES).iter().any(|x| Arc::ptr_eq(x, &entry)));
+        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_VA_MGR_SHARED") };
     }
 }

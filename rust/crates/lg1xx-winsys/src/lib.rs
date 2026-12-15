@@ -15,9 +15,11 @@
 //! `lg1xx_ioctl` wrapper every winsys call goes through. Unit 15b lands the
 //! device object and the device info query. Unit 15c lands the buffer object
 //! core. Unit 15d lands the buffer object CPU mapping. Unit 15e lands the
-//! buffer object GPU VA mapping. Unit 15f lands the VA manager. The context,
-//! submit, fence and syncobj objects land across the rest of unit 15, each
-//! checked against the C reference (`RUST_PORT.md` 6.4).
+//! buffer object GPU VA mapping. Unit 15f lands the VA manager. Unit 15g lands
+//! the winsys object slice: the device VA-manager seeding, the shared-manager
+//! registry and the T-VA-FREE path in `va_unmap`. The context, submit, fence and
+//! syncobj objects land across the rest of unit 15, each checked against the C
+//! reference (`RUST_PORT.md` 6.4).
 
 pub mod bo;
 pub mod device;

@@ -13,7 +13,9 @@
 //! the accessors and the creation-info query. Unit 15d lands the CPU mapping:
 //! the `map` field as an owned `CpuMap` RAII mapping and `map`, `map_fresh`
 //! and `unmap` over `GEM_MMAP` and `mmap`. Unit 15e lands the GPU VA mapping:
-//! `va_map` and `va_unmap` over `GEM_VA`. The destroy, the reference, the
+//! `va_map` and `va_unmap` over `GEM_VA`. Unit 15g lands the T-VA-FREE path in
+//! `va_unmap`, returning the VA interval to the manager under `LG1XX_VA_FREE`.
+//! The destroy, the reference, the
 //! wait-idle, the metadata and the prime export/import with later slices. The
 //! create-failure `fprintf` (`:577`), the map diagnostics (`:689`, `:711`,
 //! `:718`), the va-map diagnostics (`:748`) and the unmap-failure trace (`:786`)
@@ -32,7 +34,7 @@ use lg1xx_uapi::{
 use rustix::io::Errno;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
-use crate::device::Device;
+use crate::device::{Device, env_knob_on};
 use crate::ioctl::lg1xx_ioctl;
 
 /// Mirror of the C `struct lg1xx_bo_info` (`lg1xx_winsys.h:192`): the creation
@@ -517,14 +519,15 @@ impl Bo {
     }
 
     /// Mirror of the C `lg1xx_bo_va_unmap` (`lg1xx_winsys.c:762`): unmap the BO
-    /// from the GPU VA at `va_address` and clear the BO's VA when it matches.
-    /// The C returns void and fires the `GEM_VA` unmap. Its only use of the
-    /// result is a byte-neutral failure trace gated by the knob at `:784`, which
-    /// lands with the log sink at P7, so the port discards the result. The C
+    /// from the GPU VA at `va_address`, return the interval to the VA manager
+    /// under the knob, and clear the BO's VA when it matches. The C returns
+    /// void and fires the `GEM_VA` unmap. Its only use of the result is a
+    /// byte-neutral failure trace gated by the knob at `:784`, which lands with
+    /// the log sink at P7, so the port discards the result. The C
     /// `if (!va_address)` guard (`:766`) makes a zero address a no-op. The
     /// T-VA-FREE path (`:797`) returns the VA interval to the `VaManager` when
-    /// `LG1XX_VA_FREE` is on and lands with the winsys object slice, and the
-    /// unmap-failure trace lands with the log sink at P7.
+    /// `LG1XX_VA_FREE` is on. The unmap-failure trace lands with the log sink
+    /// at P7.
     pub fn va_unmap(&mut self, va_address: u64) {
         if va_address == 0 {
             return;
@@ -555,7 +558,15 @@ impl Bo {
             )
         };
 
-        // T-VA-FREE (:797) lands here with the winsys object slice.
+        // T-VA-FREE (lg1xx_winsys.c:797): return the interval to the manager
+        // when LG1XX_VA_FREE is on. The C discards the free result and the
+        // manager free is idempotent on an unknown or already-freed VA, so it
+        // is safe beside the ring's explicit free. The C guards `bo->ws &&
+        // bo->ws->vamgr` (:800), but the Rust device is always owned and the
+        // vamgr always set, so the guard collapses.
+        if env_knob_on("LG1XX_VA_FREE") {
+            self.device.with_vamgr(|m| m.free(va_address));
+        }
 
         if self.va == va_address {
             self.va = 0;
@@ -814,5 +825,41 @@ mod tests {
         b2.va = 0x2000_0000;
         b2.va_unmap(0x1000_0000);
         assert_eq!(b2.va(), 0x2000_0000);
+    }
+
+    /// T-VA-FREE (`lg1xx_winsys.c:797`): with `LG1XX_VA_FREE` on, `va_unmap`
+    /// returns the VA interval to the manager, and with it off, the interval
+    /// stays live. The null device seeds the standard window, so an alloc
+    /// hands out the high base and the free releases it. Negative control:
+    /// dropping the free call leaves the interval live on the on arm, failing
+    /// the zero assert, and freeing unconditionally empties the interval on the
+    /// off arm, failing the one assert.
+    #[test]
+    fn bo_va_unmap_frees_the_interval_under_the_knob() {
+        // SAFETY: edition 2024 makes set_var unsafe because setenv can
+        // reallocate the environ array while another thread reads it in var_os.
+        // The suite runs in parallel, so the race exists. It is test-only, a
+        // concurrent read may see a stale or absent entry, and it is accepted.
+        unsafe { std::env::set_var("LG1XX_VA_FREE", "1") };
+        let device = Arc::new(null_device());
+        let va = device.with_vamgr(|m| m.alloc(4096));
+        assert_eq!(va, 0x1_0000_0000);
+        let mut bo = Bo::from_handle(Arc::clone(&device), 0x1234);
+        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        b.va_unmap(va);
+        assert_eq!(device.with_vamgr(|m| m.live_count()), 0);
+
+        // SAFETY: as above, set_var races setenv against a concurrent var_os.
+        unsafe { std::env::set_var("LG1XX_VA_FREE", "0") };
+        let device2 = Arc::new(null_device());
+        let va2 = device2.with_vamgr(|m| m.alloc(4096));
+        assert_eq!(va2, 0x1_0000_0000);
+        let mut bo2 = Bo::from_handle(Arc::clone(&device2), 0x1234);
+        let b2 = Arc::get_mut(&mut bo2).expect("unique bo");
+        b2.va_unmap(va2);
+        assert_eq!(device2.with_vamgr(|m| m.live_count()), 1);
+
+        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_VA_FREE") };
     }
 }
