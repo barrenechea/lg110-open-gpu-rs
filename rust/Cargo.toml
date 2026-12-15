@@ -12,7 +12,7 @@ keywords = ["gpu", "drm", "loongarch", "loongson"]
 categories = ["hardware-support"]
 
 [workspace.dependencies]
-rustix = { version = "1.1.6", features = ["fs", "mm"] }
+rustix = { version = "1.1.6", features = ["fs", "mm", "time"] }
 serde_json = "1.0.154"
 
 [workspace.lints.rust]

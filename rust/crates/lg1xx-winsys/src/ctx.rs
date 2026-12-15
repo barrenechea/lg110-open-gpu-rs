@@ -152,6 +152,15 @@ impl Ctx {
         &self.device
     }
 
+    /// The device `Arc`, the shared handle the C `ws` field (`lg1xx_winsys.c:1056`)
+    /// holds. `winsys` above mirrors the C accessor `lg1xx_ctx_winsys` and hands
+    /// the borrowed device, while this hands the `Arc` so the fence create clones
+    /// the shared device at `lg1xx_winsys.c:1353`, the C `f->ws = ctx->ws` shared
+    /// pointer.
+    pub(crate) fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     /// Mirror of the C `lg1xx_ctx_bo_list_add` (`lg1xx_winsys.c:1220`): register
     /// the BO into the context's shared bo-list set, dedup by BO identity, capped
     /// at `LG1XX_CTX_MAX_BOS`. The C increments the BO refcnt, the `Arc` clone
