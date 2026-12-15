@@ -523,7 +523,7 @@ impl Bo {
     /// lands with the log sink at P7, so the port discards the result. The C
     /// `if (!va_address)` guard (`:766`) makes a zero address a no-op. The
     /// T-VA-FREE path (`:797`) returns the VA interval to the `VaManager` when
-    /// `LG1XX_VA_FREE` is on and lands with the `VaManager` slice, and the
+    /// `LG1XX_VA_FREE` is on and lands with the winsys object slice, and the
     /// unmap-failure trace lands with the log sink at P7.
     pub fn va_unmap(&mut self, va_address: u64) {
         if va_address == 0 {
@@ -555,7 +555,7 @@ impl Bo {
             )
         };
 
-        // T-VA-FREE (:797) lands here with the VaManager slice.
+        // T-VA-FREE (:797) lands here with the winsys object slice.
 
         if self.va == va_address {
             self.va = 0;

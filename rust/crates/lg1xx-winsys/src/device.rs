@@ -9,7 +9,7 @@
 //!
 //! Unit 15b lands the device object and the device info query. The VA manager
 //! seeding and the shared-manager registry (`lg1xx_va_share`) land with the
-//! `VaManager` slice, the `last_submit_*` fields with the Submit slice, the
+//! winsys object slice, the `last_submit_*` fields with the Submit slice, the
 //! `reserve_vmid` and `unreserve_vmid` with a later slice, and the `printf`
 //! and `fprintf` diagnostics with the log sink at P7 (`RUST_PORT.md` 6.5).
 
@@ -76,7 +76,7 @@ pub struct DeviceInfo {
 ///
 /// Mirror of the C `struct lg1xx_winsys` (`lg1xx_winsys.c:197`) reduced to the
 /// fields this slice ports. The `vamgr` and `va_share` fields land with the
-/// `VaManager` slice and the `last_submit_*` fields with the Submit slice.
+/// winsys object slice and the `last_submit_*` fields with the Submit slice.
 #[derive(Debug)]
 pub struct Device {
     /// The dup'd descriptor, owned so the screen lifetime is independent of the
@@ -94,7 +94,7 @@ impl Device {
     /// screen lifetime is independent of the loader. The port dup's it with
     /// `fcntl_dupfd_cloexec`, the same call. The C then queries the device info
     /// and seeds the VA manager. The VA manager seeding lands with the
-    /// `VaManager` slice, so this ports the dup and the query only.
+    /// winsys object slice, so this ports the dup and the query only.
     ///
     /// The C returns `NULL` when the dup fails. The port returns the `io::Error`
     /// from the dup. The device info query never fails the create, it applies
