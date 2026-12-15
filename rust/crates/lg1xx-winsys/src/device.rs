@@ -6,15 +6,17 @@
 //! manager. It ports `lg1xx_winsys_create` (`:395`), `lg1xx_winsys_fd`
 //! (`:459`), `lg1xx_winsys_get_fd` (`:490`), `lg1xx_winsys_get_device_info`
 //! (`:496`), `lg1xx_query_dev_info` (`:286`), `lg1xx_winsys_destroy` (`:465`),
-//! the VA manager seeding block (`:416`) and the shared-manager registry
+//! `lg1xx_winsys_reserve_vmid` (`:503`), `lg1xx_winsys_unreserve_vmid` (`:521`),
+//! `lg1xx_winsys_va_alloc` (`:1731`), `lg1xx_winsys_va_reserve` (`:1743`), the
+//! VA manager seeding block (`:416`) and the shared-manager registry
 //! `struct lg1xx_va_share` (`:182`) with `lg1xx_va_share_acquire` (`:219`) and
 //! `lg1xx_va_share_release` (`:261`).
 //!
 //! Unit 15b lands the device object and the device info query. Unit 15g lands
-//! the VA manager seeding and the shared-manager registry. The `last_submit_*`
-//! fields land with the Submit slice, the `reserve_vmid` and `unreserve_vmid`
-//! with a later slice, and the `printf` and `fprintf` diagnostics with the log
-//! sink at P7 (`RUST_PORT.md` 6.5).
+//! the VA manager seeding and the shared-manager registry. Unit 15h lands the
+//! device VA and VMID accessors. The `last_submit_*` fields land with the
+//! Submit slice, and the `printf` and `fprintf` diagnostics with the log sink at
+//! P7 (`RUST_PORT.md` 6.5).
 
 use core::ffi::c_void;
 use core::mem;
@@ -22,9 +24,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lg1xx_uapi::{
-    DRM_IOCTL_GSGPU_INFO, GSGPU_HW_IP_GFX, GSGPU_INFO_ACCEL_WORKING, GSGPU_INFO_DEV_INFO,
-    GSGPU_INFO_HW_IP_INFO, GSGPU_INFO_VRAM_GTT, Info, InfoDevice, InfoHwIp, InfoQueryHwIp,
-    InfoRequest, InfoVramGtt,
+    DRM_IOCTL_GSGPU_INFO, DRM_IOCTL_GSGPU_VM, GSGPU_HW_IP_GFX, GSGPU_INFO_ACCEL_WORKING,
+    GSGPU_INFO_DEV_INFO, GSGPU_INFO_HW_IP_INFO, GSGPU_INFO_VRAM_GTT, GSGPU_VM_OP_RESERVE_VMID,
+    GSGPU_VM_OP_UNRESERVE_VMID, Info, InfoDevice, InfoHwIp, InfoQueryHwIp, InfoRequest,
+    InfoVramGtt, Vm,
 };
 use rustix::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
@@ -229,6 +232,86 @@ impl Device {
             Vamgr::Private(mgr) => f(&mut lock(mgr)),
             Vamgr::Shared(entry) => f(&mut lock(&entry.vamgr)),
         }
+    }
+
+    /// Mirror of the C `lg1xx_winsys_va_alloc` (`lg1xx_winsys.c:1731`): allocate
+    /// a GPU VA range from the device's VA manager, preferring the high window
+    /// because the CP cannot fetch the IB from the low segment. The C guards
+    /// `!ws || !ws->vamgr` and returns 0 (`:1736` to `:1737`). The Rust device is
+    /// owned and `Device::new` returns `Err` when the seed fails, so a device
+    /// always carries a `Vamgr` and the guard collapses. The manager answers the
+    /// alloc and returns 0 when the window is exhausted, matching the C.
+    #[must_use]
+    pub fn va_alloc(&self, size: u64) -> u64 {
+        self.with_vamgr(|m| m.alloc(size))
+    }
+
+    /// Mirror of the C `lg1xx_winsys_va_reserve` (`lg1xx_winsys.c:1743`): reserve
+    /// a fixed GPU VA range, the ring BO and the `0x1050xxxx` family. The C
+    /// guards `!ws || !ws->vamgr` and returns 0 (`:1745` to `:1746`). The guard
+    /// collapses as in `va_alloc`. The manager reserves the range and returns 0
+    /// when it does not fit, matching the C.
+    #[must_use]
+    pub fn va_reserve(&self, va: u64, size: u64) -> u64 {
+        self.with_vamgr(|m| m.reserve(va, size))
+    }
+
+    /// Mirror of the C `lg1xx_winsys_reserve_vmid` (`lg1xx_winsys.c:503`): reserve
+    /// a VMID through the VM ioctl. The C builds the `drm_loonggpu_vm` union with
+    /// `RESERVE_VMID` and zero flags (`:505` to `:509`), fires the ioctl (`:511`),
+    /// prints a diagnostic and returns the ioctl return (`:513` to `:517`). The
+    /// port returns a `Result`, `Ok` on the kernel's zero return and `Err` with
+    /// the errno on failure, matching the caller's non-zero check
+    /// (`lg1xx_context.c:7381`), and the diagnostic lands with the log sink at
+    /// P7.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` with the errno when the VM ioctl fails, matching the C
+    /// non-zero return.
+    pub fn reserve_vmid(&self) -> std::io::Result<()> {
+        // SAFETY: Vm is a union of zeroable integer fields, VmIn and VmOut are
+        // all integers, so the zeroed value is valid, matching the C `= {0}` at
+        // lg1xx_winsys.c:505.
+        let mut vm = unsafe { mem::zeroed::<Vm>() };
+        vm.r#in.op = GSGPU_VM_OP_RESERVE_VMID;
+        vm.r#in.flags = 0;
+        // SAFETY: the request matches the gsgpu VM ioctl numbering and the
+        // argument pointer is a live Vm the kernel reads, matching the
+        // lg1xx_ioctl contract.
+        unsafe {
+            lg1xx_ioctl(
+                &self.fd,
+                DRM_IOCTL_GSGPU_VM,
+                core::ptr::from_mut(&mut vm).cast::<c_void>(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Mirror of the C `lg1xx_winsys_unreserve_vmid` (`lg1xx_winsys.c:521`):
+    /// return a reserved VMID through the VM ioctl, the §55 leak fix that does
+    /// not depend on fd-close timing (`:528`). The C builds the union with
+    /// `UNRESERVE_VMID` and zero flags (`:523` to `:526`), fires the ioctl
+    /// (`:531`) and prints a diagnostic, returning void (`:532` to `:534`). The
+    /// port returns void and drops the result, matching the C, and the
+    /// diagnostic lands with the log sink at P7.
+    pub fn unreserve_vmid(&self) {
+        // SAFETY: Vm is a union of zeroable integer fields, so the zeroed value
+        // is valid, matching the C `= {0}` at lg1xx_winsys.c:523.
+        let mut vm = unsafe { mem::zeroed::<Vm>() };
+        vm.r#in.op = GSGPU_VM_OP_UNRESERVE_VMID;
+        vm.r#in.flags = 0;
+        // SAFETY: the request matches the gsgpu VM ioctl numbering and the
+        // argument pointer is a live Vm the kernel reads, matching the
+        // lg1xx_ioctl contract. The C drops the result, so the port drops it.
+        let _ = unsafe {
+            lg1xx_ioctl(
+                &self.fd,
+                DRM_IOCTL_GSGPU_VM,
+                core::ptr::from_mut(&mut vm).cast::<c_void>(),
+            )
+        };
     }
 }
 
@@ -728,5 +811,42 @@ mod tests {
         assert!(!lock(&VA_SHARES).iter().any(|x| Arc::ptr_eq(x, &entry)));
         // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
         unsafe { std::env::remove_var("LG1XX_VA_MGR_SHARED") };
+    }
+
+    /// The `va_alloc` accessor reaches the device's VA manager and allocates from
+    /// the high window, the first fit at the high base, so the wrapper delegates
+    /// to the manager the C reaches through `ws->vamgr`. Negative control: a
+    /// wrapper that does not reach the manager, for example one returning the C's
+    /// zero-guard value, fails the assert.
+    #[test]
+    fn device_va_alloc_allocates_from_the_high_window() {
+        let device = null_device();
+        assert_eq!(device.va_alloc(16384), 0x1_0000_0000);
+    }
+
+    /// The `va_reserve` and `va_alloc` accessors reach the one device manager: the
+    /// reserve fixes the high base and the next alloc skips it, the first fit
+    /// past the reserved range, so the reserve is visible to the alloc. Negative
+    /// control: a `va_reserve` that returns the VA without reserving it leaves the
+    /// manager's alloc list empty, so the alloc returns the high base again,
+    /// failing the second assert.
+    #[test]
+    fn device_va_reserve_and_alloc_share_the_manager() {
+        let device = null_device();
+        assert_eq!(device.va_reserve(0x1_0000_0000, 16384), 0x1_0000_0000);
+        assert_eq!(device.va_alloc(16384), 0x1_0000_4000);
+    }
+
+    /// The `reserve_vmid` and `unreserve_vmid` accessors fire the VM ioctl. On the
+    /// null device the ioctl has no gsgpu handler, so the reserve reports the
+    /// failure and the unreserve drops its result without panicking, matching the
+    /// C's void return. The success path is unexercised until the parity harness
+    /// lands. Negative control: a `reserve_vmid` that reports success fails the
+    /// assert.
+    #[test]
+    fn device_vmid_accessors_run_on_the_null_device() {
+        let device = null_device();
+        assert!(device.reserve_vmid().is_err());
+        device.unreserve_vmid();
     }
 }

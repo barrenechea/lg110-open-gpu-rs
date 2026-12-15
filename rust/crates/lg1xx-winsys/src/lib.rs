@@ -17,9 +17,11 @@
 //! core. Unit 15d lands the buffer object CPU mapping. Unit 15e lands the
 //! buffer object GPU VA mapping. Unit 15f lands the VA manager. Unit 15g lands
 //! the winsys object slice: the device VA-manager seeding, the shared-manager
-//! registry and the T-VA-FREE path in `va_unmap`. The context, submit, fence and
-//! syncobj objects land across the rest of unit 15, each checked against the C
-//! reference (`RUST_PORT.md` 6.4).
+//! registry and the T-VA-FREE path in `va_unmap`. Unit 15h lands the device VA
+//! and VMID accessors, `lg1xx_winsys_va_alloc`, `lg1xx_winsys_va_reserve`,
+//! `lg1xx_winsys_reserve_vmid` and `lg1xx_winsys_unreserve_vmid`. The context,
+//! submit, fence and syncobj objects land across the rest of unit 15, each
+//! checked against the C reference (`RUST_PORT.md` 6.4).
 
 pub mod bo;
 pub mod device;
