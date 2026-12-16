@@ -14,6 +14,7 @@
 use core::ffi::c_void;
 use core::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::io::Errno;
 
@@ -42,7 +43,10 @@ const RING_GFX_VA: u64 = 0x1_0106_0000;
 /// Fixed DMA ring VA, the C `LG1XX_RING_DMA_VA` (`lg1xx_winsys.c:1053`).
 const RING_DMA_VA: u64 = 0x1_0109_0000;
 /// Max shared BOs per context, the C `LG1XX_CTX_MAX_BOS` (`lg1xx_winsys.c:1044`).
-const MAX_BOS: usize = 32;
+/// `pub(crate)` so the submit core sizes its residency entry array from this owner
+/// and the command-stream owner together, the C `LG1XX_CTX_MAX_BOS +
+/// LG1XX_MAX_BOS + 3` at `lg1xx_winsys.c:1893`.
+pub(crate) const MAX_BOS: usize = 32;
 
 /// The context: the C `struct lg1xx_ctx` (`lg1xx_winsys.c:1055`) reduced to the
 /// fields the context core and the bo-list unit cover. The `device` is the C
@@ -66,7 +70,15 @@ pub struct Ctx {
     ring_gfx_va: u64,
     ring_dma_bo: Arc<Bo>,
     ring_dma_va: u64,
-    bo_list_handle: u32,
+    /// The shared bo-list handle, the C `bo_list_handle` (`lg1xx_winsys.c:1064`).
+    /// Zero until the first `BO_LIST(CREATE)`. An atomic so the submit core can
+    /// CREATE it once and UPDATE it on later submits through the shared
+    /// `Arc<Ctx>` the command stream and the submit container both hold, the C
+    /// mutating the plain field through its borrowed ctx pointer. `Relaxed`
+    /// ordering matches the C single-process winsys with no lock (`:210` to
+    /// `:211`), and the CREATE-once / UPDATE-per-submit sequence is not
+    /// atomic as a whole, the same race the C has.
+    bo_list_handle: AtomicU32,
     global_bos: Vec<Arc<Bo>>,
 }
 
@@ -183,8 +195,9 @@ impl Ctx {
     /// is set and 0 on a NULL ctx or an empty list, the port returns the existing
     /// handle and 0, the NULL guard carried by the reference type.
     pub fn bo_list_create(&mut self) -> u32 {
-        if self.bo_list_handle != 0 {
-            return self.bo_list_handle;
+        let handle = self.bo_list_handle.load(Ordering::Relaxed);
+        if handle != 0 {
+            return handle;
         }
         let mut entries = [BoListEntry::default(); MAX_BOS + 3];
         let n = self.build_bo_list(&[], &mut entries);
@@ -197,9 +210,13 @@ impl Ctx {
     /// Mirror of the C-static `lg1xx_ctx_build_bo_list` (`lg1xx_winsys.c:1257`):
     /// build the residency entry array from the shared ring and fence BOs, the
     /// registered global BOs and the per-submit BOs, dedup by handle. The C guards
-    /// each ring and fence BO pointer, the owned `Arc<Bo>` fields are always
-    /// present, so the guards collapse. Returns the entry count.
-    fn build_bo_list(&self, bos: &[Option<Arc<Bo>>], entries: &mut [BoListEntry]) -> usize {
+    /// each ring and fence BO pointer (`:1264` to `:1272`) and each per-submit BO
+    /// pointer (`if (bos[i])` at `:1277`). The owned `Arc<Bo>` fields and the
+    /// `&[Arc<Bo>]` slice are always present and non-null, so every guard
+    /// collapses and the slice length carries the C `max` parameter. The submit
+    /// core reaches this through the shared `Arc<Ctx>`, so it is `pub(crate)`.
+    /// Returns the entry count.
+    pub(crate) fn build_bo_list(&self, bos: &[Arc<Bo>], entries: &mut [BoListEntry]) -> usize {
         let mut n = 0;
         bo_list_add_handle(entries, &mut n, self.ring_gfx_bo.handle());
         bo_list_add_handle(entries, &mut n, self.ring_dma_bo.handle());
@@ -207,7 +224,7 @@ impl Ctx {
         for bo in &self.global_bos {
             bo_list_add_handle(entries, &mut n, bo.handle());
         }
-        for bo in bos.iter().flatten() {
+        for bo in bos {
             bo_list_add_handle(entries, &mut n, bo.handle());
         }
         n
@@ -218,15 +235,18 @@ impl Ctx {
     /// `BO_LIST` ioctl. The kernel UPDATE replaces the list in place, so the handle
     /// stays and the port CREATEs once. The C drops the result on failure and
     /// returns 0, the port does. The C diagnostics land with the log sink at P7.
+    /// The C mutates the plain `bo_list_handle` field through its borrowed ctx
+    /// pointer. The port mutates the atomic through `&self` so the submit core can
+    /// reach it through the shared `Arc<Ctx>`, and is `pub(crate)` for that reach.
     #[expect(
         clippy::as_conversions,
         reason = "the kernel uapi BoList stores the entry pointer as u64"
     )]
-    fn bo_list_apply(&mut self, entries: &mut [BoListEntry]) -> u32 {
+    pub(crate) fn bo_list_apply(&self, entries: &mut [BoListEntry]) -> u32 {
         // SAFETY: BoList is a union of zeroable integer fields, so the zeroed
         // value is valid, matching the C `= {0}` at lg1xx_winsys.c:1291.
         let mut bl = unsafe { mem::zeroed::<BoList>() };
-        let handle = self.bo_list_handle;
+        let handle = self.bo_list_handle.load(Ordering::Relaxed);
         bl.r#in.operation = if handle != 0 {
             GSGPU_BO_LIST_OP_UPDATE
         } else {
@@ -255,9 +275,10 @@ impl Ctx {
         if handle == 0 {
             // SAFETY: the BO_LIST ioctl wrote the result into the union, so the
             // out arm read is safe, matching the C read at lg1xx_winsys.c:1309.
-            self.bo_list_handle = unsafe { bl.out.list_handle };
+            self.bo_list_handle
+                .store(unsafe { bl.out.list_handle }, Ordering::Relaxed);
         }
-        self.bo_list_handle
+        self.bo_list_handle.load(Ordering::Relaxed)
     }
 
     /// The GFX ring BO, the C `ctx->ring_gfx_bo` (`lg1xx_winsys.c:1060`). The
@@ -306,9 +327,20 @@ impl Ctx {
             ring_gfx_va: 0,
             ring_dma_bo: Bo::from_handle(Arc::clone(device), 0x300),
             ring_dma_va: 0,
-            bo_list_handle: 0,
+            bo_list_handle: AtomicU32::new(0),
             global_bos: Vec::new(),
         }
+    }
+
+    /// Test-only: set the two ring VAs on a null context, the C `ring_gfx_va`
+    /// and `ring_dma_va` fields (`lg1xx_winsys.c:1061`, `:1063`). The null
+    /// context leaves them zero, so the submit core tests set them to a non-zero
+    /// VA to pass the `!ring_va` guard at `lg1xx_winsys.c:1910` and reach the IB
+    /// write and the ring selection.
+    #[cfg(test)]
+    pub(crate) fn set_ring_vas_for_test(&mut self, gfx_va: u64, dma_va: u64) {
+        self.ring_gfx_va = gfx_va;
+        self.ring_dma_va = dma_va;
     }
 }
 
@@ -401,7 +433,7 @@ fn build(device: &Arc<Device>, ctx_id: u32, skip_fixed_va: bool) -> std::io::Res
         ring_gfx_va,
         ring_dma_bo,
         ring_dma_va,
-        bo_list_handle: 0,
+        bo_list_handle: AtomicU32::new(0),
         global_bos: Vec::new(),
     })
 }
@@ -474,8 +506,9 @@ impl Drop for Ctx {
         // The C destroys the shared bo_list under if (ctx->bo_list_handle) at
         // lg1xx_winsys.c:1174 to :1179, before the global BOs and the fence and
         // ring BOs. The port fires BO_LIST(DESTROY) at the same point.
-        if self.bo_list_handle != 0 {
-            bo_list_destroy(&self.device, self.bo_list_handle);
+        let handle = self.bo_list_handle.load(Ordering::Relaxed);
+        if handle != 0 {
+            bo_list_destroy(&self.device, handle);
         }
 
         // The C destroys each global BO at lg1xx_winsys.c:1180 to :1181, before
@@ -626,12 +659,12 @@ mod tests {
     /// BOs, the registered global BOs and the per-submit BOs, dedup by handle,
     /// mirroring the C-static `lg1xx_ctx_build_bo_list` (`lg1xx_winsys.c:1257`).
     /// The null context's ring BOs are 0x200 and 0x300 and the fence 0x100. The
-    /// per-submit None models the C `if (bos[i])` null-pointer skip at `:1277`.
-    /// The skip is structural: `Option<Arc<Bo>>` has no `handle()` on a `None`,
-    /// so any iteration must unwrap the `Option` before the call. The skip
-    /// therefore carries no separate control. Negative control: dropping the
-    /// handle dedup in `bo_list_add_handle` (the C loop at `:1244` to `:1247`)
-    /// lets a repeat handle append again, failing the entry count assert.
+    /// per-submit slice is `&[Arc<Bo>]`, so the C `if (bos[i])` null-pointer skip
+    /// at `:1277` collapses: every entry is a live BO, the same guarantee the C
+    /// guarded pushes at `lg1xx_context.c:704` to `:710` give it. Negative
+    /// control: dropping the handle dedup in `bo_list_add_handle` (the C loop at
+    /// `:1244` to `:1247`) lets a repeat handle append again, failing the entry
+    /// count assert.
     #[test]
     fn build_bo_list_entries() {
         let device = Arc::new(null_device());
@@ -652,7 +685,7 @@ mod tests {
         let n = ctx.build_bo_list(&[], &mut entries);
         assert_eq!(n, 4);
 
-        let submit = [Some(Bo::from_handle(Arc::clone(&device), 0x500)), None];
+        let submit = [Bo::from_handle(Arc::clone(&device), 0x500)];
         let n = ctx.build_bo_list(&submit, &mut entries);
         assert_eq!(n, 5);
         assert_eq!(entries[4].bo_handle, 0x500);
@@ -667,7 +700,7 @@ mod tests {
     fn bo_list_create_returns_the_existing_handle() {
         let device = Arc::new(null_device());
         let mut ctx = Ctx::null(&device, 7);
-        ctx.bo_list_handle = 42;
+        ctx.bo_list_handle.store(42, Ordering::Relaxed);
         assert_eq!(ctx.bo_list_create(), 42);
     }
 
@@ -680,7 +713,7 @@ mod tests {
         let device = Arc::new(null_device());
         let mut ctx = Ctx::null(&device, 7);
         assert_eq!(ctx.bo_list_create(), 0);
-        assert_eq!(ctx.bo_list_handle, 0);
+        assert_eq!(ctx.bo_list_handle.load(Ordering::Relaxed), 0);
     }
 
     /// The Ctx Drop fires the `bo_list` DESTROY and releases the global BOs when a
@@ -696,7 +729,7 @@ mod tests {
     fn ctx_drop_runs_the_bo_list_destroy_path() {
         let device = Arc::new(null_device());
         let mut ctx = Ctx::null(&device, 7);
-        ctx.bo_list_handle = 42;
+        ctx.bo_list_handle.store(42, Ordering::Relaxed);
         let bo = Bo::from_handle(Arc::clone(&device), 0x900);
         ctx.bo_list_add(&bo);
         assert_eq!(Arc::strong_count(&bo), 2);

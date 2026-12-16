@@ -7,20 +7,20 @@
 //! (`:459`), `lg1xx_winsys_get_fd` (`:490`), `lg1xx_winsys_get_device_info`
 //! (`:496`), `lg1xx_query_dev_info` (`:286`), `lg1xx_winsys_destroy` (`:465`),
 //! `lg1xx_winsys_reserve_vmid` (`:503`), `lg1xx_winsys_unreserve_vmid` (`:521`),
-//! `lg1xx_winsys_va_alloc` (`:1731`), `lg1xx_winsys_va_reserve` (`:1743`), the
-//! VA manager seeding block (`:416`) and the shared-manager registry
-//! `struct lg1xx_va_share` (`:182`) with `lg1xx_va_share_acquire` (`:219`) and
-//! `lg1xx_va_share_release` (`:261`).
+//! `lg1xx_winsys_va_alloc` (`:1731`), `lg1xx_winsys_va_reserve` (`:1743`),
+//! `lg1xx_winsys_last_submit_fence` (`:1366`), the VA manager seeding block
+//! (`:416`) and the shared-manager registry `struct lg1xx_va_share` (`:182`) with
+//! `lg1xx_va_share_acquire` (`:219`) and `lg1xx_va_share_release` (`:261`).
 //!
 //! Unit 15b lands the device object and the device info query. Unit 15g lands
 //! the VA manager seeding and the shared-manager registry. Unit 15h lands the
-//! device VA and VMID accessors. The `last_submit_*` fields land with the
-//! Submit slice, and the `printf` and `fprintf` diagnostics with the log sink at
-//! P7 (`RUST_PORT.md` 6.5).
+//! device VA and VMID accessors. Unit 15n lands the `last_submit_*` fields and
+//! `lg1xx_winsys_last_submit_fence`. The `printf` and `fprintf` diagnostics land
+//! with the log sink at P7 (`RUST_PORT.md` 6.5).
 
 use core::ffi::c_void;
 use core::mem;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lg1xx_uapi::{
@@ -32,6 +32,7 @@ use lg1xx_uapi::{
 use rustix::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
+use crate::fence::Fence;
 use crate::ioctl::lg1xx_ioctl;
 use crate::vamgr::VaManager;
 
@@ -157,9 +158,8 @@ static VA_SHARES: Mutex<Vec<Arc<VaShareEntry>>> = Mutex::new(Vec::new());
 /// VA manager.
 ///
 /// Mirror of the C `struct lg1xx_winsys` (`lg1xx_winsys.c:197`) reduced to the
-/// fields this slice ports. The `vamgr` field (`:201`) is the `Vamgr` handle,
-/// the C `va_share` field (`:204`) is the `Shared` variant's registry entry, and
-/// the `last_submit_*` fields (`:212` to `:214`) land with the Submit slice.
+/// fields this slice ports. The `vamgr` field (`:201`) is the `Vamgr` handle and
+/// the C `va_share` field (`:204`) is the `Shared` variant's registry entry.
 #[derive(Debug)]
 pub struct Device {
     /// The dup'd descriptor, owned so the screen lifetime is independent of the
@@ -170,6 +170,21 @@ pub struct Device {
     /// The VA manager (`lg1xx_winsys.c:201`). Private mode owns a manager,
     /// shared mode aliases the registry entry's manager.
     vamgr: Vamgr,
+    /// The last successful submit sequence, the C `last_submit_seq`
+    /// (`lg1xx_winsys.c:212`). Zero until the first submit records one. The C
+    /// comment (`:206` to `:211`) states the single-process winsys records it as
+    /// a plain field with no lock. The device sits behind an `Arc`, so the port
+    /// carries it as an atomic with `Relaxed` ordering, the lock-free faithful
+    /// translation and the `VaShareEntry::refcount` precedent (`:145`). The
+    /// submit core writes it on a successful CS (`:1987`) and
+    /// `last_submit_fence` reads it lock-free (`:1378`).
+    pub(crate) last_submit_seq: AtomicU64,
+    /// The context id of the last successful submit, the C `last_submit_ctx_id`
+    /// (`lg1xx_winsys.c:213`), written at `:1988` and read at `:1379`.
+    pub(crate) last_submit_ctx_id: AtomicU32,
+    /// The ip type of the last successful submit, the C `last_submit_ip_type`
+    /// (`lg1xx_winsys.c:214`), written at `:1989` and read at `:1380`.
+    pub(crate) last_submit_ip_type: AtomicU32,
 }
 
 impl Device {
@@ -204,6 +219,9 @@ impl Device {
             fd: owned,
             info,
             vamgr,
+            last_submit_seq: AtomicU64::new(0),
+            last_submit_ctx_id: AtomicU32::new(0),
+            last_submit_ip_type: AtomicU32::new(0),
         })
     }
 
@@ -220,6 +238,34 @@ impl Device {
     #[must_use]
     pub fn device_info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    /// Mirror of the C `lg1xx_winsys_last_submit_fence` (`lg1xx_winsys.c:1366`):
+    /// build a fence over the last successful submit the device recorded. The C
+    /// reads the three plain fields lock-free (`:1378` to `:1380`), returns NULL
+    /// when `seq == 0` (`:1382`), then heap-allocates a fence and sets `ws`,
+    /// `ctx_id`, `ip_type`, `seq` and `refcnt = 1` (`:1389` to `:1393`). The port
+    /// reads the three atomics with `Relaxed` ordering, the C comment (`:1376` to
+    /// `:1377`) states the lock-free read is safe because the seq only increases
+    /// and a slightly older group is a self-consistent completed submit, returns
+    /// `None` when `seq == 0`, and builds the fence through `Fence::from_recorded`,
+    /// the `Arc` strong count carrying the C `refcnt`. The C `!ws` guard is
+    /// carried by the receiver, and the `!f` calloc guard (`:1386`) is the Arc
+    /// allocation, which the global allocator aborts on rather than returning a
+    /// null.
+    ///
+    /// The receiver is the shared `Arc` so the fence can own the device, the C
+    /// `f->ws = ws` shared pointer (`:1389`), the same `Arc<Device>` the
+    /// `Fence::create` clones from the context (`lg1xx_winsys.c:1353`).
+    #[must_use]
+    pub fn last_submit_fence(self: &Arc<Self>) -> Option<Arc<Fence>> {
+        let seq = self.last_submit_seq.load(Ordering::Relaxed);
+        let ctx_id = self.last_submit_ctx_id.load(Ordering::Relaxed);
+        let ip_type = self.last_submit_ip_type.load(Ordering::Relaxed);
+        if seq == 0 {
+            return None;
+        }
+        Some(Fence::from_recorded(Arc::clone(self), ctx_id, ip_type, seq))
     }
 
     /// Run `f` against the VA manager, the C `ws->vamgr` access
@@ -848,5 +894,36 @@ mod tests {
         let device = null_device();
         assert!(device.reserve_vmid().is_err());
         device.unreserve_vmid();
+    }
+
+    /// `last_submit_fence` returns `None` when no submit is recorded, the C
+    /// `if (seq == 0) return NULL` at `lg1xx_winsys.c:1382` to `:1383`. A fresh
+    /// device has `last_submit_seq` zero. Negative control: dropping the `seq == 0`
+    /// guard builds a fence over seq 0, so `is_none` fails.
+    #[test]
+    fn last_submit_fence_returns_none_when_no_submit_recorded() {
+        let device = Arc::new(null_device());
+        assert!(device.last_submit_fence().is_none());
+    }
+
+    /// `last_submit_fence` builds a fence over the recorded triple, the C field
+    /// set at `lg1xx_winsys.c:1389` to `:1393`: `ws`, `ctx_id`, `ip_type`, `seq`.
+    /// The test stores a known triple on the device, reads the fence back and
+    /// confirms each field. The write side, the submit core recording the triple
+    /// on a successful CS, lands at P7 with the CS success arm, so the test seeds
+    /// the atomics directly. Negative control: `from_recorded` storing a wrong
+    /// field, or the readback reading the wrong atomic, fails one assert.
+    #[test]
+    fn last_submit_fence_builds_the_recorded_fence() {
+        let device = Arc::new(null_device());
+        device.last_submit_seq.store(42, Ordering::Relaxed);
+        device.last_submit_ctx_id.store(7, Ordering::Relaxed);
+        device
+            .last_submit_ip_type
+            .store(lg1xx_uapi::GSGPU_HW_IP_DMA, Ordering::Relaxed);
+        let fence = device.last_submit_fence().expect("recorded fence");
+        assert_eq!(fence.get_seq(), 42);
+        assert_eq!(fence.ctx_id(), 7);
+        assert_eq!(fence.ip_type(), lg1xx_uapi::GSGPU_HW_IP_DMA);
     }
 }

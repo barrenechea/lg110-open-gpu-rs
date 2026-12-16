@@ -8,9 +8,10 @@
 //! (`:1406`) is the `Arc` drop, the `refcnt` the strong count and the `FREE` the
 //! struct drop, and the fence holds no resource to release, so there is no
 //! `Drop` impl. The C `lg1xx_fence_reference` (`:1419`) is the `Arc` clone and
-//! move, deferred with the C `lg1xx_bo_reference` (`:613`). The
-//! `lg1xx_winsys_last_submit_fence` (`:1366`) and the sync-object exports
-//! (`:1494` to `:1699`) land with the submit and syncobj units.
+//! move, deferred with the C `lg1xx_bo_reference` (`:613`). Unit 15n lands
+//! `Device::last_submit_fence` (`lg1xx_winsys.c:1366`), which reaches this
+//! module through `Fence::from_recorded`. The sync-object exports (`:1494` to
+//! `:1699`) land with the syncobj unit.
 //!
 //! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1461`) and the
 //! T-WAIT-TRACE timing (`:1439` to `:1467`) land with the log sink at P7.
@@ -64,6 +65,27 @@ impl Fence {
             device: Arc::clone(ctx.device()),
             ctx_id: ctx.ctx_id(),
             ip_type: GSGPU_HW_IP_GFX,
+            seq,
+        })
+    }
+
+    /// Build a fence over the recorded last submit, the C
+    /// `lg1xx_winsys_last_submit_fence` field set at `lg1xx_winsys.c:1389` to
+    /// `:1393`: the device, the ctx id, the ip type and the seq. The C `refcnt = 1`
+    /// (`:1393`) is carried by the `Arc` strong count, the `Bo` precedent. The
+    /// device is an owned `Arc<Device>` the caller clones, the C `f->ws = ws`
+    /// shared pointer (`:1389`). `Device::last_submit_fence` reaches this through
+    /// the shared `Arc`, so it is `pub(crate)`.
+    pub(crate) fn from_recorded(
+        device: Arc<Device>,
+        ctx_id: u32,
+        ip_type: u32,
+        seq: u64,
+    ) -> Arc<Fence> {
+        Arc::new(Fence {
+            device,
+            ctx_id,
+            ip_type,
             seq,
         })
     }
@@ -128,6 +150,20 @@ impl Fence {
     #[must_use]
     pub fn get_seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Test-only: the context id field, so the `last_submit_fence` test in
+    /// device.rs can assert the fields the recorded fence carries.
+    #[cfg(test)]
+    pub(crate) fn ctx_id(&self) -> u32 {
+        self.ctx_id
+    }
+
+    /// Test-only: the ip type field, so the `last_submit_fence` test in
+    /// device.rs can assert the fields the recorded fence carries.
+    #[cfg(test)]
+    pub(crate) fn ip_type(&self) -> u32 {
+        self.ip_type
     }
 }
 

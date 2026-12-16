@@ -1,5 +1,6 @@
 //! The command stream: the C `struct lg1xx_cs` (`lg1xx_winsys.c:1710`) and its
-//! create, destroy and accessor functions.
+//! create, destroy and accessor functions, plus the `lg1xx_cs_flush` (`:2003`)
+//! submit call, which runs the submit core in the submit module.
 //!
 //! The command stream borrows the context's shared submission resources. The C
 //! `ib_bo` is the context ring BO, not owned by the CS (`:1719`, `:1792`), and
@@ -27,8 +28,11 @@ const IB_SIZE: u32 = 16384;
 /// Dwords in one IB page, the C `LG1XX_IB_SIZE / 4` bound at `:1800`.
 const IB_DWORDS: u32 = IB_SIZE / 4;
 /// Max BOs per command stream, the C `LG1XX_MAX_BOS` (`lg1xx_winsys.c:1708`),
-/// distinct from the context `LG1XX_CTX_MAX_BOS` 32 (`:1044`).
-const MAX_BOS: usize = 64;
+/// distinct from the context `LG1XX_CTX_MAX_BOS` 32 (`:1044`). `pub(crate)` so the
+/// submit core sizes its residency entry array from this owner and the
+/// context owner together, the C `LG1XX_CTX_MAX_BOS + LG1XX_MAX_BOS + 3` at
+/// `lg1xx_winsys.c:1893`.
+pub(crate) const MAX_BOS: usize = 64;
 
 /// The command stream: the C `struct lg1xx_cs` (`lg1xx_winsys.c:1710`) mirrored
 /// field for field. The `device` is the C `ws` (`:1711`), the `ctx` the C `ctx`
@@ -250,6 +254,48 @@ impl Cs {
         // SAFETY: fence points to the fence BO's CPU mapping, page-aligned, so
         // the u64 read at its base is aligned and valid, matching the C `*p`.
         unsafe { fence.read() }
+    }
+
+    /// Mirror of the C `lg1xx_cs_flush` (`lg1xx_winsys.c:2003`): run the submit
+    /// core on the command stream, then reset the IB. The C guards `!cs` at
+    /// `:2007`, the port carries cs as a reference and the guard collapses. The
+    /// C passes `cs->ib_map`, the ring BO CPU mapping, as `ib`, so inside the
+    /// submit core `ib == ring_map` and its memmove self-copy is the no-op the C
+    /// comment at `:1917` to `:1918` states. The port derives the same map
+    /// through `Bo::map`, the cached mapping, no new ioctl, the `ib_map` field
+    /// decision above. The C passes `cs->ip_type`, `cs->fence_offset`,
+    /// `cs->ib_dw`, `cs->bos`/`num_bos` and `cs->ib_flags` (`:2010` to `:2013`)
+    /// with no sync chunks, the port does. The C resets `cs->ib_dw` to 0 on both
+    /// arms (`:2015`) and returns the seq, the port does.
+    pub fn flush(&mut self) -> u64 {
+        // The C passes cs->ib_map, which a failed set_ip_type re-map at
+        // lg1xx_winsys.c:1833 can leave at MAP_FAILED. The port passes the
+        // Bo::map result and null on Err, the same stand-in. Bo::map caches only
+        // successes (lg1xx_winsys.c:657), so a deterministic map failure makes the
+        // submit core ring-map guard fail first and the stand-in is never read. A
+        // transient failure reads the stand-in, exactly as the C memmove reads
+        // through MAP_FAILED at :1922 to :1923.
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the ring BO map is page-aligned from mmap, so the *mut u8 to *mut u32 cast keeps u32 alignment"
+        )]
+        let ib: *const u32 = self
+            .ib_bo
+            .map()
+            .unwrap_or(core::ptr::null_mut())
+            .cast::<u32>();
+        let seq = crate::submit::submit_core(
+            &self.ctx,
+            self.ip_type,
+            self.fence_offset,
+            ib,
+            self.ib_dw,
+            &self.bos,
+            self.ib_flags,
+            None,
+        );
+        self.ib_dw = 0;
+        seq
     }
 }
 
@@ -525,5 +571,33 @@ mod tests {
         assert_eq!(Arc::strong_count(&bo), 2);
         drop(cs);
         assert_eq!(Arc::strong_count(&bo), 1);
+    }
+
+    /// `cs_flush` runs the submit core and resets the IB, mirroring the C
+    /// `lg1xx_cs_flush` (`lg1xx_winsys.c:2003`): the seq comes back from the
+    /// submit core and `cs->ib_dw = 0` at `:2015`. The test sets the ring VAs so
+    /// the submit core passes its ring-VA guard, maps the cached ring, takes the
+    /// `ib == ring_map` self-copy skip at `submit.rs:284` (the C no-op at
+    /// `:1922`), then fails the bo-list apply on the null device, so the seq is 0
+    /// but the reset still runs. Negative control: dropping the `ib_dw = 0` reset
+    /// leaves `used_dw` at two, failing the assert.
+    #[test]
+    fn cs_flush_resets_the_ib() {
+        let (device, mut ctx) = cs_on_null_device();
+        // INFALLIBLE: cs_on_null_device returned the sole Arc owner, so get_mut
+        // yields Some. The ring VAs are set before Cs::create clones the ctx so
+        // the submit core sees nonzero ring VAs (the C plain fields at
+        // lg1xx_winsys.c:1061 and :1063).
+        Arc::get_mut(&mut ctx)
+            .expect("sole owner")
+            .set_ring_vas_for_test(0x1000, 0x2000);
+        ctx.ring_gfx_bo().cache_map_for_test(ring_len());
+        let mut cs = Cs::create(&device, &ctx).expect("create");
+        assert!(cs.add_dword(0x1));
+        assert!(cs.add_dword(0x2));
+        assert_eq!(cs.used_dw(), 2);
+        let seq = cs.flush();
+        assert_eq!(seq, 0);
+        assert_eq!(cs.used_dw(), 0);
     }
 }

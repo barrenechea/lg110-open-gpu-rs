@@ -849,21 +849,28 @@ mod tests {
     /// The `CpuMap` `Drop` releases the region with `munmap`, matching the C
     /// `munmap` at `lg1xx_winsys.c:727` and `:602`. An unmapped region makes
     /// `mprotect` return ENOMEM, while a leaked region would succeed. The length
-    /// is 64 KiB, well above the sibling `anon_map(4096)` regions, so no parallel
-    /// mapping re-covers the whole dropped range and the `mprotect` probe stays
-    /// deterministic.
+    /// is 1 MiB, above the largest mapping any parallel test makes, the ring BO
+    /// at `RING_SIZE` 192 KiB, so no single mapping re-covers the whole dropped
+    /// range. A concurrent test can still re-map it before the `mprotect`, a
+    /// race this size makes unlikely, and it surfaced as a rare flake under ci
+    /// load.
     /// Negative control: removing the `munmap` from `Drop` leaves the region
     /// mapped, the post-drop `mprotect` succeeds, which fails the `is_err`
     /// assert.
     #[test]
     fn cpu_map_drop_releases_the_region() {
-        let map = anon_map(65536);
+        let map = anon_map(1_048_576);
         let ptr = map.as_ptr();
         drop(map);
-        // SAFETY: `ptr` is a page-aligned region of 65536 bytes that the `Drop`
+        // SAFETY: `ptr` is a page-aligned region of 1048576 bytes that the `Drop`
         // unmapped, so `mprotect` on the now-unmapped range is a valid call.
-        let result =
-            unsafe { mprotect(ptr.cast::<core::ffi::c_void>(), 65536, MprotectFlags::READ) };
+        let result = unsafe {
+            mprotect(
+                ptr.cast::<core::ffi::c_void>(),
+                1_048_576,
+                MprotectFlags::READ,
+            )
+        };
         assert!(result.is_err(), "the dropped region should be unmapped");
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
     }

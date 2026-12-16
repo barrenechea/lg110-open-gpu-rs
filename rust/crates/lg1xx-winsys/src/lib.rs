@@ -32,8 +32,12 @@
 //! create, destroy and accessor functions. Unit 15m lands the fence, the `Fence`
 //! object that wraps a submission sequence and waits on it with `WAIT_CS`,
 //! mirroring the C `struct lg1xx_fence` create, set-ip-type, wait and get-seq
-//! functions. The submit and syncobj objects land across the rest of unit 15,
-//! each checked against the C reference (`RUST_PORT.md` 6.4).
+//! functions. Unit 15n lands the submit path, the `Submit` container, the shared
+//! submit core that writes the IB into the ring and fires the CS ioctl, and the
+//! device last-submit fence readback, mirroring the C `lg1xx_submit_core`,
+//! `struct lg1xx_submit` and `lg1xx_winsys_last_submit_fence`. The syncobj
+//! objects land across the rest of unit 15, each checked against the C
+//! reference (`RUST_PORT.md` 6.4).
 
 pub mod bo;
 pub mod cs;
@@ -41,4 +45,5 @@ pub mod ctx;
 pub mod device;
 pub mod fence;
 mod ioctl;
+pub mod submit;
 pub mod vamgr;
