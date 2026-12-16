@@ -1,0 +1,15 @@
+[package]
+name = "lg1xx-knobs"
+version = "0.1.0"
+description = "The LG110 env knob table: the declarative list of the driver environment knobs and the parsers that read them, the one source of truth shared by the userspace crates"
+publish = false
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true

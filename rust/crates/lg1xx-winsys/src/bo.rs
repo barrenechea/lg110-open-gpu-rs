@@ -132,51 +132,16 @@ pub struct Bo {
     va: u64,
 }
 
-/// The retry count for one `lg1xx_bo_map` call, the C S4 map-retry self-check
-/// (`lg1xx_winsys.c:660`), extracted as a pure function over the env bytes so a
-/// test pins it, the `should_retry` shape (`ioctl.rs`). The C defaults 3 and
-/// lets `LG1XX_MAP_RETRY` override the count clamped to at least 1
-/// (`lg1xx_winsys.c:654`, `:668-672`).
-fn parse_retry_count(env: Option<&[u8]>) -> i32 {
-    // The C skips the override for an unset (NULL) or empty value, so both keep
-    // the default 3 (lg1xx_winsys.c:669).
-    let bytes = match env {
-        Some(b) if !b.is_empty() => b,
-        _ => return 3,
-    };
-    // The C `atoi` at lg1xx_winsys.c:670 is (int)strtol over the getenv bytes:
-    // skip the C isspace set, read an optional sign and the digit run, stop at
-    // the first non-digit, and truncate the accumulated value to int. The i32
-    // wrapping accumulation is that low-32-bit truncation, so a value past
-    // i32::MAX wraps like the C cast ("4294967298" gives 2). This matches the C
-    // for the whole i64 range. A value past i64::MAX diverges from the C ERANGE
-    // saturation, an edge the debug knob never reaches.
-    let mut i = 0;
-    while i < bytes.len() && matches!(bytes[i], 0x09..=0x0d | 0x20) {
-        i += 1;
-    }
-    let negative = i < bytes.len() && bytes[i] == b'-';
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let mut acc: i32 = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        acc = acc
-            .wrapping_mul(10)
-            .wrapping_add(i32::from(bytes[i] - b'0'));
-        i += 1;
-    }
-    let value = if negative { acc.wrapping_neg() } else { acc };
-    value.max(1)
-}
-
 /// Reads `LG1XX_MAP_RETRY` per call, matching the C `getenv` inside
 /// `lg1xx_bo_map` (`lg1xx_winsys.c:668`), and returns the clamped count. The
 /// `var_os` read hands the parse the encoded bytes, the isel.rs getenv-knob
 /// pattern, so a non-UTF-8 value reaches the parse as bytes like the C `getenv`.
+/// The parse is the single owner `lg1xx_knobs::retry_count`, the C S4 map-retry
+/// self-check (`lg1xx_winsys.c:660`): default 3, `LG1XX_MAP_RETRY` overrides
+/// the count clamped to at least 1 (`lg1xx_winsys.c:654`, `:668-672`).
 fn map_retry_attempts() -> i32 {
     let raw = std::env::var_os("LG1XX_MAP_RETRY");
-    parse_retry_count(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+    lg1xx_knobs::retry_count(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 impl Bo {
@@ -417,7 +382,7 @@ impl Bo {
             }
         }
 
-        // INFALLIBLE: `map_retry_attempts` returns at least 1 (`parse_retry_count`
+        // INFALLIBLE: `map_retry_attempts` returns at least 1 (`lg1xx_knobs::retry_count`
         // clamps it), so the loop body runs at least once and every non-returning
         // path sets `last_err`.
         Err(std::io::Error::from(last_err.unwrap_or(Errno::INTR)))
@@ -1116,30 +1081,6 @@ mod tests {
         // fails on /dev/null.
         let result = b.map();
         assert!(result.is_err());
-    }
-
-    /// The retry count pins the C default and clamp over a table, byte-for-byte
-    /// with the C `atoi`: an unset or empty value keeps 3, "0" and "-3" clamp to
-    /// 1, " 3 " parses to 3, "abc" clamps to 1, "3abc" gives 3 (atoi stops at the
-    /// first non-digit) and the out-of-range "4294967298" gives 2 (the C
-    /// `(int)strtol` truncates the low 32 bits). A non-UTF-8 first byte gives 1,
-    /// atoi reading no digit. The clone matches the C for the whole i64 range. A
-    /// value past `i64::MAX` diverges, recorded at `parse_retry_count`.
-    /// Negative control: dropping the `.max(1)` clamp makes the "0", "-3" and
-    /// "abc" arms return 0, -3 and 0, which fails their asserts, and replacing
-    /// the `atoi` clone with the strict `parse::<i32>` makes the "3abc" and
-    /// "4294967298" arms return 1 and 1, which fails their asserts.
-    #[test]
-    fn map_retry_count_pins_the_c_default_and_clamp() {
-        assert_eq!(parse_retry_count(None), 3);
-        assert_eq!(parse_retry_count(Some(b"")), 3);
-        assert_eq!(parse_retry_count(Some(b"0")), 1);
-        assert_eq!(parse_retry_count(Some(b"-3")), 1);
-        assert_eq!(parse_retry_count(Some(b" 3 ")), 3);
-        assert_eq!(parse_retry_count(Some(b"abc")), 1);
-        assert_eq!(parse_retry_count(Some(b"3abc")), 3);
-        assert_eq!(parse_retry_count(Some(b"4294967298")), 2);
-        assert_eq!(parse_retry_count(Some(b"\x803")), 1);
     }
 
     /// The `CpuMap` `Drop` releases the region with `munmap`, matching the C

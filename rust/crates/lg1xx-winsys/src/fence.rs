@@ -396,64 +396,9 @@ pub(crate) fn wait_deadline(timeout_ns: u64) -> u64 {
 /// `lg1xx_fence_wait`, and the read path (`:5956`) to `lg1xx_bo_wait_idle`.
 pub fn lg1xx_read_wait_deadline_ns() -> u64 {
     let raw = std::env::var_os("LG1XX_READ_WAIT_MS");
-    let ms = parse_wait_ms(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes));
+    // The parse is the single owner `lg1xx_knobs::wait_ms` (`lg1xx_winsys.c:106`).
+    let ms = lg1xx_knobs::wait_ms(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes));
     now_ns().wrapping_add(u64::from(ms) * 1_000_000)
-}
-
-/// The parsed `LG1XX_READ_WAIT_MS` value, the C
-/// `(unsigned)strtoul(ev, NULL, 0)` at `lg1xx_winsys.c:106`, extracted as a pure
-/// function over the env bytes so a test pins it, the `parse_retry_count` shape
-/// (`bo.rs`). The C skips the parse for an unset (NULL) or empty value and keeps
-/// the default 3000, so both keep it. The C `strtoul` skips the isspace set,
-/// reads an optional sign, detects the base on a `0x` or leading-`0` prefix, and
-/// accumulates the digit run, then the C `(unsigned)` cast truncates it to u32.
-/// The u32 wrapping accumulation is that truncation for the whole u64 range, so
-/// "4294967296" gives 0 like the C. A value past `u64::MAX` diverges from the
-/// glibc ERANGE saturation, an edge the debug knob never reaches.
-fn parse_wait_ms(env: Option<&[u8]>) -> u32 {
-    let bytes = match env {
-        Some(b) if !b.is_empty() => b,
-        _ => return 3000,
-    };
-    let mut i = 0;
-    while i < bytes.len() && matches!(bytes[i], 0x09..=0x0d | 0x20) {
-        i += 1;
-    }
-    let negative = i < bytes.len() && bytes[i] == b'-';
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    // The C base-0 detection: a `0x` or `0X` prefix is hex, a leading `0` is
-    // octal, otherwise decimal (lg1xx_winsys.c:106, `strtoul` base 0).
-    let mut base: u32 = 10;
-    if i + 1 < bytes.len() && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X') {
-        base = 16;
-        i += 2;
-    } else if i < bytes.len() && bytes[i] == b'0' {
-        base = 8;
-        i += 1;
-    }
-    let mut acc: u32 = 0;
-    while i < bytes.len() {
-        let Some(digit) = digit_value(bytes[i], base) else {
-            break;
-        };
-        acc = acc.wrapping_mul(base).wrapping_add(digit);
-        i += 1;
-    }
-    if negative { acc.wrapping_neg() } else { acc }
-}
-
-/// The digit value of one byte in the given base, None past the digit run, the
-/// `strtoul` stop rule (`lg1xx_winsys.c:106`).
-fn digit_value(byte: u8, base: u32) -> Option<u32> {
-    let value = match byte {
-        b'0'..=b'9' => u32::from(byte - b'0'),
-        b'a'..=b'f' => u32::from(byte - b'a') + 10,
-        b'A'..=b'F' => u32::from(byte - b'A') + 10,
-        _ => return None,
-    };
-    if value < base { Some(value) } else { None }
 }
 
 #[cfg(test)]
@@ -670,34 +615,6 @@ mod tests {
         lg1xx_fence_reference(&mut dst, Some(src));
         assert!(Arc::ptr_eq(dst.as_ref().unwrap(), &fence));
         assert_eq!(dst.as_ref().unwrap().get_seq(), 42);
-    }
-
-    /// `parse_wait_ms` clones the C `(unsigned)strtoul(ev, NULL, 0)` at
-    /// `lg1xx_winsys.c:106`: skip isspace, optional sign, base-0 detection, u32
-    /// wrapping accumulation. An unset or empty value keeps the 3000 default.
-    /// Negative control: a parse that skipped the base-0 detection, the sign or
-    /// the wrapping fails its row.
-    #[test]
-    fn parse_wait_ms_clones_strtoul_base_zero() {
-        // Unset and empty keep the default.
-        assert_eq!(parse_wait_ms(None), 3000);
-        assert_eq!(parse_wait_ms(Some(b"")), 3000);
-        // Plain decimal.
-        assert_eq!(parse_wait_ms(Some(b"3000")), 3000);
-        assert_eq!(parse_wait_ms(Some(b"  3000")), 3000);
-        assert_eq!(parse_wait_ms(Some(b"+5")), 5);
-        // Leading zero is octal.
-        assert_eq!(parse_wait_ms(Some(b"010")), 8);
-        assert_eq!(parse_wait_ms(Some(b"0")), 0);
-        // 0x prefix is hex.
-        assert_eq!(parse_wait_ms(Some(b"0x10")), 16);
-        // Negative wraps in u32, matching the (unsigned) truncation.
-        assert_eq!(parse_wait_ms(Some(b"-3")), 0xFFFF_FFFD);
-        // A non-digit run stops the parse.
-        assert_eq!(parse_wait_ms(Some(b"abc")), 0);
-        assert_eq!(parse_wait_ms(Some(b"12abc")), 12);
-        // Past u32 range wraps to zero, matching the (unsigned) truncation.
-        assert_eq!(parse_wait_ms(Some(b"4294967296")), 0);
     }
 
     /// `lg1xx_read_wait_deadline_ns` reads `LG1XX_READ_WAIT_MS` per call and

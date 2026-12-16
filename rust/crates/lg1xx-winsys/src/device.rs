@@ -90,23 +90,17 @@ pub struct DeviceInfo {
     pub dev_info_valid: bool,
 }
 
-/// The winsys env-knob rule (`lg1xx_winsys.c:434`, `:799`): the knob is on when
-/// the value is set, non-empty and not exactly "0". Extracted as a pure
-/// function over the encoded bytes so a test pins it, the `parse_retry_count`
-/// shape (`bo.rs:131`). This is the winsys-local rule, distinct from the
-/// driver's `lg1xx_env_truthy` (`lg1xx_state_map.c:47`), which tests the first
-/// character instead of the whole value, so "00" and "01" are on here and off
-/// there.
-fn knob_on(env: Option<&[u8]>) -> bool {
-    matches!(env, Some(b) if !b.is_empty() && b != b"0")
-}
-
 /// Reads an env knob per call and applies the winsys rule, the C `getenv`
-/// inside the create (`lg1xx_winsys.c:433`) and unmap (`:798`) paths. The
-/// `var_os` read hands the rule the encoded bytes, matching the C `getenv`.
+/// inside the create (`lg1xx_winsys.c:433`), unmap (`:798`) and import
+/// (`:951`) paths. The `var_os` read hands the rule the encoded bytes,
+/// matching the C `getenv`. The rule is the single owner
+/// `lg1xx_knobs::truthy_whole`, on when the value is set, non-empty and not
+/// exactly "0" (`lg1xx_winsys.c:434`, `:799`, `:952`), distinct from the
+/// driver's `lg1xx_env_truthy` (`lg1xx_state_map.c:47`) which tests the first
+/// character instead.
 pub(crate) fn env_knob_on(name: &str) -> bool {
     let env = std::env::var_os(name);
-    knob_on(env.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+    lg1xx_knobs::truthy_whole(env.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 /// Lock a mutex, recovering from poison. The C has no poison concept, so the
@@ -935,24 +929,6 @@ mod tests {
         assert_eq!(selection.r#type, GSGPU_HW_IP_GFX);
         assert_eq!(selection.ip_instance, 0);
         assert_eq!(hw_arg.query, GSGPU_INFO_HW_IP_INFO);
-    }
-
-    /// The winsys knob rule: on when set, non-empty and not exactly "0", so
-    /// "1", "00", " 0" and "01" are on and unset, empty and "0" are off. This
-    /// is the `strcmp != "0"` rule, not the driver's `lg1xx_env_truthy`, which
-    /// would make "00" and "01" off. Negative control: replacing the
-    /// `b != b"0"` check with a first-character test makes "00" off, failing
-    /// its assert, and dropping the empty check makes the empty value on,
-    /// failing its assert.
-    #[test]
-    fn knob_on_pins_the_winsys_rule() {
-        assert!(!knob_on(None));
-        assert!(!knob_on(Some(b"")));
-        assert!(!knob_on(Some(b"0")));
-        assert!(knob_on(Some(b"1")));
-        assert!(knob_on(Some(b"00")));
-        assert!(knob_on(Some(b" 0")));
-        assert!(knob_on(Some(b"01")));
     }
 
     /// A null device seeds the VA manager with the standard LG110 window
