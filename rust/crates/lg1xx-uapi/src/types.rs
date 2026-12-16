@@ -104,6 +104,24 @@ pub struct SyncobjHandle {
     pub point: u64,
 }
 
+/// The core DRM `struct drm_prime_handle`
+/// (`bridge/libdrm-gsgpu/include/drm/drm.h:926`), the argument of both
+/// `DRM_IOCTL_PRIME_HANDLE_TO_FD` and `DRM_IOCTL_PRIME_FD_TO_HANDLE`. The same
+/// struct serves both directions: the handle-to-fd export writes `fd` from
+/// `handle` and `flags`, the fd-to-handle import writes `handle` from `fd`.
+/// The DRM core defines it in `drm.h`, not the gsgpu `gsgpu_drm.h`, and the
+/// kernel registers the prime ioctls through the generic DRM core, the gsgpu
+/// driver hooking the prime import via `gem_prime_import_sg_table`
+/// (`gsgpu_drv.c:695`) and the export being the core's, the Bo prime path using
+/// both (`lg1xx_winsys.c:891`). `flags` carries `DRM_CLOEXEC` on the export.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrimeHandle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoListIn {

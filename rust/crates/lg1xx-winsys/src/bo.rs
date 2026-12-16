@@ -7,8 +7,11 @@
 //! `lg1xx_bo_size` (`:636`), `lg1xx_bo_winsys` (`:642`), `lg1xx_bo_va`
 //! (`:809`), `lg1xx_bo_query_info` (`:990`), `lg1xx_bo_map` (`:648`),
 //! `lg1xx_bo_map_fresh` (`:699`), `lg1xx_bo_unmap` (`:724`),
-//! `lg1xx_bo_va_map` (`:733`), `lg1xx_bo_va_unmap` (`:762`) and
-//! `lg1xx_bo_destroy` (`:587`).
+//! `lg1xx_bo_va_map` (`:733`), `lg1xx_bo_va_unmap` (`:762`),
+//! `lg1xx_bo_wait_idle` (`:815`), `lg1xx_bo_set_metadata_full` (`:849`),
+//! `lg1xx_bo_set_metadata` (`:883`), `lg1xx_bo_export_fd` (`:891`),
+//! `lg1xx_bo_import_fd` (`:915`), `lg1xx_bo_get_tiling` (`:1016`),
+//! `lg1xx_bo_reference` (`:613`) and `lg1xx_bo_destroy` (`:587`).
 //!
 //! Unit 15c lands the buffer object core: the GEM create and the handle wrap,
 //! the accessors and the creation-info query. Unit 15d lands the CPU mapping:
@@ -18,8 +21,10 @@
 //! `va_unmap`, returning the VA interval to the manager under `LG1XX_VA_FREE`.
 //! Unit 15i lands the destroy: the `Drop` runs the C `bo_destroy` release path,
 //! the va unmap, the munmap and the `GEM_CLOSE`, with the `Arc` replacing the
-//! C `refcnt`. The reference, the wait-idle, the metadata and the prime
-//! export/import land with later slices. The create-failure `fprintf` (`:577`),
+//! C `refcnt`. Unit 15p lands the wait-idle, the metadata, the prime
+//! export/import and the reference listed above, the reference the `Arc` clone
+//! and move, shared with the C `lg1xx_fence_reference` (`:1419`) in `fence.rs`.
+//! The create-failure `fprintf` (`:577`),
 //! the map diagnostics (`:689`, `:711`, `:718`), the va-map diagnostics (`:748`)
 //! and the unmap-failure trace (`:786`) land with the log sink at P7
 //! (`RUST_PORT.md` 6.5).
@@ -30,15 +35,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lg1xx_uapi::{
-    DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_MMAP,
-    DRM_IOCTL_GSGPU_GEM_OP, DRM_IOCTL_GSGPU_GEM_VA, GSGPU_GEM_OP_GET_GEM_CREATE_INFO,
-    GSGPU_VA_OP_MAP, GSGPU_VA_OP_UNMAP, GSGPU_VM_PAGE_READABLE, GSGPU_VM_PAGE_WRITEABLE, GemClose,
-    GemCreate, GemCreateIn, GemMmap, GemOp, GemVa,
+    DRM_CLOEXEC, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_METADATA,
+    DRM_IOCTL_GSGPU_GEM_MMAP, DRM_IOCTL_GSGPU_GEM_OP, DRM_IOCTL_GSGPU_GEM_VA,
+    DRM_IOCTL_GSGPU_GEM_WAIT_IDLE, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD,
+    GSGPU_GEM_METADATA_OP_GET_METADATA, GSGPU_GEM_METADATA_OP_SET_METADATA,
+    GSGPU_GEM_OP_GET_GEM_CREATE_INFO, GSGPU_VA_OP_MAP, GSGPU_VA_OP_UNMAP, GSGPU_VM_PAGE_READABLE,
+    GSGPU_VM_PAGE_WRITEABLE, GemClose, GemCreate, GemCreateIn, GemMetadata, GemMmap, GemOp, GemVa,
+    GemWaitIdle, PrimeHandle,
 };
 use rustix::io::Errno;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use crate::device::{Device, env_knob_on};
+use crate::fence::wait_deadline;
 use crate::ioctl::lg1xx_ioctl;
 
 /// Mirror of the C `struct lg1xx_bo_info` (`lg1xx_winsys.h:192`): the creation
@@ -581,6 +590,273 @@ impl Bo {
         }
     }
 
+    /// Mirror of the C `lg1xx_bo_wait_idle` (`lg1xx_winsys.c:815`): wait for
+    /// the GPU to finish writing this BO. The C builds the `GEM_WAIT_IDLE`
+    /// union (`:817`), sets `in.handle` (`:822`) and `in.timeout`, defaulting a
+    /// zero timeout to three seconds from now through the shared `wait_deadline`
+    /// (`:823`), fires the ioctl (`:825`), and returns `-errno` on failure
+    /// (`:830`) or `out.status` on success (`:837`). The C `lg1xx_wait_trace`
+    /// timing (`:818`, `:827` to `:835`) lands with the log sink at P7.
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_wrap,
+        reason = "the C returns the u32 out status as int at lg1xx_winsys.c:837, the as cast mirrors it"
+    )]
+    pub fn wait_idle(&self, timeout_ns: u64) -> i32 {
+        // SAFETY: GemWaitIdle is a union of zeroable integer fields, so the
+        // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:817.
+        let mut wait = unsafe { mem::zeroed::<GemWaitIdle>() };
+        wait.r#in.handle = self.handle;
+        wait.r#in.timeout = wait_deadline(timeout_ns);
+
+        // SAFETY: the request matches the gsgpu GEM_WAIT_IDLE numbering and the
+        // argument pointer is a live GemWaitIdle the kernel reads and writes,
+        // matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_GEM_WAIT_IDLE,
+                core::ptr::from_mut(&mut wait).cast::<core::ffi::c_void>(),
+            )
+        };
+        if let Err(errno) = r {
+            // The C returns -errno at lg1xx_winsys.c:830.
+            return -errno.raw_os_error();
+        }
+        // SAFETY: the GEM_WAIT_IDLE ioctl wrote the result into the union, so
+        // the out arm read is safe, matching the C read at lg1xx_winsys.c:837.
+        let status = unsafe { wait.out.status };
+        status as i32
+    }
+
+    /// Mirror of the C `lg1xx_bo_set_metadata_full` (`lg1xx_winsys.c:849`):
+    /// set the BO metadata through the `GEM_METADATA` ioctl with
+    /// `GSGPU_GEM_METADATA_OP_SET_METADATA`. The C guards `!bo || !bo->ws`
+    /// (`:856`), the reference and the owned `Arc<Device>` carry it, and returns
+    /// `-EINVAL` when `size_metadata` exceeds the 256-byte `data` array before
+    /// the ioctl (`:864`), so `tiling_info` is not sent either. The C zeroes the
+    /// metadata (`:853`), sets the handle, op, flags, `tiling_info` and
+    /// `data_size_bytes` (`:867` to `:871`), memcpy's `size_metadata` bytes from
+    /// `umd_metadata` when non-zero (`:872` to `:873`), fires the ioctl (`:875`)
+    /// and returns `-errno` on failure (`:877`) or 0. The C comment (`:840` to
+    /// `:847`) records the byte-exact port of the closed `gsgpu_bo_set_metadata`.
+    pub fn set_metadata_full(
+        &self,
+        flags: u64,
+        tiling_info: u64,
+        size_metadata: u32,
+        umd_metadata: &[u32],
+    ) -> i32 {
+        // SAFETY: GemMetadata is integer fields and a u32 array, so the zeroed
+        // value is valid, matching the C `= {0}` at lg1xx_winsys.c:853.
+        let mut md = unsafe { mem::zeroed::<GemMetadata>() };
+        // INFALLIBLE: size_metadata is a u32 and usize is 64-bit on the targets,
+        // so the conversion never fails. The usize::MAX fallback would exceed
+        // the bound below and return -EINVAL like an oversized size_metadata.
+        let size = usize::try_from(size_metadata).unwrap_or(usize::MAX);
+        // The C returns -EINVAL before the ioctl when size_metadata exceeds
+        // sizeof(md.data.data), the 64-element u32 array, 256 bytes
+        // (lg1xx_winsys.c:864-865).
+        if size > md.data.data.len() * 4 {
+            return -Errno::INVAL.raw_os_error();
+        }
+
+        md.handle = self.handle;
+        md.op = GSGPU_GEM_METADATA_OP_SET_METADATA;
+        md.data.flags = flags;
+        md.data.tiling_info = tiling_info;
+        md.data.data_size_bytes = size_metadata;
+        if size != 0 {
+            // The C memcpy's size_metadata bytes from the u32 array
+            // (lg1xx_winsys.c:873). The slice carries the array, so the byte
+            // range is in bounds for the ceil(size_metadata / 4) elements the C
+            // caller supplies (lg1xx_screen.c:1091, a 64-element array).
+            // SAFETY: md.data.data is a fresh 256-byte local and size is at most
+            // 256, the bound above. The caller supplies a slice holding at least
+            // size bytes, the contract the C memcpy at lg1xx_winsys.c:873 also
+            // relies on, so the nonoverlapping copy is in bounds on both sides.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    umd_metadata.as_ptr().cast::<u8>(),
+                    md.data.data.as_mut_ptr().cast::<u8>(),
+                    size,
+                );
+            }
+        }
+
+        // SAFETY: the request matches the gsgpu GEM_METADATA numbering and the
+        // argument pointer is a live GemMetadata the kernel reads and writes,
+        // matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_GEM_METADATA,
+                core::ptr::from_mut(&mut md).cast::<core::ffi::c_void>(),
+            )
+        };
+        if let Err(errno) = r {
+            // The C returns -errno at lg1xx_winsys.c:877.
+            return -errno.raw_os_error();
+        }
+        0
+    }
+
+    /// Mirror of the C `lg1xx_bo_set_metadata` (`lg1xx_winsys.c:883`): set the
+    /// BO tiling with zero flags, zero size and a null metadata. The C comment
+    /// (`:885` to `:886`) records that this sends the same bytes as the old
+    /// implementation, so the port delegates to `set_metadata_full` with the
+    /// empty slice.
+    pub fn set_metadata(&self, tiling_info: u64) -> i32 {
+        self.set_metadata_full(0, tiling_info, 0, &[])
+    }
+
+    /// Mirror of the C `lg1xx_bo_export_fd` (`lg1xx_winsys.c:891`): export the
+    /// BO as a dmabuf fd through the core `PRIME_HANDLE_TO_FD` ioctl. The C
+    /// guards `!bo || !bo->ws || !bo->handle` (`:896`), the reference and the
+    /// owned `Arc<Device>` carry the first two, so only the handle needs a
+    /// check, returning -1. The C zeroes the prime handle (`:893`), sets the
+    /// handle and the `DRM_CLOEXEC` flags (`:902` to `:903`), fires the ioctl
+    /// (`:905`) and returns -1 on failure after an `fprintf` (`:907` to `:908`),
+    /// which lands with the log sink at P7, or `ph.fd` on success (`:911`).
+    pub fn export_fd(&self) -> i32 {
+        // The C returns -1 before the ioctl when the handle is zero
+        // (lg1xx_winsys.c:896-897).
+        if self.handle == 0 {
+            return -1;
+        }
+        // SAFETY: PrimeHandle is three integer fields, so the zeroed value is
+        // valid, matching the C `= {0}` at lg1xx_winsys.c:893.
+        let mut ph = unsafe { mem::zeroed::<PrimeHandle>() };
+        ph.handle = self.handle;
+        ph.flags = DRM_CLOEXEC;
+
+        // SAFETY: the request matches the core PRIME_HANDLE_TO_FD numbering and
+        // the argument pointer is a live PrimeHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_PRIME_HANDLE_TO_FD,
+                core::ptr::from_mut(&mut ph).cast::<core::ffi::c_void>(),
+            )
+        };
+        if r.is_err() {
+            // The C returns -1 at lg1xx_winsys.c:908.
+            return -1;
+        }
+        // SAFETY: the PRIME_HANDLE_TO_FD ioctl wrote the fd into the struct, so
+        // the fd read is safe, matching the C read at lg1xx_winsys.c:911.
+        ph.fd
+    }
+
+    /// Mirror of the C `lg1xx_bo_import_fd` (`lg1xx_winsys.c:915`): import a
+    /// dmabuf fd as a new BO through the core `PRIME_FD_TO_HANDLE` ioctl. The C
+    /// sets `ph.fd` (`:920`), fires the ioctl and returns NULL on failure
+    /// (`:921` to `:922`), the port returns the `io::Error`. The C calloc's the
+    /// BO (`:924`), sets the device, handle, size 0, map `MAP_FAILED`, va 0 and
+    /// refcnt 1 (`:927` to `:932`), the `Arc` strong count. The G5 backfill
+    /// (`:938` to `:943`) queries the creation info and backfills the size when
+    /// non-zero, best-effort. The S4 probe (`:950` to `:963`) maps a fresh
+    /// mapping under `LG1XX_IMPORT_MAP_CHK` and drops it, the C `fprintf`
+    /// diagnostics (`:955`, `:958`) land with the log sink at P7.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the prime import ioctl fails, matching the C NULL
+    /// return from the import failure.
+    pub fn import_fd(device: Arc<Device>, fd: i32) -> std::io::Result<Arc<Bo>> {
+        // SAFETY: PrimeHandle is three integer fields, so the zeroed value is
+        // valid, matching the C `= {0}` at lg1xx_winsys.c:917.
+        let mut ph = unsafe { mem::zeroed::<PrimeHandle>() };
+        ph.fd = fd;
+
+        // SAFETY: the request matches the core PRIME_FD_TO_HANDLE numbering and
+        // the argument pointer is a live PrimeHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        unsafe {
+            lg1xx_ioctl(
+                &device.fd,
+                DRM_IOCTL_PRIME_FD_TO_HANDLE,
+                core::ptr::from_mut(&mut ph).cast::<core::ffi::c_void>(),
+            )?;
+        }
+
+        // SAFETY: the PRIME_FD_TO_HANDLE ioctl wrote the handle into the
+        // struct, so the handle read is safe, matching the C read at
+        // lg1xx_winsys.c:928.
+        let handle = ph.handle;
+
+        let mut bo = Arc::new(Bo {
+            device,
+            handle,
+            size: 0,
+            map: Mutex::new(None),
+            va: 0,
+        });
+
+        // G5 (lg1xx_winsys.c:938-943): backfill the allocation size from the
+        // kernel so an imported dmabuf can be GEM_VA-mapped. Best-effort: a
+        // rejected query keeps the size at 0 and the caller falls back.
+        let mut info = BoInfo::default();
+        if bo.query_info(&mut info).is_ok() && info.size != 0 {
+            // INFALLIBLE: the Arc above is the sole owner, so get_mut yields
+            // Some, the `bo_mut` invariant (ctx.rs).
+            if let Some(sole) = Arc::get_mut(&mut bo) {
+                sole.size = info.size;
+            }
+        }
+
+        // S4 (lg1xx_winsys.c:950-963): opt-in self-verification. The C maps a
+        // fresh probe and munmaps it. The port drops the owned CpuMap, whose
+        // Drop munmaps. The C fprintf diagnostics land with the log sink at P7.
+        if env_knob_on("LG1XX_IMPORT_MAP_CHK") {
+            if let Ok(probe) = bo.map_fresh() {
+                drop(probe);
+            }
+        }
+
+        Ok(bo)
+    }
+
+    /// Mirror of the C `lg1xx_bo_get_tiling` (`lg1xx_winsys.c:1016`): read the
+    /// BO tiling flags through the `GEM_METADATA` ioctl with
+    /// `GSGPU_GEM_METADATA_OP_GET_METADATA`. The C guards `!bo || !bo->ws ||
+    /// !bo->handle || !tiling_info` (`:1021`), the reference and the owned
+    /// `Arc<Device>` carry the first two and the `&mut u64` carries the last, so
+    /// only the handle needs a check, returning -EINVAL. The C zeroes the
+    /// metadata (`:1018`), sets the handle and op (`:1024` to `:1025`), fires
+    /// the ioctl (`:1027`) and returns -errno on failure (`:1029`) or writes
+    /// `md.data.tiling_info` to the out pointer (`:1031`) and returns 0.
+    pub fn get_tiling(&self, tiling_info: &mut u64) -> i32 {
+        // The C returns -EINVAL before the ioctl when the handle is zero
+        // (lg1xx_winsys.c:1021-1022).
+        if self.handle == 0 {
+            return -Errno::INVAL.raw_os_error();
+        }
+        // SAFETY: GemMetadata is integer fields and a u32 array, so the zeroed
+        // value is valid, matching the C `= {0}` at lg1xx_winsys.c:1018.
+        let mut md = unsafe { mem::zeroed::<GemMetadata>() };
+        md.handle = self.handle;
+        md.op = GSGPU_GEM_METADATA_OP_GET_METADATA;
+
+        // SAFETY: the request matches the gsgpu GEM_METADATA numbering and the
+        // argument pointer is a live GemMetadata the kernel reads and writes,
+        // matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_GEM_METADATA,
+                core::ptr::from_mut(&mut md).cast::<core::ffi::c_void>(),
+            )
+        };
+        if let Err(errno) = r {
+            // The C returns -errno at lg1xx_winsys.c:1029.
+            return -errno.raw_os_error();
+        }
+        *tiling_info = md.data.tiling_info;
+        0
+    }
+
     /// Test-only: cache an anonymous mapping so a later `map` returns it without
     /// a kernel GEM, standing in for the real `lg1xx_bo_map` on a device without
     /// the gsgpu ioctl. The command-stream tests build a context whose ring and
@@ -605,6 +881,26 @@ impl Bo {
             len,
         });
     }
+}
+
+/// Mirror of the C `lg1xx_bo_reference` (`lg1xx_winsys.c:613`): move a BO
+/// reference into `dst`, replacing the old one. The C increments the src refcnt
+/// atomically (`:621`), stores it (`:623`) and destroys the old (`:626`, freeing
+/// it at zero refcnt). The Rust `Arc` carries the refcnt: the caller clones the
+/// Arc, the strong-count increment, and `*dst = src` moves that reference into
+/// `dst`, dropping the old, the destroy path running when the strong count
+/// reaches zero. The C `old == src` early
+/// return (`:617`) skips the refcount dance when the caller re-stores the same
+/// BO. The port compares the Arc pointers and returns, matching it. The C `!src`
+/// arm (`:620`) leaves the refcnt untouched and stores NULL, the port stores
+/// `None` and drops the old.
+pub fn lg1xx_bo_reference(dst: &mut Option<Arc<Bo>>, src: Option<Arc<Bo>>) {
+    if let (Some(old), Some(new)) = (dst.as_ref(), src.as_ref()) {
+        if Arc::ptr_eq(old, new) {
+            return;
+        }
+    }
+    *dst = src;
 }
 
 /// The release path of the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). The C
@@ -981,5 +1277,185 @@ mod tests {
 
         // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
         unsafe { std::env::remove_var("LG1XX_VA_FREE") };
+    }
+
+    /// On `/dev/null` the gsgpu `GEM_WAIT_IDLE` ioctl is rejected, so
+    /// `wait_idle` maps the ioctl `Err` to `-errno`, mirroring the C at
+    /// `lg1xx_winsys.c:830`. The success arm, `out.status`, lands at the P7
+    /// parity harness. Negative control: a version that returned the zeroed
+    /// `out.status` (0) on the rejected ioctl fails the assert.
+    #[test]
+    fn wait_idle_reports_minus_errno_when_the_ioctl_is_rejected() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        // `/dev/null` returns ENOTTY (25) for the gsgpu ioctls.
+        assert_eq!(bo.wait_idle(0), -Errno::NOTTY.raw_os_error());
+        assert_eq!(bo.wait_idle(1_000_000), -Errno::NOTTY.raw_os_error());
+    }
+
+    /// An oversized `size_metadata` returns `-EINVAL` before the ioctl,
+    /// mirroring the C guard at `lg1xx_winsys.c:864`. Negative control:
+    /// dropping the guard reaches the `GEM_METADATA` ioctl, which `/dev/null`
+    /// rejects with ENOTTY, failing the EINVAL assert.
+    #[test]
+    fn set_metadata_full_returns_einval_for_an_oversized_size() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        // 257 exceeds the 256-byte data array, so the guard fires pre-ioctl.
+        assert_eq!(
+            bo.set_metadata_full(0, 0, 257, &[0; 64]),
+            -Errno::INVAL.raw_os_error()
+        );
+    }
+
+    /// The size guard uses `>`, so a size of exactly 256 proceeds past the
+    /// guard to the ioctl, which `/dev/null` rejects with ENOTTY. This pins the
+    /// `>` boundary against a `>=` regression and exercises the copy path the
+    /// oversized test does not reach. Negative control: changing `>` to `>=`
+    /// returns -EINVAL for 256 and fails this assert.
+    #[test]
+    fn set_metadata_full_at_the_256_byte_boundary_proceeds_to_the_ioctl() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        // 256 is exactly the data array size, so the `>` guard does not fire.
+        assert_eq!(
+            bo.set_metadata_full(0, 0, 256, &[0; 64]),
+            -Errno::NOTTY.raw_os_error()
+        );
+    }
+
+    /// `set_metadata` delegates to `set_metadata_full` with zero flags, zero
+    /// size and a null metadata (`lg1xx_winsys.c:887`), so on `/dev/null` it
+    /// returns the same `-errno` as the full call. Negative control: a
+    /// delegation that returned 0 fails the assert.
+    #[test]
+    fn set_metadata_delegates_and_reports_minus_errno() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        assert_eq!(bo.set_metadata(0x5678), -Errno::NOTTY.raw_os_error());
+    }
+
+    /// On `/dev/null` the core `PRIME_HANDLE_TO_FD` ioctl is rejected, so
+    /// `export_fd` maps the ioctl `Err` to -1, mirroring the C at
+    /// `lg1xx_winsys.c:908`. A zero handle returns -1 before the ioctl (C
+    /// `:896`), indistinguishable from the rejection on `/dev/null`. The
+    /// success arm, `ph.fd`, lands at the P7 parity harness. Negative control:
+    /// returning `ph.fd` (0, unwritten) instead of -1 fails the assert.
+    #[test]
+    fn export_fd_returns_minus_one_on_rejection() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        assert_eq!(bo.export_fd(), -1);
+    }
+
+    /// On `/dev/null` the core `PRIME_FD_TO_HANDLE` ioctl is rejected, so
+    /// `import_fd` returns the `io::Error`, mirroring the C NULL return at
+    /// `lg1xx_winsys.c:922`. Negative control: dropping the `?` on the ioctl
+    /// makes the import return Ok with a zero handle, failing the `is_err` assert.
+    #[test]
+    fn import_fd_rejects_when_the_prime_ioctl_is_rejected() {
+        let device = Arc::new(null_device());
+        let result = Bo::import_fd(device, 42);
+        assert!(result.is_err());
+    }
+
+    /// A zero handle returns `-EINVAL` before the ioctl, mirroring the C guard
+    /// at `lg1xx_winsys.c:1021`. Negative control: dropping the guard reaches
+    /// the `GEM_METADATA` ioctl, which `/dev/null` rejects with ENOTTY, failing
+    /// the EINVAL assert.
+    #[test]
+    fn get_tiling_returns_einval_for_a_zero_handle() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0);
+        let mut tiling = 0xdead;
+        assert_eq!(bo.get_tiling(&mut tiling), -Errno::INVAL.raw_os_error());
+        // The out pointer is untouched, matching the C returning before the write.
+        assert_eq!(tiling, 0xdead);
+    }
+
+    /// On `/dev/null` the gsgpu `GEM_METADATA` ioctl is rejected, so
+    /// `get_tiling` maps the ioctl `Err` to `-errno`, mirroring the C at
+    /// `lg1xx_winsys.c:1029`. The success arm writes `md.data.tiling_info`,
+    /// landing at the P7 parity harness. Negative control: returning 0 instead
+    /// of `-errno` fails the assert.
+    #[test]
+    fn get_tiling_reports_minus_errno_when_the_ioctl_is_rejected() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(device, 0x1234);
+        let mut tiling = 0xdead;
+        assert_eq!(bo.get_tiling(&mut tiling), -Errno::NOTTY.raw_os_error());
+        assert_eq!(tiling, 0xdead);
+    }
+
+    /// `lg1xx_bo_reference` moves a Bo reference into `dst`, replacing the old,
+    /// which the `Arc` drop destroys, mirroring the C refcount dance at
+    /// `lg1xx_winsys.c:613`. The old Bo holds a va, so its drop returns the va
+    /// to the manager under `LG1XX_VA_FREE`, which the live count shows.
+    /// Negative control: a reference that did not replace the old, or that kept
+    /// the old alive, fails the handle or live-count assert.
+    #[test]
+    fn bo_reference_replaces_and_drops_the_old() {
+        let _knob = VA_FREE_KNOB.lock().expect("VA_FREE_KNOB not poisoned");
+        // SAFETY: set_var races a concurrent var_os, test-only, accepted.
+        unsafe { std::env::set_var("LG1XX_VA_FREE", "1") };
+        let device = Arc::new(null_device());
+        let va = device.with_vamgr(|m| m.alloc(4096));
+        assert_eq!(va, 0x1_0000_0000);
+        let mut old = Bo::from_handle(Arc::clone(&device), 0x1111);
+        {
+            let b = Arc::get_mut(&mut old).expect("unique bo");
+            b.va = va;
+        }
+        let new = Bo::from_handle(Arc::clone(&device), 0x2222);
+        let mut dst = Some(old);
+        assert_eq!(device.with_vamgr(|m| m.live_count()), 1);
+        lg1xx_bo_reference(&mut dst, Some(new));
+        // The old Bo was dropped, returning its va, and dst now holds the new Bo.
+        assert_eq!(device.with_vamgr(|m| m.live_count()), 0);
+        assert_eq!(dst.as_ref().unwrap().handle(), 0x2222);
+        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_VA_FREE") };
+    }
+
+    /// `lg1xx_bo_reference` with a `None` src stores `None` and drops the old,
+    /// mirroring the C `!src` arm at `lg1xx_winsys.c:620`. The old Bo holds a
+    /// va, so its drop returns the va, which the live count shows. Negative
+    /// control: a reference that kept the old alive fails the live-count assert.
+    #[test]
+    fn bo_reference_stores_none_and_drops_the_old() {
+        let _knob = VA_FREE_KNOB.lock().expect("VA_FREE_KNOB not poisoned");
+        // SAFETY: set_var races a concurrent var_os, test-only, accepted.
+        unsafe { std::env::set_var("LG1XX_VA_FREE", "1") };
+        let device = Arc::new(null_device());
+        let va = device.with_vamgr(|m| m.alloc(4096));
+        let mut old = Bo::from_handle(Arc::clone(&device), 0x1111);
+        {
+            let b = Arc::get_mut(&mut old).expect("unique bo");
+            b.va = va;
+        }
+        let mut dst = Some(old);
+        assert_eq!(device.with_vamgr(|m| m.live_count()), 1);
+        lg1xx_bo_reference(&mut dst, None);
+        assert!(dst.is_none());
+        assert_eq!(device.with_vamgr(|m| m.live_count()), 0);
+        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_VA_FREE") };
+    }
+
+    /// The C `old == src` early return (`lg1xx_winsys.c:617`) is the `Arc`
+    /// `ptr_eq` check: re-storing the same Bo leaves `dst` untouched, no refcount
+    /// dance. The early return is an optimization, unobservable in the final
+    /// state, so this test is weak: it pins that the path does not corrupt
+    /// `dst`. Negative control: a reference that replaced `dst` with a different
+    /// Bo fails the `ptr_eq` assert.
+    #[test]
+    fn bo_reference_self_assign_keeps_the_same_bo() {
+        let device = Arc::new(null_device());
+        let bo = Bo::from_handle(Arc::clone(&device), 0x1234);
+        let mut dst = Some(Arc::clone(&bo));
+        let src = Arc::clone(&bo);
+        lg1xx_bo_reference(&mut dst, Some(src));
+        assert!(Arc::ptr_eq(dst.as_ref().unwrap(), &bo));
+        assert_eq!(dst.as_ref().unwrap().handle(), 0x1234);
     }
 }

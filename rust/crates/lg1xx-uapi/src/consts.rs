@@ -217,3 +217,12 @@ pub const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1 << 0;
 /// `DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE` (`drm.h:949`), the
 /// handle-to-fd flag that exports a syncobj handle as a `sync_file` fd.
 pub const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1 << 0;
+
+/// `DRM_CLOEXEC` (`bridge/libdrm-gsgpu/include/drm/drm.h:925`), the prime
+/// export flag that sets `O_CLOEXEC` on the returned dmabuf fd. The DRM core
+/// defines it in `drm.h`, not the gsgpu `gsgpu_drm.h`, and it expands to
+/// `O_CLOEXEC`, `02000000` octal (`fcntl.h`), which the C winsys includes
+/// before the uapi header (`lg1xx_winsys.c:16`). The value is the same on the
+/// host and `LoongArch` targets because both glibc `fcntl.h` chains define
+/// `O_CLOEXEC` as `02000000`, and the uapi-layout gate pins it on both.
+pub const DRM_CLOEXEC: u32 = 1 << 19;

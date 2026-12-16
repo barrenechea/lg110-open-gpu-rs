@@ -1,7 +1,7 @@
 use crate::types::{
     BoList, Cs, Ctx, FenceToHandle, GemClose, GemCreate, GemMetadata, GemMmap, GemOp, GemUserptr,
-    GemVa, GemWaitIdle, HwSema, Info, Sched, SyncobjCreate, SyncobjDestroy, SyncobjHandle, Vm,
-    WaitCs, WaitFences,
+    GemVa, GemWaitIdle, HwSema, Info, PrimeHandle, Sched, SyncobjCreate, SyncobjDestroy,
+    SyncobjHandle, Vm, WaitCs, WaitFences,
 };
 
 pub const DRM_GSGPU_GEM_CREATE: u32 = 0x00;
@@ -64,6 +64,17 @@ pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u32 =
 pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 =
     ioc_core::<SyncobjHandle>(IOC_READ | IOC_WRITE, 0xc2);
 
+/// The core DRM prime ioctls (`bridge/libdrm-gsgpu/include/drm/drm.h:1168` and
+/// `:1187`), `DRM_IOWR(0x2d, struct drm_prime_handle)` and
+/// `DRM_IOWR(0x2e, struct drm_prime_handle)`. The DRM core registers them, the
+/// gsgpu driver hooks the prime import via `gem_prime_import_sg_table`
+/// (`gsgpu_drv.c:695`), and the export is the core's, so the Bo prime path uses
+/// them for the dmabuf export and import (`lg1xx_winsys.c:899`). They sit below
+/// `DRM_COMMAND_BASE`, so these use `ioc_core`, not `ioc`, the core-ioctl
+/// encoding the `ioc_core` doc describes.
+pub const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = ioc_core::<PrimeHandle>(IOC_READ | IOC_WRITE, 0x2d);
+pub const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = ioc_core::<PrimeHandle>(IOC_READ | IOC_WRITE, 0x2e);
+
 const DRM_IOCTL_BASE: u32 = 0x64;
 const DRM_COMMAND_BASE: u32 = 0x40;
 const IOC_WRITE: u32 = 1;
@@ -116,5 +127,18 @@ mod tests {
     fn gem_close_matches_the_core_drm_number_and_layout() {
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(size_of::<GemClose>(), 8);
+    }
+
+    /// The core prime ioctls are `DRM_IOWR(0x2d/0x2e, drm_prime_handle)`, which
+    /// on the asm-generic encoding are `0xC00C_642D` and `0xC00C_642E`, and
+    /// `drm_prime_handle` is three i32/u32 (`drm.h:926`). Negative control:
+    /// using `ioc` instead of `ioc_core` adds `DRM_COMMAND_BASE`, giving
+    /// `0xC00C_646D` and `0xC00C_646E`, which fail the numbers, and using a
+    /// two-i32 struct fails the size.
+    #[test]
+    fn prime_ioctls_match_the_core_drm_numbers_and_layout() {
+        assert_eq!(DRM_IOCTL_PRIME_HANDLE_TO_FD, 0xc00c_642d);
+        assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xc00c_642e);
+        assert_eq!(size_of::<PrimeHandle>(), 12);
     }
 }

@@ -36,8 +36,14 @@
 //! submit core that writes the IB into the ring and fires the CS ioctl, and the
 //! device last-submit fence readback, mirroring the C `lg1xx_submit_core`,
 //! `struct lg1xx_submit` and `lg1xx_winsys_last_submit_fence`. The syncobj
-//! objects land across the rest of unit 15, each checked against the C
-//! reference (`RUST_PORT.md` 6.4).
+//! objects landed with unit 15o. Unit 15p lands the bo wait-idle, the
+//! set-metadata full and alias, the prime export and import, the bo and fence
+//! reference moves and the read-wait deadline, mirroring the C
+//! `lg1xx_bo_wait_idle`, `lg1xx_bo_set_metadata_full`, `lg1xx_bo_set_metadata`,
+//! `lg1xx_bo_export_fd`, `lg1xx_bo_import_fd`, `lg1xx_bo_get_tiling`,
+//! `lg1xx_bo_reference`, `lg1xx_fence_reference` and
+//! `lg1xx_read_wait_deadline_ns`, each checked against the C reference
+//! (`RUST_PORT.md` 6.4).
 
 pub mod bo;
 pub mod cs;

@@ -1,5 +1,6 @@
 //! The fence: the C `struct lg1xx_fence` (`lg1xx_winsys.c:1337`) and its
-//! create, set-ip-type, wait and get-seq functions, plus the sync-object exports.
+//! create, set-ip-type, wait and get-seq functions, the reference move, the
+//! read-wait deadline, and the sync-object exports.
 //!
 //! The fence wraps a submission sequence so the screen, the readback and the
 //! queue can wait on it with `WAIT_CS`. The C `ws` (`:1338`) becomes the
@@ -7,12 +8,16 @@
 //! count, the `Bo` precedent (`lg1xx_winsys.c:547`). The C `lg1xx_fence_destroy`
 //! (`:1406`) is the `Arc` drop, the `refcnt` the strong count and the `FREE` the
 //! struct drop, and the fence holds no resource to release, so there is no
-//! `Drop` impl. The C `lg1xx_fence_reference` (`:1419`) is the `Arc` clone and
-//! move, deferred with the C `lg1xx_bo_reference` (`:613`). Unit 15n lands
-//! `Device::last_submit_fence` (`lg1xx_winsys.c:1366`), which reaches this
-//! module through `Fence::from_recorded`. Unit 15o lands the sync-object fence
-//! exports `lg1xx_fence_export_sync_file` (`:1519`), `lg1xx_fence_export_syncobj`
-//! (`:1633`) and `lg1xx_fence_export_syncobj_fd` (`:1665`).
+//! `Drop` impl. Unit 15n lands `Device::last_submit_fence`
+//! (`lg1xx_winsys.c:1366`), which reaches this module through
+//! `Fence::from_recorded`. Unit 15o lands the sync-object fence exports
+//! `lg1xx_fence_export_sync_file` (`:1519`), `lg1xx_fence_export_syncobj`
+//! (`:1633`) and `lg1xx_fence_export_syncobj_fd` (`:1665`). Unit 15p lands
+//! `lg1xx_fence_reference` (`:1419`), the `Arc` clone and move, with the C
+//! `lg1xx_bo_reference` (`:613`) in `bo.rs`. Unit 15p also lands
+//! `lg1xx_read_wait_deadline_ns` (`:103`), the read-wait deadline the readback
+//! path computes from `LG1XX_READ_WAIT_MS`, beside the `now_ns` and
+//! `wait_deadline` helpers it shares.
 //!
 //! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1461`) and the
 //! T-WAIT-TRACE timing (`:1439` to `:1467`) land with the log sink at P7.
@@ -331,11 +336,32 @@ impl Fence {
     }
 }
 
+/// Mirror of the C `lg1xx_fence_reference` (`lg1xx_winsys.c:1419`): move a
+/// fence reference into `dst`, replacing the old one. The C increments the src
+/// refcnt (`:1427`), stores it (`:1429`) and destroys the old (`:1432`, freeing
+/// it at zero refcnt). The Rust `Arc` carries the refcnt: the caller clones the
+/// Arc, the strong-count increment, and `*dst = src` moves that reference into
+/// `dst`, dropping the old, the destroy path running when the strong count
+/// reaches zero. The C `old == src` early
+/// return (`:1423`) skips the refcount dance when the caller re-stores the same
+/// fence. The port compares the Arc pointers and returns, matching it. The C
+/// `!src` arm (`:1426`) leaves `refcnt` untouched and stores NULL, the port
+/// stores `None` and drops the old.
+pub fn lg1xx_fence_reference(dst: &mut Option<Arc<Fence>>, src: Option<Arc<Fence>>) {
+    if let (Some(old), Some(new)) = (dst.as_ref(), src.as_ref()) {
+        if Arc::ptr_eq(old, new) {
+            return;
+        }
+    }
+    *dst = src;
+}
+
 /// Mirror of the C static `now_ns` (`lg1xx_winsys.c:44`): the absolute
 /// `CLOCK_MONOTONIC` nanosecond clock the zero-timeout `WAIT_CS` default at
 /// `lg1xx_winsys.c:1450` is computed from. The C `os_time_get_nano` reads
 /// `CLOCK_MONOTONIC`, the clock the kernel subtracts the deadline against
-/// (`gsgpu_gem.c:456`).
+/// (`gsgpu_gem.c:456`). The C `now_ns` is `static`, so this stays private. The
+/// Bo wait-idle path reaches the same clock through `wait_deadline`.
 fn now_ns() -> u64 {
     let ts = clock_gettime(ClockId::Monotonic);
     // INFALLIBLE: CLOCK_MONOTONIC counts from boot and never goes negative, so
@@ -347,12 +373,14 @@ fn now_ns() -> u64 {
     secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
-/// The `WAIT_CS` deadline for a wait call, the C `timeout_ns ? timeout_ns :
-/// (now_ns() + 3000000000ull)` at `lg1xx_winsys.c:1450`. A zero timeout means
-/// three seconds from now, a non-zero one is used as given. The C `+` wraps,
-/// the wrapping add matches it, and the overflow needs a monotonic clock past
-/// 584 years so it never diverges in practice.
-fn wait_deadline(timeout_ns: u64) -> u64 {
+/// The wait deadline for a wait call, the C `timeout_ns ? timeout_ns :
+/// (now_ns() + 3000000000ull)` the fence `WAIT_CS` computes at
+/// `lg1xx_winsys.c:1450` and the Bo `GEM_WAIT_IDLE` computes at `:823`. A zero
+/// timeout means three seconds from now, a non-zero one is used as given. The C
+/// `+` wraps, the wrapping add matches it, and the overflow needs a monotonic
+/// clock past 584 years so it never diverges in practice. The Bo wait-idle path
+/// reaches it through `crate::fence::wait_deadline`, so this is `pub(crate)`.
+pub(crate) fn wait_deadline(timeout_ns: u64) -> u64 {
     if timeout_ns != 0 {
         timeout_ns
     } else {
@@ -360,10 +388,84 @@ fn wait_deadline(timeout_ns: u64) -> u64 {
     }
 }
 
+/// Mirror of the C `lg1xx_read_wait_deadline_ns` (`lg1xx_winsys.c:103`): read
+/// `LG1XX_READ_WAIT_MS` per call and return the deadline `now_ns() + ms`
+/// milliseconds. The C defaults 3000 ms for an unset or empty value (`:106`),
+/// then computes `now_ns() + (uint64_t)ms * 1000000ull` (`:108`), the `+`
+/// wrapping. The readback path (`lg1xx_context.c:5252`, `:5969`) feeds this to
+/// `lg1xx_fence_wait`, and the read path (`:5956`) to `lg1xx_bo_wait_idle`.
+pub fn lg1xx_read_wait_deadline_ns() -> u64 {
+    let raw = std::env::var_os("LG1XX_READ_WAIT_MS");
+    let ms = parse_wait_ms(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes));
+    now_ns().wrapping_add(u64::from(ms) * 1_000_000)
+}
+
+/// The parsed `LG1XX_READ_WAIT_MS` value, the C
+/// `(unsigned)strtoul(ev, NULL, 0)` at `lg1xx_winsys.c:106`, extracted as a pure
+/// function over the env bytes so a test pins it, the `parse_retry_count` shape
+/// (`bo.rs`). The C skips the parse for an unset (NULL) or empty value and keeps
+/// the default 3000, so both keep it. The C `strtoul` skips the isspace set,
+/// reads an optional sign, detects the base on a `0x` or leading-`0` prefix, and
+/// accumulates the digit run, then the C `(unsigned)` cast truncates it to u32.
+/// The u32 wrapping accumulation is that truncation for the whole u64 range, so
+/// "4294967296" gives 0 like the C. A value past `u64::MAX` diverges from the
+/// glibc ERANGE saturation, an edge the debug knob never reaches.
+fn parse_wait_ms(env: Option<&[u8]>) -> u32 {
+    let bytes = match env {
+        Some(b) if !b.is_empty() => b,
+        _ => return 3000,
+    };
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], 0x09..=0x0d | 0x20) {
+        i += 1;
+    }
+    let negative = i < bytes.len() && bytes[i] == b'-';
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    // The C base-0 detection: a `0x` or `0X` prefix is hex, a leading `0` is
+    // octal, otherwise decimal (lg1xx_winsys.c:106, `strtoul` base 0).
+    let mut base: u32 = 10;
+    if i + 1 < bytes.len() && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X') {
+        base = 16;
+        i += 2;
+    } else if i < bytes.len() && bytes[i] == b'0' {
+        base = 8;
+        i += 1;
+    }
+    let mut acc: u32 = 0;
+    while i < bytes.len() {
+        let Some(digit) = digit_value(bytes[i], base) else {
+            break;
+        };
+        acc = acc.wrapping_mul(base).wrapping_add(digit);
+        i += 1;
+    }
+    if negative { acc.wrapping_neg() } else { acc }
+}
+
+/// The digit value of one byte in the given base, None past the digit run, the
+/// `strtoul` stop rule (`lg1xx_winsys.c:106`).
+fn digit_value(byte: u8, base: u32) -> Option<u32> {
+    let value = match byte {
+        b'0'..=b'9' => u32::from(byte - b'0'),
+        b'a'..=b'f' => u32::from(byte - b'a') + 10,
+        b'A'..=b'F' => u32::from(byte - b'A') + 10,
+        _ => return None,
+    };
+    if value < base { Some(value) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lg1xx_uapi::GSGPU_HW_IP_DMA;
+    use std::sync::Mutex;
+
+    /// Serializes the tests that drive `LG1XX_READ_WAIT_MS`, so one test's
+    /// `set_var` cannot land between another's write and its read of the knob,
+    /// which would otherwise hand the wrong value to a parallel deadline read.
+    static READ_WAIT_KNOB: Mutex<()> = Mutex::new(());
 
     /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
     /// so the device info falls back to the C defaults.
@@ -524,5 +626,113 @@ mod tests {
         let seq5 = Fence::create(&ctx, 5);
         assert_eq!(seq0.export_syncobj_fd(), -1);
         assert_eq!(seq5.export_syncobj_fd(), -1);
+    }
+
+    /// `lg1xx_fence_reference` moves a fence reference into `dst`, replacing the
+    /// old, which the `Arc` drop destroys, mirroring the C refcount dance at
+    /// `lg1xx_winsys.c:1419`. The two fences carry different seqs, so the
+    /// replace is observable through `get_seq`. Negative control: a reference
+    /// that did not replace the old fails the seq assert.
+    #[test]
+    fn fence_reference_replaces_the_old() {
+        let (_device, ctx) = fence_ctx();
+        let old = Fence::create(&ctx, 11);
+        let new = Fence::create(&ctx, 22);
+        let mut dst = Some(old);
+        lg1xx_fence_reference(&mut dst, Some(new));
+        assert_eq!(dst.as_ref().unwrap().get_seq(), 22);
+    }
+
+    /// `lg1xx_fence_reference` with a `None` src stores `None`, mirroring the C
+    /// `!src` arm at `lg1xx_winsys.c:1426`. Negative control: a reference that
+    /// kept the old fails the `is_none` assert.
+    #[test]
+    fn fence_reference_stores_none() {
+        let (_device, ctx) = fence_ctx();
+        let old = Fence::create(&ctx, 11);
+        let mut dst = Some(old);
+        lg1xx_fence_reference(&mut dst, None);
+        assert!(dst.is_none());
+    }
+
+    /// The C `old == src` early return (`lg1xx_winsys.c:1423`) is the `Arc`
+    /// `ptr_eq` check: re-storing the same fence leaves `dst` untouched. The early
+    /// return is an optimization, unobservable in the final state, so this test
+    /// is weak: it pins that the path does not corrupt `dst`. Negative control:
+    /// a reference that replaced `dst` with a different fence fails the `ptr_eq`
+    /// assert.
+    #[test]
+    fn fence_reference_self_assign_keeps_the_same_fence() {
+        let (_device, ctx) = fence_ctx();
+        let fence = Fence::create(&ctx, 42);
+        let mut dst = Some(Arc::clone(&fence));
+        let src = Arc::clone(&fence);
+        lg1xx_fence_reference(&mut dst, Some(src));
+        assert!(Arc::ptr_eq(dst.as_ref().unwrap(), &fence));
+        assert_eq!(dst.as_ref().unwrap().get_seq(), 42);
+    }
+
+    /// `parse_wait_ms` clones the C `(unsigned)strtoul(ev, NULL, 0)` at
+    /// `lg1xx_winsys.c:106`: skip isspace, optional sign, base-0 detection, u32
+    /// wrapping accumulation. An unset or empty value keeps the 3000 default.
+    /// Negative control: a parse that skipped the base-0 detection, the sign or
+    /// the wrapping fails its row.
+    #[test]
+    fn parse_wait_ms_clones_strtoul_base_zero() {
+        // Unset and empty keep the default.
+        assert_eq!(parse_wait_ms(None), 3000);
+        assert_eq!(parse_wait_ms(Some(b"")), 3000);
+        // Plain decimal.
+        assert_eq!(parse_wait_ms(Some(b"3000")), 3000);
+        assert_eq!(parse_wait_ms(Some(b"  3000")), 3000);
+        assert_eq!(parse_wait_ms(Some(b"+5")), 5);
+        // Leading zero is octal.
+        assert_eq!(parse_wait_ms(Some(b"010")), 8);
+        assert_eq!(parse_wait_ms(Some(b"0")), 0);
+        // 0x prefix is hex.
+        assert_eq!(parse_wait_ms(Some(b"0x10")), 16);
+        // Negative wraps in u32, matching the (unsigned) truncation.
+        assert_eq!(parse_wait_ms(Some(b"-3")), 0xFFFF_FFFD);
+        // A non-digit run stops the parse.
+        assert_eq!(parse_wait_ms(Some(b"abc")), 0);
+        assert_eq!(parse_wait_ms(Some(b"12abc")), 12);
+        // Past u32 range wraps to zero, matching the (unsigned) truncation.
+        assert_eq!(parse_wait_ms(Some(b"4294967296")), 0);
+    }
+
+    /// `lg1xx_read_wait_deadline_ns` reads `LG1XX_READ_WAIT_MS` per call and
+    /// returns `now_ns() + ms` milliseconds, mirroring the C at
+    /// `lg1xx_winsys.c:103`. The deadline is read between two `now_ns` samples,
+    /// so a 100 ms value must land in `[lo + 100ms, hi + 100ms]`. Negative
+    /// control: a deadline that ignored the env value or the clock fails the
+    /// window assert.
+    #[test]
+    fn read_wait_deadline_uses_the_env_ms() {
+        let _knob = READ_WAIT_KNOB.lock().expect("READ_WAIT_KNOB not poisoned");
+        // SAFETY: set_var races a concurrent var_os, test-only, accepted.
+        unsafe { std::env::set_var("LG1XX_READ_WAIT_MS", "100") };
+        let lo = now_ns();
+        let d = lg1xx_read_wait_deadline_ns();
+        let hi = now_ns();
+        assert!(d >= lo.wrapping_add(100_000_000));
+        assert!(d <= hi.wrapping_add(100_000_000));
+        // SAFETY: as above, remove_var races a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_READ_WAIT_MS") };
+    }
+
+    /// `lg1xx_read_wait_deadline_ns` defaults 3000 ms for an unset value,
+    /// mirroring the C `:106`. The deadline must land in `[lo + 3s, hi + 3s]`.
+    /// Negative control: a default that used a different ms or no clock fails
+    /// the window assert.
+    #[test]
+    fn read_wait_deadline_defaults_to_3000_ms() {
+        let _knob = READ_WAIT_KNOB.lock().expect("READ_WAIT_KNOB not poisoned");
+        // SAFETY: remove_var races a concurrent var_os, test-only, accepted.
+        unsafe { std::env::remove_var("LG1XX_READ_WAIT_MS") };
+        let lo = now_ns();
+        let d = lg1xx_read_wait_deadline_ns();
+        let hi = now_ns();
+        assert!(d >= lo.wrapping_add(3_000_000_000));
+        assert!(d <= hi.wrapping_add(3_000_000_000));
     }
 }

@@ -71,6 +71,7 @@ const DRM_H_AGGREGATES: &[&str] = &[
     "struct drm_syncobj_create",
     "struct drm_syncobj_destroy",
     "struct drm_syncobj_handle",
+    "struct drm_prime_handle",
 ];
 
 trait CType {
@@ -333,7 +334,12 @@ fn constant_assertion(name: &str, value: i128) -> String {
 
 fn facts_source() -> Result<String, Box<dyn Error>> {
     let asserts: String = facts()?.iter().map(Fact::c_lines).collect();
-    Ok(format!("#include <stddef.h>\n{asserts}"))
+    // DRM_CLOEXEC expands to O_CLOEXEC, which fcntl.h defines and drm.h does
+    // not include, mirroring the C winsys include order (lg1xx_winsys.c:16
+    // includes fcntl.h before the uapi header).
+    Ok(format!(
+        "#include <stddef.h>\n#include <fcntl.h>\n{asserts}"
+    ))
 }
 
 fn check_completeness(
@@ -690,6 +696,9 @@ fn constants() -> Result<Vec<(&'static str, i128)>, Box<dyn Error>> {
         DRM_IOCTL_SYNCOBJ_DESTROY,
         DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
         DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+        DRM_IOCTL_PRIME_HANDLE_TO_FD,
+        DRM_IOCTL_PRIME_FD_TO_HANDLE,
+        DRM_CLOEXEC,
         DRM_IOCTL_GSGPU_GEM_CREATE,
         DRM_IOCTL_GSGPU_GEM_MMAP,
         DRM_IOCTL_GSGPU_CTX,
@@ -895,6 +904,7 @@ uapi_layouts! {
     struct SyncobjCreate = "struct drm_syncobj_create", { handle, flags },
     struct SyncobjDestroy = "struct drm_syncobj_destroy", { handle, pad },
     struct SyncobjHandle = "struct drm_syncobj_handle", { handle, flags, fd, pad, point },
+    struct PrimeHandle = "struct drm_prime_handle", { handle, flags, fd },
     struct BoListIn = "struct drm_gsgpu_bo_list_in", { operation, list_handle, bo_number, bo_info_size, bo_info_ptr },
     struct BoListEntry = "struct drm_gsgpu_bo_list_entry", { bo_handle, bo_priority },
     struct BoListOut = "struct drm_gsgpu_bo_list_out", { list_handle, pad = "_pad" },
