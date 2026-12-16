@@ -65,6 +65,45 @@ pub struct GemClose {
     pub pad: u32,
 }
 
+/// The core DRM `struct drm_syncobj_create` (`bridge/libdrm-gsgpu/include/drm/drm.h:936`),
+/// the argument of `DRM_IOCTL_SYNCOBJ_CREATE`. The DRM core registers the
+/// `SYNCOBJ_*` ioctls because the loonggpu driver sets `DRIVER_SYNCOBJ` in its
+/// driver features, and this is the bridge the `SYNCOBJ_IN/OUT` GPU-wait path needs
+/// for cross-process sync. `handle` is the kernel-written new handle, `flags` the
+/// caller input, which may carry `DRM_SYNCOBJ_CREATE_SIGNALED`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncobjCreate {
+    pub handle: u32,
+    pub flags: u32,
+}
+
+/// The core DRM `struct drm_syncobj_destroy` (`bridge/libdrm-gsgpu/include/drm/drm.h:942`),
+/// the argument of `DRM_IOCTL_SYNCOBJ_DESTROY`. `handle` is the syncobj to
+/// destroy, `pad` the padding the C zeroes and the kernel rejects non-zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncobjDestroy {
+    pub handle: u32,
+    pub pad: u32,
+}
+
+/// The core DRM `struct drm_syncobj_handle` (`bridge/libdrm-gsgpu/include/drm/drm.h:951`),
+/// the argument of both `DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD` and
+/// `DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE`. The same struct serves both directions: the
+/// handle-to-fd export writes `fd` from `handle` and flags, the fd-to-handle
+/// import writes `handle` from `fd` and flags. `point` carries the timeline
+/// value, unused by the binary syncobj path this driver takes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncobjHandle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+    pub pad: u32,
+    pub point: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoListIn {

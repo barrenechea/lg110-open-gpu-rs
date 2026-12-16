@@ -1,6 +1,7 @@
 use crate::types::{
     BoList, Cs, Ctx, FenceToHandle, GemClose, GemCreate, GemMetadata, GemMmap, GemOp, GemUserptr,
-    GemVa, GemWaitIdle, HwSema, Info, Sched, Vm, WaitCs, WaitFences,
+    GemVa, GemWaitIdle, HwSema, Info, Sched, SyncobjCreate, SyncobjDestroy, SyncobjHandle, Vm,
+    WaitCs, WaitFences,
 };
 
 pub const DRM_GSGPU_GEM_CREATE: u32 = 0x00;
@@ -44,6 +45,24 @@ pub const DRM_IOCTL_GSGPU_HWSEMA_OP: u32 = drm_iowr::<HwSema>(DRM_GSGPU_HWSEMA_O
 /// `DRM_IOW(0x09, struct drm_gem_close)`. The core DRM ioctls sit below
 /// `DRM_COMMAND_BASE`, so this uses `ioc_core`, not `ioc`.
 pub const DRM_IOCTL_GEM_CLOSE: u32 = ioc_core::<GemClose>(IOC_WRITE, 0x09);
+
+/// The core DRM syncobj ioctls (`bridge/libdrm-gsgpu/include/drm/drm.h:1272` to
+/// `:1275`), `DRM_IOWR(0xBF..0xC2, ...)`. The DRM core registers them because the
+/// loonggpu driver sets `DRIVER_SYNCOBJ` in its driver features (`loonggpu_drv.c`),
+/// and they are the bridge the `SYNCOBJ_IN/OUT` GPU-wait path needs for
+/// cross-process sync. The C defines them with a raw nr and no `DRM_COMMAND_BASE`,
+/// so these use `ioc_core`, not `ioc`, the core-ioctl encoding the `ioc_core` doc
+/// describes. The driver-private range is `[DRM_COMMAND_BASE, DRM_COMMAND_END)`,
+/// `0x40` to `0x9f` (`drm.h:1368` to `:1369`), and these nr sit above it in the
+/// generic range that restarts at `0xA0` (`drm.h:1362` to `:1363`).
+/// `HANDLE_TO_FD` and `FD_TO_HANDLE` share the `drm_syncobj_handle` struct, the
+/// two directions of one struct.
+pub const DRM_IOCTL_SYNCOBJ_CREATE: u32 = ioc_core::<SyncobjCreate>(IOC_READ | IOC_WRITE, 0xbf);
+pub const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = ioc_core::<SyncobjDestroy>(IOC_READ | IOC_WRITE, 0xc0);
+pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u32 =
+    ioc_core::<SyncobjHandle>(IOC_READ | IOC_WRITE, 0xc1);
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 =
+    ioc_core::<SyncobjHandle>(IOC_READ | IOC_WRITE, 0xc2);
 
 const DRM_IOCTL_BASE: u32 = 0x64;
 const DRM_COMMAND_BASE: u32 = 0x40;

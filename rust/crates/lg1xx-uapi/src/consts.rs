@@ -204,3 +204,16 @@ pub const GSGPU_FAMILY_VI: u32 = 130;
 pub const GSGPU_FAMILY_CZ: u32 = 135;
 pub const GSGPU_FAMILY_AI: u32 = 141;
 pub const GSGPU_FAMILY_RV: u32 = 142;
+
+// Core DRM syncobj constants (`bridge/libdrm-gsgpu/include/drm/drm.h`), not
+// gsgpu_drm.h types. The DRM core defines them next to the syncobj structs.
+
+/// `DRM_SYNCOBJ_CREATE_SIGNALED` (`drm.h:938`), the create flag that mints an
+/// already-signalled syncobj, so a `SYNCOBJ_IN` wait on it is a no-op.
+pub const DRM_SYNCOBJ_CREATE_SIGNALED: u32 = 1 << 0;
+/// `DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE` (`drm.h:947`), the
+/// fd-to-handle flag that imports a `sync_file` fd as a syncobj handle.
+pub const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1 << 0;
+/// `DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE` (`drm.h:949`), the
+/// handle-to-fd flag that exports a syncobj handle as a `sync_file` fd.
+pub const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1 << 0;

@@ -10,13 +10,18 @@
 //! `lg1xx_winsys_va_alloc` (`:1731`), `lg1xx_winsys_va_reserve` (`:1743`),
 //! `lg1xx_winsys_last_submit_fence` (`:1366`), the VA manager seeding block
 //! (`:416`) and the shared-manager registry `struct lg1xx_va_share` (`:182`) with
-//! `lg1xx_va_share_acquire` (`:219`) and `lg1xx_va_share_release` (`:261`).
+//! `lg1xx_va_share_acquire` (`:219`) and `lg1xx_va_share_release` (`:261`). It
+//! also ports the sync-object device bridge `lg1xx_winsys_export_signalled_sync_file`
+//! (`:1494`), `lg1xx_syncobj_create` (`:1559`), `lg1xx_syncobj_destroy` (`:1578`),
+//! `lg1xx_syncobj_import_sync_file` (`:1590`) and `lg1xx_syncobj_export_sync_file`
+//! (`:1611`).
 //!
 //! Unit 15b lands the device object and the device info query. Unit 15g lands
 //! the VA manager seeding and the shared-manager registry. Unit 15h lands the
 //! device VA and VMID accessors. Unit 15n lands the `last_submit_*` fields and
-//! `lg1xx_winsys_last_submit_fence`. The `printf` and `fprintf` diagnostics land
-//! with the log sink at P7 (`RUST_PORT.md` 6.5).
+//! `lg1xx_winsys_last_submit_fence`. Unit 15o lands the sync-object device bridge.
+//! The `printf` and `fprintf` diagnostics land with the log sink at P7
+//! (`RUST_PORT.md` 6.5).
 
 use core::ffi::c_void;
 use core::mem;
@@ -24,10 +29,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lg1xx_uapi::{
-    DRM_IOCTL_GSGPU_INFO, DRM_IOCTL_GSGPU_VM, GSGPU_HW_IP_GFX, GSGPU_INFO_ACCEL_WORKING,
+    DRM_IOCTL_GSGPU_INFO, DRM_IOCTL_GSGPU_VM, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
+    DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_SYNCOBJ_CREATE_SIGNALED,
+    DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+    DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, GSGPU_HW_IP_GFX, GSGPU_INFO_ACCEL_WORKING,
     GSGPU_INFO_DEV_INFO, GSGPU_INFO_HW_IP_INFO, GSGPU_INFO_VRAM_GTT, GSGPU_VM_OP_RESERVE_VMID,
     GSGPU_VM_OP_UNRESERVE_VMID, Info, InfoDevice, InfoHwIp, InfoQueryHwIp, InfoRequest,
-    InfoVramGtt, Vm,
+    InfoVramGtt, SyncobjCreate, SyncobjDestroy, SyncobjHandle, Vm,
 };
 use rustix::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
@@ -358,6 +366,173 @@ impl Device {
                 core::ptr::from_mut(&mut vm).cast::<c_void>(),
             )
         };
+    }
+
+    /// Mirror of the C `lg1xx_winsys_export_signalled_sync_file`
+    /// (`lg1xx_winsys.c:1494`): mint a signalled syncobj, export it as a true
+    /// `sync_file` fd and destroy the syncobj. The C guards `!ws` at `:1498`, the
+    /// reference carries it. The C mints with `DRM_SYNCOBJ_CREATE_SIGNALED`
+    /// (`:1501`), returns -1 on a negative handle (`:1502` to `:1503`), exports
+    /// the fd casting the handle to `uint32_t` (`:1505`), destroys the handle
+    /// (`:1506`) and returns the fd (`:1508`), which is -1 when the export
+    /// failed, the C does not gate the export result. The port mirrors each
+    /// step. The C `fprintf` diagnostics land with the log sink at P7.
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_sign_loss,
+        reason = "the C casts the non-negative handle to uint32_t at lg1xx_winsys.c:1505 and :1506, the as casts mirror them"
+    )]
+    pub fn export_signalled_sync_file(&self) -> i32 {
+        let handle = self.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
+        if handle < 0 {
+            return -1;
+        }
+        let fd = self.syncobj_export_sync_file(handle as u32);
+        self.syncobj_destroy(handle as u32);
+        fd
+    }
+
+    /// Mirror of the C `lg1xx_syncobj_create` (`lg1xx_winsys.c:1559`): create a
+    /// `drm_syncobj` through the DRM core. The C guards `!ws` at `:1564`, the
+    /// reference carries it. The C zeroes the arg (`:1561`), sets `flags`
+    /// (`:1567`) and fires the ioctl (`:1568`), returning -1 on failure (`:1569`
+    /// to `:1572`) and `(int)arg.handle` on success (`:1574`). The port mirrors
+    /// each step. The C `fprintf` diagnostic (`:1570`) lands with the log sink
+    /// at P7.
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_wrap,
+        reason = "the C casts the u32 handle to int at lg1xx_winsys.c:1574, the as cast mirrors it"
+    )]
+    pub fn syncobj_create(&self, flags: u32) -> i32 {
+        // The C zeroes the arg at :1561 and sets flags at :1567, so handle
+        // stays 0.
+        let mut arg = SyncobjCreate { handle: 0, flags };
+        // SAFETY: the request matches the DRM core SYNCOBJ_CREATE numbering and
+        // the argument pointer is a live SyncobjCreate the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.fd,
+                DRM_IOCTL_SYNCOBJ_CREATE,
+                core::ptr::from_mut(&mut arg).cast::<c_void>(),
+            )
+        };
+        if r.is_err() {
+            return -1;
+        }
+        arg.handle as i32
+    }
+
+    /// Mirror of the C `lg1xx_syncobj_destroy` (`lg1xx_winsys.c:1578`): destroy
+    /// a `drm_syncobj` through the DRM core. The C guards `!ws || !handle` at
+    /// `:1582`, the reference carries the `!ws` and the `!handle` zero check is
+    /// the guard here. The C zeroes the arg (`:1580`), sets `handle` (`:1585`)
+    /// and fires the ioctl (`:1586`), a void function that drops the result. The
+    /// port mirrors each step and drops the result.
+    pub fn syncobj_destroy(&self, handle: u32) {
+        if handle == 0 {
+            return;
+        }
+        // The C zeroes the arg at :1580 and sets handle at :1585, so pad stays 0.
+        let mut arg = SyncobjDestroy { handle, pad: 0 };
+        // SAFETY: the request matches the DRM core SYNCOBJ_DESTROY numbering and
+        // the argument pointer is a live SyncobjDestroy the kernel reads,
+        // matching the lg1xx_ioctl contract. The C drops the result, so the port
+        // drops it.
+        let _ = unsafe {
+            lg1xx_ioctl(
+                &self.fd,
+                DRM_IOCTL_SYNCOBJ_DESTROY,
+                core::ptr::from_mut(&mut arg).cast::<c_void>(),
+            )
+        };
+    }
+
+    /// Mirror of the C `lg1xx_syncobj_import_sync_file` (`lg1xx_winsys.c:1590`):
+    /// import a `sync_file` fd as a `drm_syncobj` handle through the DRM core.
+    /// The C guards `!ws || sync_file_fd < 0` at `:1595`, the reference carries
+    /// the `!ws` and the negative-fd check is the guard here. The C zeroes the
+    /// arg (`:1592`), sets `flags` to `IMPORT_SYNC_FILE` (`:1598`) and `fd`
+    /// (`:1599`), fires the ioctl (`:1600`), returns -1 on failure (`:1601` to
+    /// `:1604`) and `(int)arg.handle` on success (`:1607`). The port mirrors
+    /// each step. The C `fprintf` diagnostic (`:1602`) lands with the log sink
+    /// at P7.
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_wrap,
+        reason = "the C casts the u32 handle to int at lg1xx_winsys.c:1607, the as cast mirrors it"
+    )]
+    pub fn syncobj_import_sync_file(&self, sync_file_fd: i32) -> i32 {
+        if sync_file_fd < 0 {
+            return -1;
+        }
+        // The C zeroes the arg at :1592 and sets flags at :1598 and fd at
+        // :1599, so handle and pad stay 0. The port zeroes point too, a field
+        // the C's struct lacks.
+        let mut arg = SyncobjHandle {
+            handle: 0,
+            flags: DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+            fd: sync_file_fd,
+            pad: 0,
+            point: 0,
+        };
+        // SAFETY: the request matches the DRM core SYNCOBJ_FD_TO_HANDLE numbering
+        // and the argument pointer is a live SyncobjHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.fd,
+                DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+                core::ptr::from_mut(&mut arg).cast::<c_void>(),
+            )
+        };
+        if r.is_err() {
+            return -1;
+        }
+        arg.handle as i32
+    }
+
+    /// Mirror of the C `lg1xx_syncobj_export_sync_file` (`lg1xx_winsys.c:1611`):
+    /// export a `drm_syncobj` handle as a `sync_file` fd through the DRM core.
+    /// The C guards `!ws || !handle` at `:1616`, the reference carries the `!ws`
+    /// and the `!handle` zero check is the guard here. The C zeroes the arg
+    /// (`:1613`), sets `handle` (`:1619`) and `flags` to `EXPORT_SYNC_FILE`
+    /// (`:1620`), fires the ioctl (`:1621`), returns -1 on failure (`:1622` to
+    /// `:1625`) and `arg.fd` on success (`:1628`). The port mirrors each step.
+    /// The C `fprintf` diagnostic (`:1623`) lands with the log sink at P7.
+    #[must_use]
+    pub fn syncobj_export_sync_file(&self, handle: u32) -> i32 {
+        if handle == 0 {
+            return -1;
+        }
+        // The C zeroes the arg at :1613 and sets handle at :1619 and flags at
+        // :1620, so fd and pad stay 0. The port zeroes point too, a field
+        // the C's struct lacks.
+        let mut arg = SyncobjHandle {
+            handle,
+            flags: DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+            fd: 0,
+            pad: 0,
+            point: 0,
+        };
+        // SAFETY: the request matches the DRM core SYNCOBJ_HANDLE_TO_FD numbering
+        // and the argument pointer is a live SyncobjHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.fd,
+                DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
+                core::ptr::from_mut(&mut arg).cast::<c_void>(),
+            )
+        };
+        if r.is_err() {
+            return -1;
+        }
+        arg.fd
     }
 }
 
@@ -925,5 +1100,75 @@ mod tests {
         assert_eq!(fence.get_seq(), 42);
         assert_eq!(fence.ctx_id(), 7);
         assert_eq!(fence.ip_type(), lg1xx_uapi::GSGPU_HW_IP_DMA);
+    }
+
+    /// On `/dev/null` the DRM core `SYNCOBJ_CREATE` ioctl is rejected, so
+    /// `syncobj_create` maps the ioctl `Err` to -1, mirroring the C `if (r)` at
+    /// `lg1xx_winsys.c:1569`. The success path, the kernel writing the new
+    /// handle into `arg.handle`, lands at the section 6.4 parity harness at P7.
+    /// Negative control: returning the zeroed `arg.handle` or 0 instead of -1 on
+    /// the rejected ioctl fails both asserts.
+    #[test]
+    fn syncobj_create_returns_minus_one_when_the_ioctl_is_rejected() {
+        let device = null_device();
+        assert_eq!(device.syncobj_create(0), -1);
+        assert_eq!(device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED), -1);
+    }
+
+    /// On `/dev/null` the `SYNCOBJ_FD_TO_HANDLE` ioctl is rejected, so
+    /// `syncobj_import_sync_file` maps the ioctl `Err` to -1, mirroring the C
+    /// `if (r)` at `lg1xx_winsys.c:1601`. A negative fd short-circuits to -1
+    /// before the ioctl at `:1595`, the same result on the null device, so the
+    /// guard is not separately observable here and the success path lands at P7.
+    /// Negative control: dropping the `is_err` check makes the non-guarded fd 3
+    /// arm return `arg.handle` 0 instead of -1 and fails the first assert, the
+    /// guarded fd -1 arm returns -1 through its guard either way.
+    #[test]
+    fn syncobj_import_sync_file_returns_minus_one_on_the_null_device() {
+        let device = null_device();
+        assert_eq!(device.syncobj_import_sync_file(3), -1);
+        assert_eq!(device.syncobj_import_sync_file(-1), -1);
+    }
+
+    /// On `/dev/null` the `SYNCOBJ_HANDLE_TO_FD` ioctl is rejected, so
+    /// `syncobj_export_sync_file` maps the ioctl `Err` to -1, mirroring the C
+    /// `if (r)` at `lg1xx_winsys.c:1622`. A zero handle short-circuits to -1
+    /// before the ioctl at `:1616`, the same result on the null device, so the
+    /// guard is not separately observable here and the success path lands at P7.
+    /// Negative control: dropping the `is_err` check makes the non-guarded
+    /// handle 1 arm return `arg.fd` 0 instead of -1 and fails the first assert,
+    /// the guarded handle 0 arm returns -1 through its guard either way.
+    #[test]
+    fn syncobj_export_sync_file_returns_minus_one_on_the_null_device() {
+        let device = null_device();
+        assert_eq!(device.syncobj_export_sync_file(1), -1);
+        assert_eq!(device.syncobj_export_sync_file(0), -1);
+    }
+
+    /// On `/dev/null` `export_signalled_sync_file` mints a signalled syncobj,
+    /// which `syncobj_create` rejects with -1, so the negative handle
+    /// short-circuits to -1 at `lg1xx_winsys.c:1502`, mirroring the C. The
+    /// `:1502` guard is not separately observable on the null device. Dropping
+    /// it still returns -1 because the export rejects its own ioctl. Reverting
+    /// the create `is_err` still returns -1 because the export zero guard
+    /// rejects a handle of 0. The pin is the end-to-end -1. The success path
+    /// lands at P7.
+    #[test]
+    fn export_signalled_sync_file_returns_minus_one_on_the_null_device() {
+        let device = null_device();
+        assert_eq!(device.export_signalled_sync_file(), -1);
+    }
+
+    /// `syncobj_destroy` is void and drops the ioctl result, mirroring the C
+    /// `lg1xx_syncobj_destroy` at `lg1xx_winsys.c:1578`. A zero handle
+    /// short-circuits at `:1582`. On `/dev/null` the ioctl is rejected and the
+    /// result is dropped, so the test verifies the no-panic contract for both the
+    /// zero-handle guard and the rejected-ioctl path. Negative control: a panic
+    /// on either path fails the test.
+    #[test]
+    fn syncobj_destroy_is_a_no_op_on_the_null_device() {
+        let device = null_device();
+        device.syncobj_destroy(0);
+        device.syncobj_destroy(5);
     }
 }

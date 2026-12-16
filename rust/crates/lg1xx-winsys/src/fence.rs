@@ -1,5 +1,5 @@
 //! The fence: the C `struct lg1xx_fence` (`lg1xx_winsys.c:1337`) and its
-//! create, set-ip-type, wait and get-seq functions.
+//! create, set-ip-type, wait and get-seq functions, plus the sync-object exports.
 //!
 //! The fence wraps a submission sequence so the screen, the readback and the
 //! queue can wait on it with `WAIT_CS`. The C `ws` (`:1338`) becomes the
@@ -10,8 +10,9 @@
 //! `Drop` impl. The C `lg1xx_fence_reference` (`:1419`) is the `Arc` clone and
 //! move, deferred with the C `lg1xx_bo_reference` (`:613`). Unit 15n lands
 //! `Device::last_submit_fence` (`lg1xx_winsys.c:1366`), which reaches this
-//! module through `Fence::from_recorded`. The sync-object exports (`:1494` to
-//! `:1699`) land with the syncobj unit.
+//! module through `Fence::from_recorded`. Unit 15o lands the sync-object fence
+//! exports `lg1xx_fence_export_sync_file` (`:1519`), `lg1xx_fence_export_syncobj`
+//! (`:1633`) and `lg1xx_fence_export_syncobj_fd` (`:1665`).
 //!
 //! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1461`) and the
 //! T-WAIT-TRACE timing (`:1439` to `:1467`) land with the log sink at P7.
@@ -22,7 +23,11 @@ use std::sync::Arc;
 
 use rustix::time::{ClockId, clock_gettime};
 
-use lg1xx_uapi::{DRM_IOCTL_GSGPU_WAIT_CS, GSGPU_HW_IP_GFX, WaitCs};
+use lg1xx_uapi::{
+    DRM_IOCTL_GSGPU_FENCE_TO_HANDLE, DRM_IOCTL_GSGPU_WAIT_CS, DRM_SYNCOBJ_CREATE_SIGNALED,
+    FenceToHandle, GSGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD, GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ,
+    GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD, GSGPU_HW_IP_GFX, WaitCs,
+};
 
 use crate::ctx::Ctx;
 use crate::device::Device;
@@ -150,6 +155,165 @@ impl Fence {
     #[must_use]
     pub fn get_seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Mirror of the C `lg1xx_fence_export_sync_file` (`lg1xx_winsys.c:1519`):
+    /// export the fence as a `sync_file` fd. A `seq` of zero is "already
+    /// signalled" and is exported via `Device::export_signalled_sync_file`
+    /// (`:1527` to `:1528`), a real signalled `sync_file`, because `FENCE_TO_HANDLE`
+    /// with `seq_no` 0 on a fresh ctx would return -EINVAL. A `seq` of one or more
+    /// goes through the gsgpu `FENCE_TO_HANDLE` ioctl with
+    /// `GSGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD` (`:1533` to `:1540`), the kernel
+    /// returns the `sync_file` fd in `out.handle`, and the C casts it to int
+    /// (`:1547`). The C guards `!fence || !fence->ws` (`:1524`), the reference
+    /// and the owned `Arc<Device>` carry it. The fence is identified by the full
+    /// `(ctx_id, ip_type, ip_instance, ring, seq_no)` tuple, not just seq, the
+    /// C comment (`:1530` to `:1532`). The C `fprintf` diagnostic (`:1542`)
+    /// lands with the log sink at P7.
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_wrap,
+        reason = "the C casts the u32 out handle to int at lg1xx_winsys.c:1547, the as cast mirrors it"
+    )]
+    pub fn export_sync_file(&self) -> i32 {
+        // The C short-circuits a seq==0 fence, already signalled, at
+        // lg1xx_winsys.c:1527 to :1528, before building the FENCE_TO_HANDLE union.
+        if self.seq == 0 {
+            return self.device.export_signalled_sync_file();
+        }
+        // SAFETY: FenceToHandle is a union of zeroable integer fields, so the
+        // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:1521.
+        let mut fh = unsafe { mem::zeroed::<FenceToHandle>() };
+        // The C fills the in fence at :1533 to :1537 and the what at :1538.
+        fh.r#in.fence.ctx_id = self.ctx_id;
+        fh.r#in.fence.ip_type = self.ip_type;
+        fh.r#in.fence.ip_instance = 0;
+        fh.r#in.fence.ring = 0;
+        fh.r#in.fence.seq_no = self.seq;
+        fh.r#in.what = GSGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD;
+        // SAFETY: the request matches the gsgpu FENCE_TO_HANDLE numbering and
+        // the argument pointer is a live FenceToHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
+                core::ptr::from_mut(&mut fh).cast::<c_void>(),
+            )
+        };
+        if r.is_err() {
+            return -1;
+        }
+        // SAFETY: the FENCE_TO_HANDLE ioctl wrote the result into the union, so
+        // the out arm read is safe, matching the C read at lg1xx_winsys.c:1547.
+        let handle = unsafe { fh.out.handle };
+        handle as i32
+    }
+
+    /// Mirror of the C `lg1xx_fence_export_syncobj` (`lg1xx_winsys.c:1633`):
+    /// export the fence as a `drm_syncobj` handle through the gsgpu
+    /// `FENCE_TO_HANDLE` ioctl with `GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ`. A `seq`
+    /// of zero is "already signalled" and mints a SIGNALED syncobj so a
+    /// `SYNCOBJ_IN` wait on it is a no-op (`:1641` to `:1644`). The C guards
+    /// `!fence || !fence->ws` (`:1638`), the reference and the owned `Arc<Device>`
+    /// carry it. The C casts the out handle to int (`:1660`). The C `fprintf`
+    /// diagnostic (`:1655`) lands with the log sink at P7.
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_wrap,
+        reason = "the C casts the u32 out handle to int at lg1xx_winsys.c:1660, the as cast mirrors it"
+    )]
+    pub fn export_syncobj(&self) -> i32 {
+        // The C mints a SIGNALED syncobj for a seq==0 fence at
+        // lg1xx_winsys.c:1643 to :1644, before building the FENCE_TO_HANDLE union.
+        if self.seq == 0 {
+            return self.device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
+        }
+        // SAFETY: FenceToHandle is a union of zeroable integer fields, so the
+        // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:1635.
+        let mut fh = unsafe { mem::zeroed::<FenceToHandle>() };
+        // The C fills the in fence at :1646 to :1650 and the what at :1651.
+        fh.r#in.fence.ctx_id = self.ctx_id;
+        fh.r#in.fence.ip_type = self.ip_type;
+        fh.r#in.fence.ip_instance = 0;
+        fh.r#in.fence.ring = 0;
+        fh.r#in.fence.seq_no = self.seq;
+        fh.r#in.what = GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ;
+        // SAFETY: the request matches the gsgpu FENCE_TO_HANDLE numbering and
+        // the argument pointer is a live FenceToHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
+                core::ptr::from_mut(&mut fh).cast::<c_void>(),
+            )
+        };
+        if r.is_err() {
+            return -1;
+        }
+        // SAFETY: the FENCE_TO_HANDLE ioctl wrote the result into the union, so
+        // the out arm read is safe, matching the C read at lg1xx_winsys.c:1660.
+        let handle = unsafe { fh.out.handle };
+        handle as i32
+    }
+
+    /// Mirror of the C `lg1xx_fence_export_syncobj_fd` (`lg1xx_winsys.c:1665`):
+    /// export the fence as a syncobj fd. A `seq` of zero mints a SIGNALED
+    /// syncobj, exports it as a `sync_file` fd and destroys it (`:1673` to
+    /// `:1682`), the C inlines this rather than calling
+    /// `lg1xx_winsys_export_signalled_sync_file`, so the port inlines it too. A
+    /// `seq` of one or more goes through the gsgpu `FENCE_TO_HANDLE` ioctl with
+    /// `GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD` (`:1684` to `:1691`). The C guards
+    /// `!fence || !fence->ws` (`:1670`), the reference and the owned
+    /// `Arc<Device>` carry it. The C casts the out handle to int (`:1698`). The
+    /// C `fprintf` diagnostic (`:1693`) lands with the log sink at P7.
+    #[must_use]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "the C casts the non-negative handle to uint32_t and the u32 out handle to int at lg1xx_winsys.c:1679, :1680 and :1698, the as casts mirror them"
+    )]
+    pub fn export_syncobj_fd(&self) -> i32 {
+        if self.seq == 0 {
+            let handle = self.device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
+            if handle < 0 {
+                return -1;
+            }
+            let fd = self.device.syncobj_export_sync_file(handle as u32);
+            self.device.syncobj_destroy(handle as u32);
+            return fd;
+        }
+        // SAFETY: FenceToHandle is a union of zeroable integer fields, so the
+        // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:1667.
+        let mut fh = unsafe { mem::zeroed::<FenceToHandle>() };
+        // The C fills the in fence at :1684 to :1688 and the what at :1689.
+        fh.r#in.fence.ctx_id = self.ctx_id;
+        fh.r#in.fence.ip_type = self.ip_type;
+        fh.r#in.fence.ip_instance = 0;
+        fh.r#in.fence.ring = 0;
+        fh.r#in.fence.seq_no = self.seq;
+        fh.r#in.what = GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD;
+        // SAFETY: the request matches the gsgpu FENCE_TO_HANDLE numbering and
+        // the argument pointer is a live FenceToHandle the kernel reads and
+        // writes, matching the lg1xx_ioctl contract.
+        let r = unsafe {
+            lg1xx_ioctl(
+                &self.device.fd,
+                DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
+                core::ptr::from_mut(&mut fh).cast::<c_void>(),
+            )
+        };
+        if r.is_err() {
+            return -1;
+        }
+        // SAFETY: the FENCE_TO_HANDLE ioctl wrote the result into the union, so
+        // the out arm read is safe, matching the C read at lg1xx_winsys.c:1698.
+        let handle = unsafe { fh.out.handle };
+        handle as i32
     }
 
     /// Test-only: the context id field, so the `last_submit_fence` test in
@@ -312,5 +476,53 @@ mod tests {
         let hi = now_ns();
         assert!(d >= lo.wrapping_add(DEFAULT_WAIT_NS));
         assert!(d <= hi.wrapping_add(DEFAULT_WAIT_NS));
+    }
+
+    /// On `/dev/null` the gsgpu `FENCE_TO_HANDLE` ioctl is rejected, so
+    /// `export_sync_file` maps the ioctl `Err` to -1 for a live fence, mirroring
+    /// the C `if (r)` at `lg1xx_winsys.c:1541`. A seq==0 fence short-circuits to
+    /// `Device::export_signalled_sync_file`, which also rejects on the null
+    /// device, so both arms return -1 and the short-circuit is not separately
+    /// observable here. The success path lands at P7. Negative control:
+    /// returning `fh.out.handle` (0 on the rejected ioctl) instead of -1 fails
+    /// the live-fence assert.
+    #[test]
+    fn export_sync_file_returns_minus_one_on_the_null_device() {
+        let (_device, ctx) = fence_ctx();
+        let seq0 = Fence::create(&ctx, 0);
+        let seq5 = Fence::create(&ctx, 5);
+        assert_eq!(seq0.export_sync_file(), -1);
+        assert_eq!(seq5.export_sync_file(), -1);
+    }
+
+    /// On `/dev/null` the gsgpu `FENCE_TO_HANDLE` ioctl is rejected, so
+    /// `export_syncobj` maps the ioctl `Err` to -1 for a live fence, mirroring
+    /// the C `if (r)` at `lg1xx_winsys.c:1654`. A seq==0 fence mints a SIGNALED
+    /// syncobj through `Device::syncobj_create`, which also rejects, so both
+    /// arms return -1. The success path lands at P7. Negative control:
+    /// returning `fh.out.handle` (0) instead of -1 fails the live-fence assert.
+    #[test]
+    fn export_syncobj_returns_minus_one_on_the_null_device() {
+        let (_device, ctx) = fence_ctx();
+        let seq0 = Fence::create(&ctx, 0);
+        let seq5 = Fence::create(&ctx, 5);
+        assert_eq!(seq0.export_syncobj(), -1);
+        assert_eq!(seq5.export_syncobj(), -1);
+    }
+
+    /// On `/dev/null` the gsgpu `FENCE_TO_HANDLE` ioctl is rejected, so
+    /// `export_syncobj_fd` maps the ioctl `Err` to -1 for a live fence,
+    /// mirroring the C `if (r)` at `lg1xx_winsys.c:1692`. A seq==0 fence mints a
+    /// SIGNALED syncobj, which `syncobj_create` rejects, so the negative handle
+    /// short-circuits to -1 at `:1677`. Both arms return -1. The success path
+    /// lands at P7. Negative control: returning `fh.out.handle` (0) instead of
+    /// -1 fails the live-fence assert.
+    #[test]
+    fn export_syncobj_fd_returns_minus_one_on_the_null_device() {
+        let (_device, ctx) = fence_ctx();
+        let seq0 = Fence::create(&ctx, 0);
+        let seq5 = Fence::create(&ctx, 5);
+        assert_eq!(seq0.export_syncobj_fd(), -1);
+        assert_eq!(seq5.export_syncobj_fd(), -1);
     }
 }
