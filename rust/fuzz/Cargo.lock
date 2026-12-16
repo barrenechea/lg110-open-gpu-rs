@@ -70,6 +70,9 @@ dependencies = [
 [[package]]
 name = "lg1xx-hw"
 version = "0.1.0"
+dependencies = [
+ "lg1xx-knobs",
+]
 
 [[package]]
 name = "lg1xx-hw-fuzz"
@@ -79,6 +82,10 @@ dependencies = [
  "lg1xx-hw",
  "libfuzzer-sys",
 ]
+
+[[package]]
+name = "lg1xx-knobs"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

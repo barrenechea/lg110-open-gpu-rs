@@ -1957,11 +1957,14 @@ pub fn apply_clear(
 
 /// Resolve the multidraw option to a bool. C: `lg1xx_state_map.c:2288`
 /// `lg1xx_multidraw_enabled`, which runs the single-source `lg1xx_env_truthy`
-/// parse (C `:47`): true when the option is non-empty and does not start with
-/// `0`. `None` mirrors the C NULL that `os_get_option` returns when unset.
+/// parse (C `:47`): true when the option is non-empty and its first byte is not
+/// `0`. `None` mirrors the C NULL that `os_get_option` returns when unset. The
+/// rule is the single owner `lg1xx_knobs::truthy_first_char`, the same rule
+/// `cb_gate_on` routes through, and the option arrives as the encoded bytes the
+/// C `const char *` reads.
 #[must_use]
-pub fn multidraw_enabled(opt: Option<&str>) -> bool {
-    opt.is_some_and(|v| !v.is_empty() && !v.starts_with('0'))
+pub fn multidraw_enabled(opt: Option<&[u8]>) -> bool {
+    lg1xx_knobs::truthy_first_char(opt)
 }
 
 /// The number of draw segments. C: `lg1xx_state_map.c:2294`
@@ -3613,21 +3616,24 @@ mod tests {
         assert_eq!(s.slots[SLOT_CB_SRD_HI + 2], 0x00c6_0001);
     }
 
-    /// `multidraw_enabled` mirrors the single-source `lg1xx_env_truthy` parse:
-    /// true when the option is non-empty and does not start with `0`. C:
-    /// `lg1xx_state_map.c:2288` `lg1xx_multidraw_enabled` and `:47`
-    /// `lg1xx_env_truthy`.
+    /// `multidraw_enabled` routes through the single owner
+    /// `lg1xx_knobs::truthy_first_char`: true when the option is non-empty and
+    /// its first byte is not `0`. C: `lg1xx_state_map.c:2288`
+    /// `lg1xx_multidraw_enabled` and `:47` `lg1xx_env_truthy`.
     #[test]
     fn multidraw_enabled_mirrors_the_env_truthy_parse() {
+        // Negative control: replacing the truthy_first_char call in
+        // multidraw_enabled with truthy_whole makes "00" read on, failing the
+        // !multidraw_enabled assert.
         assert!(!multidraw_enabled(None));
-        assert!(!multidraw_enabled(Some("")));
-        assert!(!multidraw_enabled(Some("0")));
-        assert!(!multidraw_enabled(Some("00")));
-        assert!(!multidraw_enabled(Some("0x0")));
-        assert!(!multidraw_enabled(Some("0abc")));
-        assert!(multidraw_enabled(Some("1")));
-        assert!(multidraw_enabled(Some("2")));
-        assert!(multidraw_enabled(Some("abc")));
+        assert!(!multidraw_enabled(Some(b"")));
+        assert!(!multidraw_enabled(Some(b"0")));
+        assert!(!multidraw_enabled(Some(b"00")));
+        assert!(!multidraw_enabled(Some(b"0x0")));
+        assert!(!multidraw_enabled(Some(b"0abc")));
+        assert!(multidraw_enabled(Some(b"1")));
+        assert!(multidraw_enabled(Some(b"2")));
+        assert!(multidraw_enabled(Some(b"abc")));
     }
 
     /// `draw_segment_count` returns 1 with the gate off, for a single draw, or

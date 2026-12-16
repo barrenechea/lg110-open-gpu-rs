@@ -13,8 +13,9 @@
 //!
 //! The helpers read a `pipe_resource` and a `pipe_format` and call the Mesa
 //! `util_format_*`, `util_pack*_z*` and `u_minify` families. `lg1xx-hw` is
-//! `no_std` with `forbid(unsafe_code)` and no dependencies, so it cannot link
-//! the C util library. Every util function the helpers reach is re-implemented
+//! `no_std` with `forbid(unsafe_code)` and depends only on the workspace parse
+//! crate `lg1xx-knobs`, so it cannot link the C util library.
+//! Every util function the helpers reach is re-implemented
 //! here over a subset mirror. Two mirrors carry the data:
 //!
 //! - [`PipeResource`], a subset of the gallium `pipe_resource` reduced to the

@@ -5530,31 +5530,17 @@ fn uniform_off_fix() -> bool {
     uniform_off_fix_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
-/// Whether a raw environment value matches a lower-case target the way the C++
-/// `|0x20` byte trick does, the value must be exactly `target` long and every
-/// byte, OR'd with 0x20, must equal the target byte. The C++
-/// `lg1xx_fs_ubo_env_off` (`:1664`) compares "off", "no" and "false" this way,
-/// checking each character and then the terminating NUL, so the value is the
-/// exact target and nothing longer.
-#[must_use]
-fn env_value_matches_ci(v: &[u8], target: &[u8]) -> bool {
-    v.len() == target.len() && v.iter().zip(target).all(|(b, t)| (b | 0x20) == *t)
-}
-
 /// The pure parse of the `LG1XX_FS_UBO_FIX` value into the "turn off" predicate,
-/// `None` when unset. The C++ `lg1xx_fs_ubo_env_off` (`:1664`) returns false for
-/// an unset or empty value, so the UBO fix stays on, and true only for the exact
-/// strings "0", "off", "no" and "false", each case-insensitive through the
-/// `|0x20` byte trick. Bytes mirror the C++ `getenv` raw-byte read.
+/// `None` when unset. The C++ `lg1xx_fs_ubo_env_off` (`:1664`) and the C
+/// `lg1xx_fs_ubo_env_off` (`lg1xx_context.c:1875`) return false for an unset or
+/// empty value, so the UBO fix stays on, and true only for the exact strings
+/// "0", "off", "no" and "false", each case-insensitive under the C `| 0x20`
+/// fold. The rule is the single owner `lg1xx_knobs::off_string`, whose
+/// `eq_ignore_ascii_case` folds the same ASCII letter set. Bytes mirror the C++
+/// `getenv` raw-byte read.
 #[must_use]
 fn fs_ubo_env_off_from_value(raw: Option<&[u8]>) -> bool {
-    let Some(v) = raw.filter(|v| !v.is_empty()) else {
-        return false;
-    };
-    v == b"0"
-        || env_value_matches_ci(v, b"off")
-        || env_value_matches_ci(v, b"no")
-        || env_value_matches_ci(v, b"false")
+    lg1xx_knobs::off_string(raw)
 }
 
 /// The pure parse of the `LG1XX_FS_UBO_FIX` value, `None` when unset. The C++
@@ -8896,9 +8882,11 @@ mod tests {
         // The pure parse of the LG1XX_FS_UBO_FIX "turn off" predicate, the C++
         // lg1xx_fs_ubo_env_off (lg1xx_aco_isel.cpp:1664): an unset or empty
         // value keeps the fix on (false), only the exact strings 0, off, no and
-        // false turn it off (true), each case-insensitive through the |0x20 byte
-        // trick. The negative control is dropping the |0x20 compare, which makes
-        // "OFF" read on and fails the true assertion.
+        // false turn it off (true), each case-insensitive. The rule is the single
+        // owner lg1xx_knobs::off_string. Negative control: replacing the
+        // off_string call with truthy_whole flips all five, "0" reading not
+        // off and "1", "of", "offf" and "01" reading off, so the true
+        // assertion for "0" and the four false assertions fail.
         assert!(!fs_ubo_env_off_from_value(None));
         assert!(!fs_ubo_env_off_from_value(Some(b"")));
         assert!(fs_ubo_env_off_from_value(Some(b"0")));

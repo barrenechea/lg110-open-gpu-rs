@@ -14,6 +14,7 @@ categories.workspace = true
 [dependencies]
 lg1xx-compiler-core = { path = "../lg1xx-compiler-core" }
 lg1xx-isa = { path = "../lg1xx-isa" }
+lg1xx-knobs = { path = "../lg1xx-knobs" }
 lg1xx-nir-bindings = { path = "../lg1xx-nir-bindings" }
 
 [lints]

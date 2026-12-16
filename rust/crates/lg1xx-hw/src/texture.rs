@@ -16,8 +16,9 @@
 //!
 //! The mappings read a `pipe_format`, a `pipe_sampler_state`, a
 //! `pipe_sampler_view` and a `pipe_resource`. `lg1xx-hw` is a pure logic crate,
-//! `no_std` with `forbid(unsafe_code)` and no dependencies, so by design it does
-//! not link Gallium. The types are carried as subset mirrors:
+//! `no_std` with `forbid(unsafe_code)` and depends only on the workspace parse
+//! crate `lg1xx-knobs`, so by design it does not link Gallium. The types are
+//! carried as subset mirrors:
 //!
 //! - [`crate::surface::PipeResource`], the resource mirror the surface helpers
 //!   already own, extended with `last_level` for [`last_level`] and [`pow2_pad`].

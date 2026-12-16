@@ -57,11 +57,13 @@ pub struct CbReadResult {
 /// The C rule has one source, `lg1xx_env_truthy` (C `lg1xx_state_map.c:47`),
 /// which `lg1xx_multidraw_enabled` calls. The C `cb_gate_on` is in another file
 /// and cannot reach that static helper, so it repeats the rule inline. The Rust
-/// port keeps `cb_gate_on` and `multidraw_enabled` as two inline copies and a
-/// test pins them to the same truthy values.
+/// port routes both through the single owner `lg1xx_knobs::truthy_first_char`,
+/// the same `v && v[0] && v[0] != '0'` rule, and a test pins them to the same
+/// truthy values. The option arrives as the encoded bytes the C `const char *`
+/// reads.
 #[must_use]
-pub fn cb_gate_on(opt: Option<&str>) -> bool {
-    opt.is_some_and(|v| !v.is_empty() && !v.starts_with('0'))
+pub fn cb_gate_on(opt: Option<&[u8]>) -> bool {
+    lg1xx_knobs::truthy_first_char(opt)
 }
 
 /// Parse a decimal or `0x`-prefixed hex dword. C: `lg1xx_readback.c:30`
@@ -159,26 +161,30 @@ mod tests {
         assert_eq!(CB_BYTES, 262_144);
     }
 
-    /// `cb_gate_on` and `multidraw_enabled` are two copies of the
-    /// `lg1xx_env_truthy` rule, true when the option is non-empty and does not
-    /// start with `0`. C: `lg1xx_readback.c:47` `lg1xx_cb_gate_on` and
-    /// `lg1xx_state_map.c:2288` `lg1xx_multidraw_enabled`.
+    /// `cb_gate_on` and `multidraw_enabled` both route through the single owner
+    /// `lg1xx_knobs::truthy_first_char`, true when the option is non-empty and
+    /// its first byte is not `0`. C: `lg1xx_readback.c:47` `lg1xx_cb_gate_on`
+    /// and `lg1xx_state_map.c:2288` `lg1xx_multidraw_enabled`.
     #[test]
     fn cb_gate_on_mirrors_the_env_truthy_parse() {
-        // Pin the Rust cb_gate_on and multidraw_enabled copies of the
-        // lg1xx_env_truthy rule to the same truthy values.
-        for opt in [
+        // Pin the Rust cb_gate_on and multidraw_enabled routes through the
+        // lg1xx_knobs::truthy_first_char rule to the same truthy values.
+        // Negative control: replacing the truthy_first_char call in cb_gate_on
+        // with truthy_whole makes "00" read on, failing the !cb_gate_on assert.
+        let off: [Option<&[u8]>; 6] = [
             None,
-            Some(""),
-            Some("0"),
-            Some("00"),
-            Some("0x0"),
-            Some("0abc"),
-        ] {
+            Some(b""),
+            Some(b"0"),
+            Some(b"00"),
+            Some(b"0x0"),
+            Some(b"0abc"),
+        ];
+        for opt in off {
             assert!(!cb_gate_on(opt));
             assert_eq!(cb_gate_on(opt), multidraw_enabled(opt));
         }
-        for opt in [Some("1"), Some("2"), Some("9"), Some("abc")] {
+        let on: [Option<&[u8]>; 4] = [Some(b"1"), Some(b"2"), Some(b"9"), Some(b"abc")];
+        for opt in on {
             assert!(cb_gate_on(opt));
             assert_eq!(cb_gate_on(opt), multidraw_enabled(opt));
         }

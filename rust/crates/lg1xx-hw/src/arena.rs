@@ -13,9 +13,10 @@
 //!
 //! # Mirror design
 //!
-//! `lg1xx-hw` is `no_std` with `forbid(unsafe_code)` and no dependencies, so it
-//! cannot link the winsys. The C `struct lg1xx_arena` (C: `lg1xx_arena.h:42`)
-//! carries a `struct lg1xx_winsys *ws`, a `struct lg1xx_bo *bo`, a `void *map`,
+//! `lg1xx-hw` is `no_std` with `forbid(unsafe_code)` and depends only on the
+//! workspace parse crate `lg1xx-knobs`, so it cannot link the winsys.
+//! The C `struct lg1xx_arena` (C: `lg1xx_arena.h:42`) carries a
+//! `struct lg1xx_winsys *ws`, a `struct lg1xx_bo *bo`, a `void *map`,
 //! a `uint64_t va` and a `uint64_t size`. The write functions read only `map`,
 //! `va` and `size`, so [`Arena`] is the subset mirror of those three fields, with
 //! the CPU mapping carried as a `&mut [u32]` slice, the view every C arena

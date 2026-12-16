@@ -37,12 +37,16 @@ version = "0.1.0"
 dependencies = [
  "lg1xx-compiler-core",
  "lg1xx-isa",
+ "lg1xx-knobs",
  "lg1xx-nir-bindings",
 ]
 
 [[package]]
 name = "lg1xx-hw"
 version = "0.1.0"
+dependencies = [
+ "lg1xx-knobs",
+]
 
 [[package]]
 name = "lg1xx-isa"
