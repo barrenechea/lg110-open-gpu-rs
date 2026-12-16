@@ -10,9 +10,10 @@
 //!
 //! Unit 16a lands the crate skeleton, the five parse rules the driver and the
 //! winsys use, and the declarative table for the winsys knobs the `lg1xx-winsys`
-//! crate reads today. The full 175-knob matrix, the generated C header and
-//! `rust/KNOBS.md`, and the consumer migration of the remaining crates land
-//! across the rest of unit 16.
+//! crate reads today. Units 16b and 16c migrate the driver env parsers onto
+//! the crate rules they duplicate. The full 175-knob matrix, the generated C
+//! header and `rust/KNOBS.md`, and the production read land across the rest of
+//! the matrix unit.
 //!
 //! `forbid(unsafe_code)` holds for the whole crate. The parsers are pure
 //! functions over the encoded env bytes, the env read itself stays with the
@@ -27,7 +28,9 @@
 /// bytes below. The winsys table today uses `TruthyWhole`, `RetryCount` and
 /// `WaitMs`. `TruthyFirstChar` and `OffString` are the rules the C winsys
 /// `LG1XX_WAIT_TRACE` and the driver `lg1xx_*_env_off` helpers use, and their
-/// table entries and consumer migration land across the rest of unit 16.
+/// table entries and consumer migration land across the rest of unit 16. The
+/// driver's default-on, leading-zero and flat-mode rules are free functions
+/// today and their `KnobRule` variants and table rows land with the matrix unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnobRule {
     /// On when the value is set, non-empty and the first byte is not `'0'`.
@@ -181,6 +184,57 @@ fn digit_value(byte: u8, base: u32) -> Option<u32> {
         _ => return None,
     };
     if value < base { Some(value) } else { None }
+}
+
+/// The C `lg1xx_vs_srd_sgpr` (`lg1xx_aco_isel.cpp:3673`) and
+/// `lg1xx_uniform_off_fix` (`:1363`): `!(v && v[0] && strcmp(v, "0") == 0)`,
+/// the default-on shape (RECON-SRC-DEFAULTS frozen #27), unset, empty and any
+/// value other than `"0"` are on and only the exact `"0"` is off.
+#[must_use]
+pub fn default_on_off_if_zero(env: Option<&[u8]>) -> bool {
+    !matches!(env, Some(b) if !b.is_empty() && b == b"0")
+}
+
+/// The C `lg1xx_vs_srd_allattr_sgpr` `on_a` inner (`lg1xx_aco_isel.cpp:3710`)
+/// reads `a && a[0] && a[0] == '0'`, its non-NUL guard redundant, and the WQM
+/// prologue gate (`:3797`) reads `wqm_ev && wqm_ev[0] == '0'`, both reducing to
+/// `v && v[0] == '0'`, true when the value is set and its first byte is the
+/// character `'0'`. The `on_a` arm negates it, only a leading `'0'` turns that
+/// knob off.
+#[must_use]
+pub fn first_byte_zero(env: Option<&[u8]>) -> bool {
+    env.is_some_and(|b| b.first() == Some(&b'0'))
+}
+
+/// The FS flat-varying dispatch modes, the C `enum lg1xx_fs_flat_mode`
+/// (`lg1xx_aco_isel.cpp:850`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatMode {
+    /// The old vertex-fetch behavior, an explicit leading `'0'`.
+    Legacy,
+    /// The `v_interp_p1`/`p2` interpolation, the default.
+    Interp,
+    /// An explicit reject, the whole string `"reject"`.
+    Reject,
+}
+
+/// The C `lg1xx_fs_flat_mode` (`lg1xx_aco_isel.cpp:856`): `Interp` for unset or
+/// empty (RECON-SRC-DEFAULTS frozen #27 T-FS-FLAT-INTERP-DEFAULT), `Legacy` for
+/// a leading `'0'`, `Reject` for the whole string `"reject"`, and `Interp` for
+/// any other value. The two checks are mutually exclusive, a value cannot both
+/// start with `'0'` and equal `"reject"`, so the port keeps the C++ order.
+#[must_use]
+pub fn flat_mode(env: Option<&[u8]>) -> FlatMode {
+    let Some(v) = env.filter(|v| !v.is_empty()) else {
+        return FlatMode::Interp;
+    };
+    if v.first() == Some(&b'0') {
+        return FlatMode::Legacy;
+    }
+    if v == b"reject" {
+        return FlatMode::Reject;
+    }
+    FlatMode::Interp
 }
 
 /// One declarative knob: its environment name and the rule that parses its
@@ -367,5 +421,56 @@ mod tests {
         assert_eq!(find("LG1XX_MAP_RETRY"), Some(KnobRule::RetryCount));
         assert_eq!(find("LG1XX_READ_WAIT_MS"), Some(KnobRule::WaitMs));
         assert_eq!(KNOBS.len(), 5);
+    }
+
+    /// The default-on zero rule: unset, empty and any value other than `"0"`
+    /// are on and only the exact `"0"` is off, the C
+    /// `!(v && v[0] && strcmp(v, "0") == 0)`. Negative
+    /// control: replacing the `b == b"0"` compare with a first-byte test makes
+    /// `"01"` off, failing its assert, and inverting the default makes `"1"`
+    /// off, failing its assert.
+    #[test]
+    fn default_on_off_if_zero_marks_only_the_exact_zero() {
+        assert!(default_on_off_if_zero(None));
+        assert!(default_on_off_if_zero(Some(b"")));
+        assert!(default_on_off_if_zero(Some(b"1")));
+        assert!(default_on_off_if_zero(Some(b"01")));
+        assert!(default_on_off_if_zero(Some(b"00")));
+        assert!(default_on_off_if_zero(Some(b" 0")));
+        assert!(!default_on_off_if_zero(Some(b"0")));
+    }
+
+    /// The leading-zero rule: true when the value is set and its first byte is
+    /// `'0'`, the C `v && v[0] == '0'`. Negative control: replacing the
+    /// first-byte test with a whole-value test makes `"01"` false, failing its
+    /// assert, and using the truthy polarity makes `"1"` true, failing its
+    /// assert.
+    #[test]
+    fn first_byte_zero_marks_the_leading_zero() {
+        assert!(first_byte_zero(Some(b"0")));
+        assert!(first_byte_zero(Some(b"01")));
+        assert!(first_byte_zero(Some(b"0reject")));
+        assert!(!first_byte_zero(Some(b"")));
+        assert!(!first_byte_zero(Some(b"1")));
+        assert!(!first_byte_zero(Some(b"reject")));
+        assert!(!first_byte_zero(None));
+    }
+
+    /// The flat-mode enum parse: Interp for unset and empty, Legacy for a
+    /// leading `'0'`, Reject for the whole string `"reject"`, Interp otherwise,
+    /// the C `lg1xx_fs_flat_mode`. Negative control: swapping Legacy and Interp
+    /// fails the `"0"` and `None` asserts, and a case-insensitive `"reject"`
+    /// compare makes `"REJECT"` Reject instead of Interp, failing its assert.
+    #[test]
+    fn flat_mode_parses_the_c_enum() {
+        assert_eq!(flat_mode(None), FlatMode::Interp);
+        assert_eq!(flat_mode(Some(b"")), FlatMode::Interp);
+        assert_eq!(flat_mode(Some(b"0")), FlatMode::Legacy);
+        assert_eq!(flat_mode(Some(b"01")), FlatMode::Legacy);
+        assert_eq!(flat_mode(Some(b"0reject")), FlatMode::Legacy);
+        assert_eq!(flat_mode(Some(b"reject")), FlatMode::Reject);
+        assert_eq!(flat_mode(Some(b"1")), FlatMode::Interp);
+        assert_eq!(flat_mode(Some(b"REJECT")), FlatMode::Interp);
+        assert_eq!(flat_mode(Some(b"x")), FlatMode::Interp);
     }
 }

@@ -25,6 +25,7 @@
 use lg1xx_compiler_core::ir::{
     Instruction, Opcode, Operand, Program, RegClass, SpecialReg, Term, Terminator,
 };
+use lg1xx_knobs::FlatMode;
 use lg1xx_nir_bindings::generated::{
     gl_varying_slot_VARYING_SLOT_POS, gl_varying_slot_VARYING_SLOT_PSIZ,
     gl_varying_slot_VARYING_SLOT_VAR0, mesa_shader_stage_MESA_SHADER_FRAGMENT, nir_alu_instr,
@@ -2727,7 +2728,7 @@ impl Isel {
     /// C++ `emit_load_input` (`lg1xx_aco_isel.cpp:1415`). A non-fragment stage
     /// fetches through [`Isel::emit_buffer_load`]. An FS `load_input` is a flat
     /// varying (`nir_opt_varyings` promoted a convergent varying to a flat slot),
-    /// and [`Isel::emit_interp`] handles it under the [`FsFlatMode`] knob.
+    /// and [`Isel::emit_interp`] handles it under the [`FlatMode`] knob.
     ///
     /// # Errors
     ///
@@ -2743,11 +2744,11 @@ impl Isel {
         // LEGACY fetch still runs, the pre-scan computes the attribute table for
         // every stage, so an FS LEGACY fetch has a populated table.
         match fs_flat_mode() {
-            FsFlatMode::Reject => Err(Select::UnsupportedIntrinsic(
+            FlatMode::Reject => Err(Select::UnsupportedIntrinsic(
                 nir_intrinsic_op_nir_intrinsic_load_input,
             )),
-            FsFlatMode::Interp => self.emit_interp(intr),
-            FsFlatMode::Legacy => self.emit_buffer_load(intr),
+            FlatMode::Interp => self.emit_interp(intr),
+            FlatMode::Legacy => self.emit_buffer_load(intr),
         }
     }
 
@@ -2816,7 +2817,7 @@ impl Isel {
                         let fs_flat_interp = lintr.intrinsic
                             == nir_intrinsic_op_nir_intrinsic_load_input
                             && self.is_fs
-                            && fs_flat_mode() == FsFlatMode::Interp;
+                            && fs_flat_mode() == FlatMode::Interp;
                         if lintr.intrinsic == nir_intrinsic_op_nir_intrinsic_load_interpolated_input
                             || fs_flat_interp
                         {
@@ -3418,7 +3419,7 @@ impl Isel {
         reason = "the NIR enum constants come from bindgen and keep the C lowercase names, and the match arms mirror the C++ textured/interp prologue scan (lg1xx_aco_isel.cpp:3830), so the pattern names stay lowercase to match both"
     )]
     fn fs_textured_interp_prologue(&mut self, block: &nir_block) {
-        let fs_flat_interp = fs_flat_mode() == FsFlatMode::Interp;
+        let fs_flat_interp = fs_flat_mode() == FlatMode::Interp;
         let mut need_m0 = false;
         let mut need_srd = false;
         for instr in nir::iter_instrs(block) {
@@ -4813,7 +4814,7 @@ fn select_intrinsic(c: &mut Isel, intr: &nir_intrinsic_instr) -> Result<(), Sele
         }
         // The load_input dispatch (C++ :3282). A non-fragment stage fetches
         // through emit_buffer_load, an FS flat varying routes through the
-        // FsFlatMode knob to the interp or the legacy fetch.
+        // FlatMode knob to the interp or the legacy fetch.
         nir_intrinsic_op_nir_intrinsic_load_input => c.emit_load_input(intr),
         // The FS barycentric interpolation (C++ :3278), emit_interp at :3279.
         nir_intrinsic_op_nir_intrinsic_load_interpolated_input => c.emit_interp(intr),
@@ -5038,7 +5039,7 @@ fn resolve_interp_def(def: &nir_def, comp: u32) -> Option<&nir_def> {
         let lintr = nir::as_intrinsic(instr)?;
         return (lintr.intrinsic == nir_intrinsic_op_nir_intrinsic_load_interpolated_input
             || (lintr.intrinsic == nir_intrinsic_op_nir_intrinsic_load_input
-                && fs_flat_mode() == FsFlatMode::Interp))
+                && fs_flat_mode() == FlatMode::Interp))
             .then_some(def);
     }
     if instr.type_ != nir_instr_type_nir_instr_type_alu {
@@ -5309,10 +5310,11 @@ fn try_alias_fetch_mov(c: &mut Isel, alu: &nir_alu_instr) -> bool {
 
 /// The pure parse of the `LG1XX_ACO_BARRIER` value, `None` when unset. The C++
 /// `barrier_policy` (`:158`) tests `s && s[0] && strcmp(s, "0") != 0`, so unset,
-/// empty and "0" are off and anything else is on. The value is bytes because
-/// the C++ `getenv` read makes no UTF-8 assumption.
+/// empty and "0" are off and anything else is on. The rule is the single owner
+/// `lg1xx_knobs::truthy_whole`. The value is bytes because the C++ `getenv` read
+/// makes no UTF-8 assumption.
 fn barrier_policy_from_value(raw: Option<&[u8]>) -> bool {
-    raw.is_some_and(|v| !v.is_empty() && v != b"0")
+    lg1xx_knobs::truthy_whole(raw)
 }
 
 /// The pure parse of the `LG1XX_VTF` value, `None` when unset. The C++
@@ -5344,26 +5346,28 @@ fn vs_tex_fetch_policy() -> bool {
 /// The pure parse of the `LG1XX_VS_SRD_SGPR` value, `None` when unset. The C++
 /// `lg1xx_vs_srd_sgpr` (`:3673`) returns `!(v && v[0] && strcmp(v, "0") == 0)`,
 /// the default-on shape, so unset and empty are on and only an explicit "0"
-/// turns it off. Bytes mirror the C++ `getenv` raw-byte read.
+/// turns it off. The rule is the single owner
+/// `lg1xx_knobs::default_on_off_if_zero`. Bytes mirror the C++ `getenv`
+/// raw-byte read.
 fn vs_srd_sgpr_from_value(raw: Option<&[u8]>) -> bool {
-    !raw.is_some_and(|v| !v.is_empty() && v == b"0")
+    lg1xx_knobs::default_on_off_if_zero(raw)
 }
 
 /// The pure parse of the `LG1XX_VS_SRD_SGPR_N4` value, `None` when unset. The
 /// C++ `lg1xx_vs_srd_sgpr_n4` (`:3685`) returns `v && v[0] && strcmp(v, "0") != 0`,
 /// the default-off whole-value shape, so unset, empty and "0" are off and any
-/// other value is on.
+/// other value is on. The rule is the single owner `lg1xx_knobs::truthy_whole`.
 fn vs_srd_sgpr_n4_from_value(raw: Option<&[u8]>) -> bool {
-    raw.is_some_and(|v| !v.is_empty() && v != b"0")
+    lg1xx_knobs::truthy_whole(raw)
 }
 
 /// The pure parse of the `LG1XX_TEST_D4_SINGLE_FETCH` value, `None` when unset.
 /// The C++ `lg1xx_test_d4_single_fetch` (`:1022`) returns `v && v[0] &&
 /// v[0] != '0'`, the default-off first-byte shape, so unlike the whole-value
 /// knobs an explicitly empty value is off and "01" reads the first byte '0' as
-/// off.
+/// off. The rule is the single owner `lg1xx_knobs::truthy_first_char`.
 fn test_d4_single_fetch_from_value(raw: Option<&[u8]>) -> bool {
-    raw.is_some_and(|v| v.first().is_some_and(|&b| b != b'0'))
+    lg1xx_knobs::truthy_first_char(raw)
 }
 
 /// The pure parse of the three `LG1XX_VS_SRD_*ALLATTR*` values, each `None` when
@@ -5371,11 +5375,14 @@ fn test_d4_single_fetch_from_value(raw: Option<&[u8]>) -> bool {
 /// `on_a = !(a && a[0] && a[0] == '0')` (default on, only a leading '0' turns
 /// off), `on_c = c && c[0] && c[0] != '0'` and `on_g = g && g[0] && g[0] != '0'`
 /// (both default off), and returns `(on_a && !on_c) || on_g`, so all three unset
-/// is on. Bytes mirror the C++ `getenv` raw-byte read.
+/// is on. The three arms are the single owners `lg1xx_knobs::first_byte_zero`
+/// (negated for `on_a`) and `lg1xx_knobs::truthy_first_char` (`on_c` and
+/// `on_g`), and the combination stays here because it reads three env vars, as
+/// the C function does. Bytes mirror the C++ `getenv` raw-byte read.
 fn vs_srd_allattr_sgpr_from_value(a: Option<&[u8]>, c: Option<&[u8]>, g: Option<&[u8]>) -> bool {
-    let on_a = a.is_none_or(|v| v.first() != Some(&b'0'));
-    let on_c = c.is_some_and(|v| v.first().is_some_and(|&b| b != b'0'));
-    let on_g = g.is_some_and(|v| v.first().is_some_and(|&b| b != b'0'));
+    let on_a = !lg1xx_knobs::first_byte_zero(a);
+    let on_c = lg1xx_knobs::truthy_first_char(c);
+    let on_g = lg1xx_knobs::truthy_first_char(g);
     (on_a && !on_c) || on_g
 }
 
@@ -5420,63 +5427,42 @@ fn vs_srd_allattr_sgpr() -> bool {
     )
 }
 
-/// The FS flat-varying `load_input` dispatch mode, the C++ `lg1xx_fs_flat_mode`
-/// enum (`lg1xx_aco_isel.cpp:850`). `Interp` routes the flat varying through
-/// `v_interp_p1`/`p2`, `Legacy` routes it through the VS vertex fetch, the old
-/// behavior, and `Reject` fails the compile. The C++ legacy one-shot trace label
-/// and the reject stderr diagnostic are dropped because this crate has no stderr
-/// sink, the legacy fetch still runs, and the reject reason rides the [`Select`]
-/// variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FsFlatMode {
-    /// The old vertex-fetch behavior, an explicit `LG1XX_FS_FLAT_INTERP=0`.
-    Legacy,
-    /// The `v_interp_p1`/`p2` interpolation, the default.
-    Interp,
-    /// An explicit reject, `LG1XX_FS_FLAT_INTERP=reject`.
-    Reject,
-}
-
 /// The pure parse of the `LG1XX_FS_FLAT_INTERP` value, `None` when unset. The
-/// C++ `lg1xx_fs_flat_mode` (`:856`) returns `INTERP` for unset or empty
-/// (`T-FS-FLAT-INTERP-DEFAULT`), `LEGACY` for a leading '0' (the escape valve),
-/// `REJECT` for the whole string "reject", and `INTERP` for any other value. The
-/// two checks are mutually exclusive, a value cannot both start with '0' and
-/// equal "reject", so their order changes no result and the port keeps the C++
-/// order.
-fn fs_flat_mode_from_value(raw: Option<&[u8]>) -> FsFlatMode {
-    let Some(v) = raw.filter(|v| !v.is_empty()) else {
-        return FsFlatMode::Interp;
-    };
-    if v.first() == Some(&b'0') {
-        return FsFlatMode::Legacy;
-    }
-    if v == b"reject" {
-        return FsFlatMode::Reject;
-    }
-    FsFlatMode::Interp
+/// C++ `lg1xx_fs_flat_mode` (`:856`) returns `Interp` for unset or empty
+/// (`T-FS-FLAT-INTERP-DEFAULT`), `Legacy` for a leading '0' (the escape valve),
+/// `Reject` for the whole string "reject", and `Interp` for any other value. The
+/// rule is the single owner `lg1xx_knobs::flat_mode`, whose `FlatMode` enum is
+/// the C `enum lg1xx_fs_flat_mode` (`:850`).
+fn fs_flat_mode_from_value(raw: Option<&[u8]>) -> FlatMode {
+    lg1xx_knobs::flat_mode(raw)
 }
 
 /// The FS flat-varying dispatch mode for this compile, the C++
-/// `lg1xx_fs_flat_mode` (`:856`). The default is `Interp`. The `var_os` read
-/// hands the parse the raw bytes the C++ `getenv` sees, and the value semantics
-/// live in [`fs_flat_mode_from_value`].
-fn fs_flat_mode() -> FsFlatMode {
+/// `lg1xx_fs_flat_mode` (`:856`). The default is `Interp`. `Interp` routes the
+/// flat varying through `v_interp_p1`/`p2`, `Legacy` through the VS vertex
+/// fetch, the old behavior, and `Reject` fails the compile. The C++ legacy
+/// one-shot trace label and the reject stderr diagnostic are dropped because
+/// this crate has no stderr sink, the legacy fetch still runs, and the reject
+/// reason rides the [`Select`] variant. The `var_os` read hands the parse the
+/// raw bytes the C++ `getenv` sees, and the value semantics live in
+/// [`fs_flat_mode_from_value`].
+fn fs_flat_mode() -> FlatMode {
     let raw = std::env::var_os("LG1XX_FS_FLAT_INTERP");
     fs_flat_mode_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 /// The pure parse of the `LG1XX_VS_PSIZ_DROP` value, `None` when unset. The C++
-/// `lg1xx_vs_psiz_drop` (`:2181`) returns `v && v[0] && strcmp(v, "0") != 0`, the
+/// `lg1xx_vs_psiz_drop` (`:2182`) returns `v && v[0] && strcmp(v, "0") != 0`, the
 /// default-off whole-value shape, so unset, empty and "0" are off and any other
 /// value is on. When on, a VS point-size export (`VARYING_SLOT_PSIZ`) drops
-/// instead of rejecting. Bytes mirror the C++ `getenv` raw-byte read.
+/// instead of rejecting. The rule is the single owner `lg1xx_knobs::truthy_whole`.
+/// Bytes mirror the C++ `getenv` raw-byte read.
 #[must_use]
 fn vs_psiz_drop_from_value(raw: Option<&[u8]>) -> bool {
-    raw.is_some_and(|v| !v.is_empty() && v != b"0")
+    lg1xx_knobs::truthy_whole(raw)
 }
 
-/// The VS point-size export drop policy, the C++ `lg1xx_vs_psiz_drop` (`:2181`).
+/// The VS point-size export drop policy, the C++ `lg1xx_vs_psiz_drop` (`:2182`).
 /// Default off. The `var_os` read hands the parse the raw bytes the C++ `getenv`
 /// sees, and the value semantics live in [`vs_psiz_drop_from_value`].
 fn vs_psiz_drop() -> bool {
@@ -5488,12 +5474,13 @@ fn vs_psiz_drop() -> bool {
 /// C++ `lg1xx_exp_done_last_mrt_on` (`:2213`) returns `v && v[0] &&
 /// strcmp(v, "0") != 0`, the default-off whole-value shape, so unset, empty and
 /// "0" are off and any other value is on. When on, the FS export done and vm land
-/// only on the highest enabled color output. Bytes mirror the C++ `getenv`
-/// raw-byte read. `pub(crate)` so the legacy backend's read shares this one owner
-/// of the value parse.
+/// only on the highest enabled color output. The rule is the single owner
+/// `lg1xx_knobs::truthy_whole`. Bytes mirror the C++ `getenv` raw-byte read.
+/// `pub(crate)` so the legacy backend's read shares this one owner of the value
+/// parse.
 #[must_use]
 pub(crate) fn exp_done_last_mrt_from_value(raw: Option<&[u8]>) -> bool {
-    raw.is_some_and(|v| !v.is_empty() && v != b"0")
+    lg1xx_knobs::truthy_whole(raw)
 }
 
 /// The `LG1XX_EXP_DONE_LAST_MRT` env var name. One owner shared with the legacy
@@ -5515,11 +5502,12 @@ fn exp_done_last_mrt() -> bool {
 /// `lg1xx_uniform_off_fix` (`:1363`) returns `!(v && v[0] && strcmp(v, "0") == 0)`,
 /// the default-on shape, so unset and empty are on and only an explicit "0" turns
 /// it off. When on, `emit_uniform_load` adds the `load_uniform` src[0] column
-/// offset to the byte offset, the T-UNIFORM-OFFSET-FIX fix. Bytes mirror the C++
+/// offset to the byte offset, the T-UNIFORM-OFFSET-FIX fix. The rule is the
+/// single owner `lg1xx_knobs::default_on_off_if_zero`. Bytes mirror the C++
 /// `getenv` raw-byte read.
 #[must_use]
 fn uniform_off_fix_from_value(raw: Option<&[u8]>) -> bool {
-    !raw.is_some_and(|v| !v.is_empty() && v == b"0")
+    lg1xx_knobs::default_on_off_if_zero(raw)
 }
 
 /// The uniform-offset-fix policy, the C++ `lg1xx_uniform_off_fix` (`:1363`).
@@ -5566,12 +5554,13 @@ fn fs_ubo_fix() -> bool {
 /// `None` when unset. The C++ `lg1xx_fs_mimg_exec_hi` (`:1682`) returns
 /// `(mimg_ev && mimg_ev[0] && strcmp(mimg_ev, "0") != 0) || lg1xx_fs_ubo_fix()`,
 /// so the exec save moves to s[62:63] when `LG1XX_FS_MIMG_EXEC` is set to a
-/// non-empty value other than "0", or when the UBO fix is on. The two reads are
-/// independent env vars, so the UBO fix arrives as the resolved bool.
+/// non-empty value other than "0", or when the UBO fix is on. The `mimg_on` arm
+/// is the single owner `lg1xx_knobs::truthy_whole`, and the combination stays
+/// here because it reads two independent env vars, as the C function does, so
+/// the UBO fix arrives as the resolved bool.
 #[must_use]
 fn fs_mimg_exec_hi_from_value(mimg_raw: Option<&[u8]>, ubo_fix: bool) -> bool {
-    let mimg_on = mimg_raw.is_some_and(|v| !v.is_empty() && v != b"0");
-    mimg_on || ubo_fix
+    lg1xx_knobs::truthy_whole(mimg_raw) || ubo_fix
 }
 
 /// Whether the FS exec save lives at s[62:63] for this compile, the C++
@@ -5605,13 +5594,14 @@ fn fs_exec_save_sgpr() -> u32 {
 /// `None` when unset. The C++ WQM prologue gate (`:3797`) computes
 /// `wqm_cond = (wqm_ev && wqm_ev[0] == '0') || lg1xx_fs_ubo_fix()`, so the
 /// conditional form (emit the prologue only when the FS has a MIMG) is on when
-/// `LG1XX_FS_WQM_PROLOGUE` starts with '0' or the UBO fix is on. The prologue
-/// then emits when `!wqm_cond || fs_has_tex`, which the caller combines with the
-/// texture pre-scan.
+/// `LG1XX_FS_WQM_PROLOGUE` starts with '0' or the UBO fix is on. The `wqm_zero`
+/// arm is the single owner `lg1xx_knobs::first_byte_zero`, and the combination
+/// stays here because it reads two independent env vars, as the C function does.
+/// The prologue then emits when `!wqm_cond || fs_has_tex`, which the caller
+/// combines with the texture pre-scan.
 #[must_use]
 fn wqm_prologue_cond_from_value(wqm_raw: Option<&[u8]>, ubo_fix: bool) -> bool {
-    let wqm_zero = wqm_raw.is_some_and(|v| v.first() == Some(&b'0'));
-    wqm_zero || ubo_fix
+    lg1xx_knobs::first_byte_zero(wqm_raw) || ubo_fix
 }
 
 #[cfg(test)]
@@ -8923,9 +8913,10 @@ mod tests {
         // lg1xx_fs_mimg_exec_hi (lg1xx_aco_isel.cpp:1682):
         // (mimg && mimg[0] && strcmp(mimg, "0") != 0) || lg1xx_fs_ubo_fix(). The
         // exec save moves to s[62:63] when LG1XX_FS_MIMG_EXEC is a non-empty
-        // value other than "0", or when the UBO fix is on. The negative control
-        // is dropping the ubo_fix term, which makes an unset MIMG with the fix
-        // off read false and fails that assertion.
+        // value other than "0", or when the UBO fix is on. The mimg arm is the
+        // single owner lg1xx_knobs::truthy_whole. The negative control is
+        // dropping the ubo_fix term, which makes three of the four fix-on
+        // assertions read false and fail.
         // MIMG on, fix irrelevant.
         assert!(fs_mimg_exec_hi_from_value(Some(b"1"), false));
         assert!(fs_mimg_exec_hi_from_value(Some(b"01"), false));
@@ -8945,9 +8936,10 @@ mod tests {
         // The C++ WQM prologue gate (lg1xx_aco_isel.cpp:3797):
         // wqm_cond = (wqm && wqm[0] == '0') || lg1xx_fs_ubo_fix(). The conditional
         // form (emit only when the FS has a MIMG) is on when
-        // LG1XX_FS_WQM_PROLOGUE starts with '0' or the UBO fix is on. The negative
+        // LG1XX_FS_WQM_PROLOGUE starts with '0' or the UBO fix is on. The wqm
+        // arm is the single owner lg1xx_knobs::first_byte_zero. The negative
         // control is checking wqm[0] == '0' as the whole string "0", which makes
-        // "01" read on and fails that assertion.
+        // "01" read off and fails that assertion.
         assert!(wqm_prologue_cond_from_value(Some(b"0"), false));
         assert!(wqm_prologue_cond_from_value(Some(b"01"), false));
         assert!(wqm_prologue_cond_from_value(Some(b"0reject"), false));
@@ -9838,22 +9830,20 @@ mod tests {
         // leading '0' is the Legacy escape valve, the whole string "reject" is
         // Reject, and any other value is Interp. The leading-'0' and "reject"
         // conditions are mutually exclusive, a value cannot both start with '0'
-        // and equal "reject", so their order changes no result. The negative
-        // control is dropping the leading-'0' check, which makes "0" read Interp
-        // and fails the Some(b"0") assertion.
-        assert_eq!(fs_flat_mode_from_value(None), FsFlatMode::Interp);
-        assert_eq!(fs_flat_mode_from_value(Some(b"")), FsFlatMode::Interp);
-        assert_eq!(fs_flat_mode_from_value(Some(b"0")), FsFlatMode::Legacy);
-        assert_eq!(fs_flat_mode_from_value(Some(b"01")), FsFlatMode::Legacy);
-        assert_eq!(
-            fs_flat_mode_from_value(Some(b"0reject")),
-            FsFlatMode::Legacy
-        );
-        assert_eq!(fs_flat_mode_from_value(Some(b"reject")), FsFlatMode::Reject);
-        assert_eq!(fs_flat_mode_from_value(Some(b"1")), FsFlatMode::Interp);
-        assert_eq!(fs_flat_mode_from_value(Some(b"x")), FsFlatMode::Interp);
+        // and equal "reject", so their order changes no result. The rule is the
+        // single owner lg1xx_knobs::flat_mode. The negative control is dropping
+        // the leading-'0' check in that owner, which makes "0" read Interp and
+        // fails the Some(b"0") assertion.
+        assert_eq!(fs_flat_mode_from_value(None), FlatMode::Interp);
+        assert_eq!(fs_flat_mode_from_value(Some(b"")), FlatMode::Interp);
+        assert_eq!(fs_flat_mode_from_value(Some(b"0")), FlatMode::Legacy);
+        assert_eq!(fs_flat_mode_from_value(Some(b"01")), FlatMode::Legacy);
+        assert_eq!(fs_flat_mode_from_value(Some(b"0reject")), FlatMode::Legacy);
+        assert_eq!(fs_flat_mode_from_value(Some(b"reject")), FlatMode::Reject);
+        assert_eq!(fs_flat_mode_from_value(Some(b"1")), FlatMode::Interp);
+        assert_eq!(fs_flat_mode_from_value(Some(b"x")), FlatMode::Interp);
         // The C++ strcmp is case-sensitive, so a non-lowercase reject is Interp.
-        assert_eq!(fs_flat_mode_from_value(Some(b"REJECT")), FsFlatMode::Interp);
+        assert_eq!(fs_flat_mode_from_value(Some(b"REJECT")), FlatMode::Interp);
     }
 
     #[test]
@@ -10573,7 +10563,8 @@ mod tests {
     #[test]
     fn barrier_policy_from_value_matches_the_cpp_parse() {
         // Unset, empty and "0" are off, anything else is on, mirroring the C++
-        // `s && s[0] && strcmp(s, "0") != 0` (lg1xx_aco_isel.cpp:158).
+        // `s && s[0] && strcmp(s, "0") != 0` (lg1xx_aco_isel.cpp:158). The rule
+        // is the single owner lg1xx_knobs::truthy_whole.
         assert!(!barrier_policy_from_value(None));
         assert!(!barrier_policy_from_value(Some(b"")));
         assert!(!barrier_policy_from_value(Some(b"0")));
@@ -11358,7 +11349,8 @@ mod tests {
     fn vs_srd_sgpr_from_value_matches_the_cpp_parse() {
         // The C++ lg1xx_vs_srd_sgpr (lg1xx_aco_isel.cpp:3673) is the default-on
         // whole-value shape: unset and empty are on and only an explicit "0"
-        // turns it off.
+        // turns it off. The rule is the single owner
+        // lg1xx_knobs::default_on_off_if_zero.
         assert!(vs_srd_sgpr_from_value(None));
         assert!(vs_srd_sgpr_from_value(Some(b"")));
         assert!(!vs_srd_sgpr_from_value(Some(b"0")));
@@ -11370,7 +11362,8 @@ mod tests {
     #[test]
     fn vs_srd_sgpr_n4_from_value_matches_the_cpp_parse() {
         // The C++ lg1xx_vs_srd_sgpr_n4 (:3685) is the default-off whole-value
-        // shape: unset, empty and "0" are off and any other value is on.
+        // shape: unset, empty and "0" are off and any other value is on. The
+        // rule is the single owner lg1xx_knobs::truthy_whole.
         assert!(!vs_srd_sgpr_n4_from_value(None));
         assert!(!vs_srd_sgpr_n4_from_value(Some(b"")));
         assert!(!vs_srd_sgpr_n4_from_value(Some(b"0")));
@@ -11383,7 +11376,8 @@ mod tests {
     fn test_d4_single_fetch_from_value_matches_the_cpp_parse() {
         // The C++ lg1xx_test_d4_single_fetch (:1022) is the default-off first-byte
         // shape: an explicitly empty value is off and "01" reads the first byte
-        // '0' as off, unlike the whole-value knobs.
+        // '0' as off, unlike the whole-value knobs. The rule is the single owner
+        // lg1xx_knobs::truthy_first_char.
         assert!(!test_d4_single_fetch_from_value(None));
         assert!(!test_d4_single_fetch_from_value(Some(b"")));
         assert!(!test_d4_single_fetch_from_value(Some(b"0")));
@@ -11397,6 +11391,8 @@ mod tests {
         // The C++ lg1xx_vs_srd_allattr_sgpr (:3704) combines the three env vars:
         // all three unset is on (the default), a leading '0' on the allattr var
         // turns it off, and the chain-only or sgpr-only vars turn it off or on.
+        // The arms are the single owners lg1xx_knobs::first_byte_zero (negated
+        // for on_a) and lg1xx_knobs::truthy_first_char (on_c and on_g).
         assert!(vs_srd_allattr_sgpr_from_value(None, None, None));
         assert!(!vs_srd_allattr_sgpr_from_value(Some(b"0"), None, None));
         assert!(!vs_srd_allattr_sgpr_from_value(None, Some(b"1"), None));
@@ -12215,8 +12211,9 @@ mod tests {
     #[test]
     fn vs_psiz_drop_from_value_matches_the_cpp_parse() {
         // Unset, empty and "0" are off, anything else is on, mirroring the C++
-        // `v && v[0] && strcmp(v, "0") != 0` (lg1xx_aco_isel.cpp:2181). A parse
-        // that dropped the empty or "0" arm flips one of those assertions.
+        // `v && v[0] && strcmp(v, "0") != 0` (lg1xx_aco_isel.cpp:2182). The rule
+        // is the single owner lg1xx_knobs::truthy_whole. A parse that dropped
+        // the empty or "0" arm flips one of those assertions.
         assert!(!vs_psiz_drop_from_value(None));
         assert!(!vs_psiz_drop_from_value(Some(b"")));
         assert!(!vs_psiz_drop_from_value(Some(b"0")));
@@ -12228,7 +12225,8 @@ mod tests {
     #[test]
     fn exp_done_last_mrt_from_value_matches_the_cpp_parse() {
         // The same whole-value default-off shape as the PSIZ drop knob, the C++
-        // `v && v[0] && strcmp(v, "0") != 0` (lg1xx_aco_isel.cpp:2213).
+        // `v && v[0] && strcmp(v, "0") != 0` (lg1xx_aco_isel.cpp:2213). The rule
+        // is the single owner lg1xx_knobs::truthy_whole.
         assert!(!exp_done_last_mrt_from_value(None));
         assert!(!exp_done_last_mrt_from_value(Some(b"")));
         assert!(!exp_done_last_mrt_from_value(Some(b"0")));
@@ -12241,8 +12239,9 @@ mod tests {
     fn uniform_off_fix_from_value_matches_the_cpp_parse() {
         // The default-on whole-value shape, the C++
         // `!(v && v[0] && strcmp(v, "0") == 0)` (lg1xx_aco_isel.cpp:1363), so
-        // unset and empty are on and only an explicit "0" turns it off. A parse
-        // that flipped the default-on shape flips the None and empty assertions.
+        // unset and empty are on and only an explicit "0" turns it off. The rule
+        // is the single owner lg1xx_knobs::default_on_off_if_zero. A parse that
+        // flipped the default-on shape flips the None and empty assertions.
         assert!(uniform_off_fix_from_value(None));
         assert!(uniform_off_fix_from_value(Some(b"")));
         assert!(!uniform_off_fix_from_value(Some(b"0")));

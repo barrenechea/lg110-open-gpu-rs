@@ -70,10 +70,11 @@ pub fn compile_nir(
         return Err(NirCompileError::InvalidProgram);
     }
     schedule(&mut selected).map_err(NirCompileError::Sched)?;
-    if let Some(uv) = std::env::var_os("LG1XX_RA_UNDEF_TEMP") {
-        if !uv.is_empty() && uv.as_os_str() != std::ffi::OsStr::new("0") {
-            let _ = init_undef_temps(&mut selected);
-        }
+    // T-RA-UNDEF-TEMP (lg1xx_aco_pipeline.cpp:136-137): the default-off gate,
+    // the rule the single owner lg1xx_knobs::truthy_whole carries.
+    let uv = std::env::var_os("LG1XX_RA_UNDEF_TEMP");
+    if lg1xx_knobs::truthy_whole(uv.as_deref().map(std::ffi::OsStr::as_encoded_bytes)) {
+        let _ = init_undef_temps(&mut selected);
     }
     let alloc = allocate_registers_liveness(&selected).map_err(NirCompileError::Ra)?;
     assemble(&selected, &alloc, out).map_err(NirCompileError::Asm)?;
