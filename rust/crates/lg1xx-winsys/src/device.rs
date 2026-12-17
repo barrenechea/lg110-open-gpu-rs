@@ -20,8 +20,8 @@
 //! the VA manager seeding and the shared-manager registry. Unit 15h lands the
 //! device VA and VMID accessors. Unit 15n lands the `last_submit_*` fields and
 //! `lg1xx_winsys_last_submit_fence`. Unit 15o lands the sync-object device bridge.
-//! The `printf` and `fprintf` diagnostics land with the log sink at P7
-//! (`RUST_PORT.md` 6.5).
+//! The `printf` and `fprintf` diagnostics print through the log sink (unit 16f,
+//! `RUST_PORT.md` 6.5).
 
 use core::ffi::c_void;
 use core::mem;
@@ -313,8 +313,9 @@ impl Device {
     /// prints a diagnostic and returns the ioctl return (`:513` to `:517`). The
     /// port returns a `Result`, `Ok` on the kernel's zero return and `Err` with
     /// the errno on failure, matching the caller's non-zero check
-    /// (`lg1xx_context.c:7381`), and the diagnostic lands with the log sink at
-    /// P7.
+    /// (`lg1xx_context.c:7381`), and mirrors the diagnostic: the failure branch
+    /// prints the `strerror` reason on stderr and the success branch prints the
+    /// success line on stdout, matching the C `if`/`else`.
     ///
     /// # Errors
     ///
@@ -330,14 +331,27 @@ impl Device {
         // SAFETY: the request matches the gsgpu VM ioctl numbering and the
         // argument pointer is a live Vm the kernel reads, matching the
         // lg1xx_ioctl contract.
-        unsafe {
+        match unsafe {
             lg1xx_ioctl(
                 &self.fd,
                 DRM_IOCTL_GSGPU_VM,
                 core::ptr::from_mut(&mut vm).cast::<c_void>(),
-            )?;
+            )
+        } {
+            Ok(_) => {
+                lg1xx_log::stdout(format_args!(
+                    "[lg1xx] VM RESERVE_VMID 成功（vmid 内部分配，值见 dmesg fault/debugfs）\n"
+                ));
+                Ok(())
+            }
+            Err(errno) => {
+                lg1xx_log::stderr(format_args!(
+                    "lg1xx: VM(RESERVE_VMID) failed: {}\n",
+                    crate::ioctl::strerror(errno)
+                ));
+                Err(errno.into())
+            }
         }
-        Ok(())
     }
 
     /// Mirror of the C `lg1xx_winsys_unreserve_vmid` (`lg1xx_winsys.c:521`):
@@ -345,8 +359,9 @@ impl Device {
     /// not depend on fd-close timing (`:528`). The C builds the union with
     /// `UNRESERVE_VMID` and zero flags (`:523` to `:526`), fires the ioctl
     /// (`:531`) and prints a diagnostic, returning void (`:532` to `:534`). The
-    /// port returns void and drops the result, matching the C, and the
-    /// diagnostic lands with the log sink at P7.
+    /// port returns void and mirrors the diagnostic: the failure branch prints
+    /// the `strerror` reason on stderr and the success branch prints the success
+    /// line on stdout, matching the C `if`/`else`.
     pub fn unreserve_vmid(&self) {
         // SAFETY: Vm is a union of zeroable integer fields, so the zeroed value
         // is valid, matching the C `= {0}` at lg1xx_winsys.c:523.
@@ -355,14 +370,24 @@ impl Device {
         vm.r#in.flags = 0;
         // SAFETY: the request matches the gsgpu VM ioctl numbering and the
         // argument pointer is a live Vm the kernel reads, matching the
-        // lg1xx_ioctl contract. The C drops the result, so the port drops it.
-        let _ = unsafe {
+        // lg1xx_ioctl contract.
+        match unsafe {
             lg1xx_ioctl(
                 &self.fd,
                 DRM_IOCTL_GSGPU_VM,
                 core::ptr::from_mut(&mut vm).cast::<c_void>(),
             )
-        };
+        } {
+            Ok(_) => {
+                lg1xx_log::stdout(format_args!("[lg1xx] VM UNRESERVE_VMID 成功\n"));
+            }
+            Err(errno) => {
+                lg1xx_log::stderr(format_args!(
+                    "lg1xx: VM(UNRESERVE_VMID) failed: {}\n",
+                    crate::ioctl::strerror(errno)
+                ));
+            }
+        }
     }
 
     /// Mirror of the C `lg1xx_winsys_export_signalled_sync_file`
@@ -373,7 +398,9 @@ impl Device {
     /// the fd casting the handle to `uint32_t` (`:1505`), destroys the handle
     /// (`:1506`) and returns the fd (`:1508`), which is -1 when the export
     /// failed, the C does not gate the export result. The port mirrors each
-    /// step. The C `fprintf` diagnostics land with the log sink at P7.
+    /// step. The C function carries no `fprintf` of its own. The failure
+    /// diagnostics land in the callees `syncobj_create` and
+    /// `syncobj_export_sync_file`.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -395,8 +422,8 @@ impl Device {
     /// reference carries it. The C zeroes the arg (`:1561`), sets `flags`
     /// (`:1567`) and fires the ioctl (`:1568`), returning -1 on failure (`:1569`
     /// to `:1572`) and `(int)arg.handle` on success (`:1574`). The port mirrors
-    /// each step. The C `fprintf` diagnostic (`:1570`) lands with the log sink
-    /// at P7.
+    /// each step and prints the C `fprintf` diagnostic (`:1570`) on the failure
+    /// branch through the log sink.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -410,14 +437,17 @@ impl Device {
         // SAFETY: the request matches the DRM core SYNCOBJ_CREATE numbering and
         // the argument pointer is a live SyncobjCreate the kernel reads and
         // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.fd,
                 DRM_IOCTL_SYNCOBJ_CREATE,
                 core::ptr::from_mut(&mut arg).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: SYNCOBJ_CREATE failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return -1;
         }
         arg.handle as i32
@@ -455,8 +485,8 @@ impl Device {
     /// arg (`:1592`), sets `flags` to `IMPORT_SYNC_FILE` (`:1598`) and `fd`
     /// (`:1599`), fires the ioctl (`:1600`), returns -1 on failure (`:1601` to
     /// `:1604`) and `(int)arg.handle` on success (`:1607`). The port mirrors
-    /// each step. The C `fprintf` diagnostic (`:1602`) lands with the log sink
-    /// at P7.
+    /// each step and prints the C `fprintf` diagnostic (`:1602`) on the failure
+    /// branch through the log sink.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -480,14 +510,17 @@ impl Device {
         // SAFETY: the request matches the DRM core SYNCOBJ_FD_TO_HANDLE numbering
         // and the argument pointer is a live SyncobjHandle the kernel reads and
         // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.fd,
                 DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
                 core::ptr::from_mut(&mut arg).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: SYNCOBJ_FD_TO_HANDLE failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return -1;
         }
         arg.handle as i32
@@ -499,8 +532,9 @@ impl Device {
     /// and the `!handle` zero check is the guard here. The C zeroes the arg
     /// (`:1613`), sets `handle` (`:1619`) and `flags` to `EXPORT_SYNC_FILE`
     /// (`:1620`), fires the ioctl (`:1621`), returns -1 on failure (`:1622` to
-    /// `:1625`) and `arg.fd` on success (`:1628`). The port mirrors each step.
-    /// The C `fprintf` diagnostic (`:1623`) lands with the log sink at P7.
+    /// `:1625`) and `arg.fd` on success (`:1628`). The port mirrors each step
+    /// and prints the C `fprintf` diagnostic (`:1623`) on the failure branch
+    /// through the log sink.
     #[must_use]
     pub fn syncobj_export_sync_file(&self, handle: u32) -> i32 {
         if handle == 0 {
@@ -519,14 +553,17 @@ impl Device {
         // SAFETY: the request matches the DRM core SYNCOBJ_HANDLE_TO_FD numbering
         // and the argument pointer is a live SyncobjHandle the kernel reads and
         // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.fd,
                 DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
                 core::ptr::from_mut(&mut arg).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: SYNCOBJ_HANDLE_TO_FD failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return -1;
         }
         arg.fd
@@ -542,9 +579,11 @@ impl Drop for Device {
     /// `close(ws->fd)` at `:486`), harmless because the `VaManager` holds no fd.
     /// In shared mode the registry owns the manager and the last release frees
     /// it. In private mode the `VaManager` drops its `Vec`s, the C
-    /// `lg1xx_vamgr_destroy` (`:322`). The T-WAIT-TRACE dump (`:472`) lands with
-    /// the log sink at P7.
+    /// `lg1xx_vamgr_destroy` (`:322`). The C dumps the T-WAIT-TRACE stats at the
+    /// top of destroy when the trace was seen (`:471` to `:475`), so the port
+    /// dumps them here before releasing the manager.
     fn drop(&mut self) {
+        crate::wait_trace::wait_trace_dump_seen();
         if let Vamgr::Shared(entry) = &self.vamgr {
             va_share_release(entry);
         }
@@ -743,6 +782,17 @@ fn query_dev_info(fd: &OwnedFd, info: &mut DeviceInfo) -> bool {
         // not reached in practice, but the port matches the C operator.
         info.high_va_max = (info.high_va_offset & !0xffff_ffff_u64).wrapping_add(0x1_0000_0000);
     }
+
+    // The C prints the VA layout on stdout (`lg1xx_winsys.c:384`) through the
+    // log sink, the four u64 fields as `0x%llx` and the u32 alignment as `%u`.
+    lg1xx_log::stdout(format_args!(
+        "[lg1xx] DEV_INFO VA: low off=0x{:x} max=0x{:x} | high off=0x{:x} max=0x{:x} align={}\n",
+        info.virtual_address_offset,
+        info.virtual_address_max,
+        info.high_va_offset,
+        info.high_va_max,
+        info.virtual_address_alignment,
+    ));
 
     info.dev_info_valid
 }

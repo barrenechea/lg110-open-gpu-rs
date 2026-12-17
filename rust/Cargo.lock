@@ -57,6 +57,10 @@ name = "lg1xx-knobs"
 version = "0.1.0"
 
 [[package]]
+name = "lg1xx-log"
+version = "0.1.0"
+
+[[package]]
 name = "lg1xx-nir-bindings"
 version = "0.1.0"
 
@@ -69,6 +73,7 @@ name = "lg1xx-winsys"
 version = "0.1.0"
 dependencies = [
  "lg1xx-knobs",
+ "lg1xx-log",
  "lg1xx-uapi",
  "rustix",
 ]

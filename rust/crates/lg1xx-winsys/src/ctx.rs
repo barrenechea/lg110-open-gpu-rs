@@ -8,8 +8,8 @@
 //! `bo_list_handle` and `global_bos` fields and the bo-list functions land
 //! with this unit, so this module ports the context core and the bo-list group.
 //!
-//! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1098` and `:1149`) land
-//! with the log sink at P7.
+//! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1098` and `:1149`) print
+//! through the log sink (unit 16f).
 
 use core::ffi::c_void;
 use core::mem;
@@ -116,13 +116,21 @@ impl Ctx {
 
         // SAFETY: the request matches the gsgpu CTX numbering and the argument
         // pointer is a live Ctx the kernel reads and writes, matching the
-        // lg1xx_ioctl contract.
-        unsafe {
+        // lg1xx_ioctl contract. The C prints the `fprintf` diagnostic
+        // (`lg1xx_winsys.c:1098`) on the failure branch, so the port prints it
+        // through the log sink before returning the error.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &device.fd,
                 DRM_IOCTL_GSGPU_CTX,
                 core::ptr::from_mut(&mut arg).cast::<c_void>(),
-            )?;
+            )
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: CTX(ALLOC) failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
+            return Err(errno.into());
         }
 
         // SAFETY: the CTX alloc ioctl wrote the result into the union, so the
@@ -233,9 +241,9 @@ impl Ctx {
     /// Mirror of the C-static `lg1xx_ctx_bo_list_apply` (`lg1xx_winsys.c:1287`):
     /// CREATE the shared bo-list once or UPDATE it on a later submit, firing the
     /// `BO_LIST` ioctl. The kernel UPDATE replaces the list in place, so the handle
-    /// stays and the port CREATEs once. The C drops the result on failure and
-    /// returns 0, the port does. The C diagnostics land with the log sink at P7.
-    /// The C mutates the plain `bo_list_handle` field through its borrowed ctx
+    /// stays and the port CREATEs once. The C drops the result on failure, prints
+    /// the `fprintf` diagnostic (`:1304`) through the log sink and returns 0, the
+    /// port does. The C mutates the plain `bo_list_handle` field through its borrowed ctx
     /// pointer. The port mutates the atomic through `&self` so the submit core can
     /// reach it through the shared `Arc<Ctx>`, and is `pub(crate)` for that reach.
     #[expect(
@@ -261,15 +269,20 @@ impl Ctx {
 
         // SAFETY: the request matches the gsgpu BO_LIST numbering and the argument
         // pointer is a live BoList the kernel reads, matching the lg1xx_ioctl
-        // contract.
-        let r = unsafe {
+        // contract. The C prints the `fprintf` diagnostic (`lg1xx_winsys.c:1304`)
+        // on the failure branch, so the port prints it through the log sink.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_BO_LIST,
                 core::ptr::from_mut(&mut bl).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: ctx BO_LIST({}) failed: {}\n",
+                if handle != 0 { "UPDATE" } else { "CREATE" },
+                crate::ioctl::strerror(errno),
+            ));
             return 0;
         }
         if handle == 0 {
@@ -424,6 +437,21 @@ fn build(device: &Arc<Device>, ctx_id: u32, skip_fixed_va: bool) -> std::io::Res
             GSGPU_VM_PAGE_READABLE | GSGPU_VM_PAGE_EXECUTABLE,
         )?
     };
+
+    // The C prints the ring layout on stderr (`lg1xx_winsys.c:1149`) through the
+    // log sink, the ctx id as `%d`, the two ring VAs as `0x%llx` and the
+    // skip_fixed_va suffix.
+    lg1xx_log::stderr(format_args!(
+        "[lg1xx] winsys ctx{} ring: gfx=0x{:x} dma=0x{:x}{}\n",
+        ctx_id,
+        ring_gfx_va,
+        ring_dma_va,
+        if skip_fixed_va {
+            " (dummy/first-fit)"
+        } else {
+            " (fixed)"
+        },
+    ));
 
     Ok(Ctx {
         device: Arc::clone(device),

@@ -12,8 +12,8 @@
 //! the `Vec` drop.
 //!
 //! The C `ws` (`:1711`) and `ib_va` (`:1722`) fields are written but never read
-//! in the C, the port keeps them for the struct mirror. The C diagnostics land
-//! with the log sink at P7.
+//! in the C, the port keeps them for the struct mirror. The C CS diagnostic
+//! prints through the log sink in `submit.rs` (unit 16f).
 
 use std::sync::Arc;
 

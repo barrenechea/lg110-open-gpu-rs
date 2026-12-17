@@ -16,8 +16,8 @@
 //! `bo_list_handle` through `&self` so the submit core can reach it through the
 //! `Arc<Ctx>` the command stream and the submit container both hold.
 //!
-//! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1979`) land with the log
-//! sink at P7 (`RUST_PORT.md` 6.5).
+//! The C diagnostic (the `fprintf` at `lg1xx_winsys.c:1979`) prints through the
+//! log sink on the failure branch (unit 16f, `RUST_PORT.md` 6.5).
 
 use core::ffi::c_void;
 use core::mem;
@@ -226,7 +226,8 @@ impl Submit {
 /// optional syncobj chunks (`:1957` to `:1970`), fills the CS union (`:1972` to
 /// `:1975`) and fires the CS ioctl (`:1977`). On success with a non-zero handle
 /// it records the triple on the device (`:1986` to `:1990`) and returns the
-/// handle (`:1999`). The C `fprintf` (`:1979`) lands with the log sink at P7.
+/// handle (`:1999`). The C `fprintf` (`:1979`) prints through the log sink on
+/// the failure branch.
 #[expect(
     clippy::too_many_arguments,
     reason = "the C signature carries nine parameters at lg1xx_winsys.c:1879 to :1883, the port folds num_bos into the bos slice"
@@ -234,6 +235,10 @@ impl Submit {
 #[expect(
     clippy::as_conversions,
     reason = "the kernel uapi CS stores the chunk pointers and the chunk array pointer as u64, and the IB copy length is a usize"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the C submit_core (lg1xx_winsys.c:1879) is long by faithfulness, building the bo-list, the IB and FENCE chunks and the syncobj chunks and firing the CS ioctl, and the port mirrors each step"
 )]
 pub(crate) fn submit_core(
     ctx: &Ctx,
@@ -378,7 +383,8 @@ pub(crate) fn submit_core(
     cs_arg.r#in.chunks = chunk_ptrs.as_ptr() as u64;
 
     // The C fires the CS ioctl at lg1xx_winsys.c:1977 and sets the handle to 0 on
-    // failure at :1980.
+    // failure at :1980, printing the `fprintf` diagnostic (:1979) through the log
+    // sink on the failure branch.
     // SAFETY: the request matches the gsgpu CS numbering and the argument pointer
     // is a live Cs the kernel reads and writes, matching the lg1xx_ioctl contract.
     let r = unsafe {
@@ -388,7 +394,11 @@ pub(crate) fn submit_core(
             core::ptr::from_mut(&mut cs_arg).cast::<c_void>(),
         )
     };
-    let handle_out = if r.is_err() {
+    let handle_out = if let Err(errno) = &r {
+        lg1xx_log::stderr(format_args!(
+            "lg1xx: CS failed: {}\n",
+            crate::ioctl::strerror(*errno)
+        ));
         0
     } else {
         // SAFETY: the CS ioctl wrote the result into the union, so the out arm

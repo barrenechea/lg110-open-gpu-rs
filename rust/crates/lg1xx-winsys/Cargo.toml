@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 lg1xx-knobs = { path = "../lg1xx-knobs" }
+lg1xx-log = { path = "../lg1xx-log" }
 lg1xx-uapi = { path = "../lg1xx-uapi" }
 rustix = { workspace = true }
 

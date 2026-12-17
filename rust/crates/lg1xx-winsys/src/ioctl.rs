@@ -85,6 +85,24 @@ fn should_retry(errno: Errno) -> bool {
     matches!(errno, Errno::INTR | Errno::AGAIN)
 }
 
+/// The C `strerror(errno)` description string for a winsys errno, the reason the
+/// failure diagnostics print (`lg1xx_winsys.c` calls `strerror(errno)` inside
+/// every failure `fprintf`). rustix's `Errno` has no method returning the bare
+/// `strerror` message, and its `Display` and `std::io::Error`'s `Display` both
+/// carry the C `strerror` message plus an ` (os error N)` suffix the C does not
+/// print, so the helper builds the message through
+/// `std::io::Error::from_raw_os_error` and strips the suffix to match the C
+/// output byte for byte.
+pub(crate) fn strerror(errno: Errno) -> String {
+    // std's Display appends " (os error N)" to the message and the C `strerror`
+    // does not, so the suffix is stripped to match the C output byte for byte.
+    let msg = std::io::Error::from_raw_os_error(errno.raw_os_error()).to_string();
+    match msg.rfind(" (os error ") {
+        Some(i) => msg[..i].to_string(),
+        None => msg,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +115,17 @@ mod tests {
         assert!(should_retry(Errno::AGAIN));
         assert!(!should_retry(Errno::NOTTY));
         assert!(!should_retry(Errno::INVAL));
+    }
+
+    /// Pins the strerror output against the C `strerror` for common errnos, the
+    /// bare message with no " (os error N)" suffix, which the C does not print.
+    /// Negative control: dropping the suffix strip leaves the " (os error N)"
+    /// suffix on the message and fails the assert.
+    #[test]
+    fn strerror_matches_the_c_bare_message() {
+        assert_eq!(strerror(Errno::NOENT), "No such file or directory");
+        assert_eq!(strerror(Errno::NOTTY), "Inappropriate ioctl for device");
+        assert_eq!(strerror(Errno::INVAL), "Invalid argument");
     }
 
     /// A call through `/dev/null`, which has no gsgpu ioctl, fails without

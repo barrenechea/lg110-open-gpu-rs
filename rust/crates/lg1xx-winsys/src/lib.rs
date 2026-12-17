@@ -49,7 +49,16 @@
 //! Unit 16d moves the winsys `env_knob_on` to the `lg1xx_knobs::read`
 //! production read, adds the `LG1XX_MAP_RETRY` env test and relaxes the pin
 //! test to a subset membership check as the table grows to the full matrix
-//! (`RUST_PORT.md` 6.5).
+//! (`RUST_PORT.md` 6.5). Unit 16f lands the log sink, the `lg1xx-log` crate the
+//! workspace `print_stdout` deny and this crate's `print_stderr` deny route all
+//! print output through, and moves the winsys `printf` and `fprintf` diagnostics
+//! onto it, the T-WAIT-TRACE timing through the new `wait_trace` module and the
+//! `LG1XX_VA_UNMAP_TRACE` unmap-failure trace, closing the P7 diagnostics
+//! deferral (`RUST_PORT.md` 6.5).
+
+// A workspace-wide `print_stderr` deny would break `xtask`, which prints build
+// output with `eprintln!`, so the deny is crate-level here.
+#![deny(clippy::print_stderr)]
 
 pub mod bo;
 pub mod cs;
@@ -59,6 +68,7 @@ pub mod fence;
 mod ioctl;
 pub mod submit;
 pub mod vamgr;
+mod wait_trace;
 
 #[cfg(test)]
 mod tests {

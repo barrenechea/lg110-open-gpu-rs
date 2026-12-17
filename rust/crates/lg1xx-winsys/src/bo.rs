@@ -26,8 +26,8 @@
 //! and move, shared with the C `lg1xx_fence_reference` (`:1419`) in `fence.rs`.
 //! The create-failure `fprintf` (`:577`),
 //! the map diagnostics (`:689`, `:711`, `:718`), the va-map diagnostics (`:748`)
-//! and the unmap-failure trace (`:786`) land with the log sink at P7
-//! (`RUST_PORT.md` 6.5).
+//! and the unmap-failure trace (`:786`) print through the log sink (unit 16f,
+//! `RUST_PORT.md` 6.5).
 
 use core::mem;
 
@@ -47,8 +47,9 @@ use rustix::io::Errno;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use crate::device::{Device, env_knob_on};
-use crate::fence::wait_deadline;
+use crate::fence::{now_ns, wait_deadline};
 use crate::ioctl::lg1xx_ioctl;
+use crate::wait_trace::{WAIT_IDLE_STAT, wait_trace, wait_trace_add};
 
 /// Mirror of the C `struct lg1xx_bo_info` (`lg1xx_winsys.h:192`): the creation
 /// info of a BO. `size` is the authoritative allocation size, the value
@@ -177,13 +178,21 @@ impl Bo {
 
         // SAFETY: the request matches the gsgpu GEM create numbering and the
         // argument pointer is a live `GemCreate` the kernel reads and writes,
-        // matching the `lg1xx_ioctl` contract.
-        unsafe {
+        // matching the `lg1xx_ioctl` contract. The C prints the `fprintf`
+        // diagnostic (`lg1xx_winsys.c:577`) on the failure branch, so the port
+        // prints it through the log sink before returning the error.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &device.fd,
                 DRM_IOCTL_GSGPU_GEM_CREATE,
                 core::ptr::from_mut(&mut create).cast::<core::ffi::c_void>(),
-            )?;
+            )
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: GEM_CREATE failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
+            return Err(errno.into());
         }
 
         // SAFETY: the GEM create ioctl wrote the handle into the union's `out`
@@ -309,7 +318,7 @@ impl Bo {
     /// C gates each attempt on the ioctl return (`r == 0`, `:677`). `lg1xx_ioctl`
     /// returns `Ok` only for a non-negative kernel return and `GEM_MMAP` returns 0
     /// on success, so the `Ok` arm is that gate. The C failure `fprintf` (`:689`)
-    /// lands with the log sink at P7.
+    /// prints through the log sink before the error return.
     ///
     /// # Errors
     ///
@@ -385,7 +394,19 @@ impl Bo {
         // INFALLIBLE: `map_retry_attempts` returns at least 1 (`lg1xx_knobs::retry_count`
         // clamps it), so the loop body runs at least once and every non-returning
         // path sets `last_err`.
-        Err(std::io::Error::from(last_err.unwrap_or(Errno::INTR)))
+        let errno = last_err.unwrap_or(Errno::INTR);
+        // The C prints the S4 self-check diagnostic on stderr (`lg1xx_winsys.c:689`)
+        // through the log sink, the attempt count and handle as `%d`/`%u`, the size
+        // as `0x%llx`, and the errno as `%d` with its `strerror` reason.
+        lg1xx_log::stderr(format_args!(
+            "lg1xx: S4 bo map FAILED after {} attempt(s): handle={} size=0x{:x} errno={} ({}); self-check: caller must not use this BO without a valid CPU mapping\n",
+            attempts,
+            self.handle,
+            self.size,
+            errno.raw_os_error(),
+            crate::ioctl::strerror(errno),
+        ));
+        Err(std::io::Error::from(errno))
     }
 
     /// Mirror of the C `lg1xx_bo_map_fresh` (`lg1xx_winsys.c:699`): map the BO
@@ -395,9 +416,9 @@ impl Bo {
     /// replaces that manual `munmap`. The C `if (!bo)` guard at `:705-706` is
     /// carried by the reference type, a reference is never null. The C gates on
     /// the ioctl return (`if (r)`, `:710`). `lg1xx_ioctl` returns `Ok` only for a
-    /// non-negative kernel return and `GEM_MMAP` returns 0 on success, so `?`
-    /// propagates the C failure. The C diagnostics (`:711`, `:718`) land with the
-    /// log sink at P7.
+    /// non-negative kernel return and `GEM_MMAP` returns 0 on success, so the
+    /// port propagates the C failure. The C diagnostics (`:711`, `:718`) print
+    /// through the log sink on their failure branches before the error returns.
     ///
     /// # Errors
     ///
@@ -411,13 +432,21 @@ impl Bo {
 
         // SAFETY: the request matches the gsgpu GEM_MMAP numbering and the
         // argument pointer is a live GemMmap the kernel reads and writes,
-        // matching the lg1xx_ioctl contract.
-        unsafe {
+        // matching the lg1xx_ioctl contract. The C prints the `fprintf`
+        // diagnostic (`lg1xx_winsys.c:711`) on the failure branch, so the port
+        // prints it through the log sink before returning the error.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_GEM_MMAP,
                 core::ptr::from_mut(&mut mm).cast::<core::ffi::c_void>(),
-            )?;
+            )
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: GEM_MMAP(fresh) failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
+            return Err(errno.into());
         }
 
         // SAFETY: the GEM_MMAP ioctl wrote the address into the union's out arm.
@@ -428,8 +457,10 @@ impl Bo {
         let len = usize::try_from(self.size).map_err(|_| std::io::Error::from(Errno::INVAL))?;
         // SAFETY: a null pointer lets the kernel pick the address, the descriptor
         // is the device fd and the offset is the GEM address the ioctl returned,
-        // matching the C mmap at :715.
-        let ptr = unsafe {
+        // matching the C mmap at :715. The C prints the `fprintf` diagnostic
+        // (`lg1xx_winsys.c:718`) on the failure branch, so the port prints it
+        // through the log sink before returning the error.
+        let ptr = match unsafe {
             mmap(
                 core::ptr::null_mut(),
                 len,
@@ -438,7 +469,16 @@ impl Bo {
                 &self.device.fd,
                 addr,
             )
-        }?;
+        } {
+            Ok(ptr) => ptr,
+            Err(errno) => {
+                lg1xx_log::stderr(format_args!(
+                    "lg1xx: mmap(fresh) failed: {}\n",
+                    crate::ioctl::strerror(errno)
+                ));
+                return Err(errno.into());
+            }
+        };
 
         Ok(CpuMap {
             ptr: ptr.cast::<u8>(),
@@ -459,9 +499,9 @@ impl Bo {
     /// the GPU virtual address space at `va_address` and record the VA on the
     /// BO. The C returns the VA on success and 0 on failure after an `fprintf`
     /// (`:748`). `lg1xx_ioctl` returns `Ok` only for a non-negative kernel
-    /// return and the kernel `gsgpu_gem_va_ioctl` returns 0 on success, so `?`
-    /// is the C `if (r)` gate (`:747`). The C failure `fprintf` lands with the
-    /// log sink at P7.
+    /// return and the kernel `gsgpu_gem_va_ioctl` returns 0 on success, so the
+    /// port matches the C `if (r)` gate (`:747`). The C failure `fprintf` prints
+    /// through the log sink on the failure branch before the error return.
     ///
     /// # Errors
     ///
@@ -488,13 +528,24 @@ impl Bo {
         // SAFETY: the request matches the gsgpu GEM_VA numbering and the
         // argument pointer is a live GemVa the kernel reads, matching the
         // lg1xx_ioctl contract.
-        unsafe {
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_GEM_VA,
                 core::ptr::from_mut(&mut va).cast::<core::ffi::c_void>(),
             )
-        }?;
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: GEM_VA(MAP) failed: {} (handle={} va=0x{:x} off=0x{:x} size=0x{:x} flags=0x{:x})\n",
+                crate::ioctl::strerror(errno),
+                self.handle,
+                va_address,
+                offset_in_bo,
+                map_size,
+                flags,
+            ));
+            return Err(errno.into());
+        }
 
         self.va = va_address;
         Ok(va_address)
@@ -504,12 +555,11 @@ impl Bo {
     /// from the GPU VA at `va_address`, return the interval to the VA manager
     /// under the knob, and clear the BO's VA when it matches. The C returns
     /// void and fires the `GEM_VA` unmap. Its only use of the result is a
-    /// byte-neutral failure trace gated by the knob at `:784`, which lands with
-    /// the log sink at P7, so the port discards the result. The C
-    /// `if (!va_address)` guard (`:766`) makes a zero address a no-op. The
-    /// T-VA-FREE path (`:797`) returns the VA interval to the `VaManager` when
-    /// `LG1XX_VA_FREE` is on. The unmap-failure trace lands with the log sink
-    /// at P7.
+    /// byte-neutral failure trace gated by the knob at `:784`, which prints
+    /// through the log sink on the failure branch when `LG1XX_VA_UNMAP_TRACE` is
+    /// on. The C `if (!va_address)` guard (`:766`) makes a zero address a no-op.
+    /// The T-VA-FREE path (`:797`) returns the VA interval to the `VaManager` when
+    /// `LG1XX_VA_FREE` is on.
     pub fn va_unmap(&mut self, va_address: u64) {
         if va_address == 0 {
             return;
@@ -527,18 +577,30 @@ impl Bo {
             map_size: self.size,
         };
 
-        // The C only reads the unmap result for a failure trace, so the port
-        // discards it.
         // SAFETY: the request matches the gsgpu GEM_VA numbering and the
         // argument pointer is a live GemVa the kernel reads, matching the
-        // lg1xx_ioctl contract.
-        let _ = unsafe {
+        // lg1xx_ioctl contract. The C reads the unmap result only for the
+        // knob-gated failure trace (`lg1xx_winsys.c:783` to `:789`), so the port
+        // matches the result and prints the trace through the log sink when
+        // `LG1XX_VA_UNMAP_TRACE` is on, the C `ut && ut[0] && strcmp(ut, "0") != 0`
+        // gate the table lists as `TruthyWhole` for this knob.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_GEM_VA,
                 core::ptr::from_mut(&mut va).cast::<core::ffi::c_void>(),
             )
-        };
+        } {
+            if env_knob_on("LG1XX_VA_UNMAP_TRACE") {
+                lg1xx_log::stderr(format_args!(
+                    "[lg1xx-reject] va-unmap-failed: {} (handle={} va=0x{:x} size=0x{:x})\n",
+                    crate::ioctl::strerror(errno),
+                    self.handle,
+                    va_address,
+                    self.size,
+                ));
+            }
+        }
 
         // T-VA-FREE (lg1xx_winsys.c:797): return the interval to the manager
         // when LG1XX_VA_FREE is on. The C discards the free result and the
@@ -561,13 +623,20 @@ impl Bo {
     /// zero timeout to three seconds from now through the shared `wait_deadline`
     /// (`:823`), fires the ioctl (`:825`), and returns `-errno` on failure
     /// (`:830`) or `out.status` on success (`:837`). The C `lg1xx_wait_trace`
-    /// timing (`:818`, `:827` to `:835`) lands with the log sink at P7.
+    /// timing (`:818`, `:827` to `:835`) lands here, timing each path through the
+    /// wait-trace module.
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_wrap,
         reason = "the C returns the u32 out status as int at lg1xx_winsys.c:837, the as cast mirrors it"
     )]
     pub fn wait_idle(&self, timeout_ns: u64) -> i32 {
+        // The trace gate and the start time are captured before the ioctl,
+        // matching the C, which reads the gate and captures the start time
+        // (lg1xx_winsys.c:818 to :819) before the ioctl (:825).
+        let trace = wait_trace();
+        let t0 = if trace { now_ns() } else { 0 };
+
         // SAFETY: GemWaitIdle is a union of zeroable integer fields, so the
         // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:817.
         let mut wait = unsafe { mem::zeroed::<GemWaitIdle>() };
@@ -576,21 +645,40 @@ impl Bo {
 
         // SAFETY: the request matches the gsgpu GEM_WAIT_IDLE numbering and the
         // argument pointer is a live GemWaitIdle the kernel reads and writes,
-        // matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        // matching the lg1xx_ioctl contract. The C times the failure and the
+        // success through the wait-trace (`lg1xx_winsys.c:826` to `:835`), so the
+        // port does.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_GEM_WAIT_IDLE,
                 core::ptr::from_mut(&mut wait).cast::<core::ffi::c_void>(),
             )
-        };
-        if let Err(errno) = r {
+        } {
+            if trace {
+                wait_trace_add(
+                    &WAIT_IDLE_STAT,
+                    "GEM_WAIT_IDLE",
+                    now_ns().wrapping_sub(t0),
+                    false,
+                );
+            }
             // The C returns -errno at lg1xx_winsys.c:830.
             return -errno.raw_os_error();
         }
         // SAFETY: the GEM_WAIT_IDLE ioctl wrote the result into the union, so
         // the out arm read is safe, matching the C read at lg1xx_winsys.c:837.
         let status = unsafe { wait.out.status };
+        // The C times the success as signalled when the status is zero
+        // (lg1xx_winsys.c:833 to :835).
+        if trace {
+            wait_trace_add(
+                &WAIT_IDLE_STAT,
+                "GEM_WAIT_IDLE",
+                now_ns().wrapping_sub(t0),
+                status == 0,
+            );
+        }
         status as i32
     }
 
@@ -682,7 +770,8 @@ impl Bo {
     /// check, returning -1. The C zeroes the prime handle (`:893`), sets the
     /// handle and the `DRM_CLOEXEC` flags (`:902` to `:903`), fires the ioctl
     /// (`:905`) and returns -1 on failure after an `fprintf` (`:907` to `:908`),
-    /// which lands with the log sink at P7, or `ph.fd` on success (`:911`).
+    /// which prints through the log sink on the failure branch, or `ph.fd` on
+    /// success (`:911`).
     pub fn export_fd(&self) -> i32 {
         // The C returns -1 before the ioctl when the handle is zero
         // (lg1xx_winsys.c:896-897).
@@ -698,14 +787,17 @@ impl Bo {
         // SAFETY: the request matches the core PRIME_HANDLE_TO_FD numbering and
         // the argument pointer is a live PrimeHandle the kernel reads and
         // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_PRIME_HANDLE_TO_FD,
                 core::ptr::from_mut(&mut ph).cast::<core::ffi::c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: PRIME_HANDLE_TO_FD failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             // The C returns -1 at lg1xx_winsys.c:908.
             return -1;
         }
@@ -722,8 +814,9 @@ impl Bo {
     /// refcnt 1 (`:927` to `:932`), the `Arc` strong count. The G5 backfill
     /// (`:938` to `:943`) queries the creation info and backfills the size when
     /// non-zero, best-effort. The S4 probe (`:950` to `:963`) maps a fresh
-    /// mapping under `LG1XX_IMPORT_MAP_CHK` and drops it, the C `fprintf`
-    /// diagnostics (`:955`, `:958`) land with the log sink at P7.
+    /// mapping under `LG1XX_IMPORT_MAP_CHK` and drops it, and the C `fprintf`
+    /// diagnostics (`:955`, `:958`) print through the log sink on the probe's
+    /// failure and success branches.
     ///
     /// # Errors
     ///
@@ -773,10 +866,25 @@ impl Bo {
 
         // S4 (lg1xx_winsys.c:950-963): opt-in self-verification. The C maps a
         // fresh probe and munmaps it. The port drops the owned CpuMap, whose
-        // Drop munmaps. The C fprintf diagnostics land with the log sink at P7.
+        // Drop munmaps. The C fprintf diagnostics (`:955`, `:958`) print through
+        // the log sink: the probe-failure line when `map_fresh` fails and the
+        // probe-OK line when it succeeds. `map_fresh` itself prints the
+        // GEM_MMAP/mmap failure diagnostics on its failure branches.
         if env_knob_on("LG1XX_IMPORT_MAP_CHK") {
-            if let Ok(probe) = bo.map_fresh() {
-                drop(probe);
+            match bo.map_fresh() {
+                Ok(probe) => {
+                    lg1xx_log::stderr(format_args!(
+                        "lg1xx: S4 imported BO handle={} CPU map probe OK\n",
+                        bo.handle,
+                    ));
+                    drop(probe);
+                }
+                Err(_) => {
+                    lg1xx_log::stderr(format_args!(
+                        "lg1xx: S4 imported BO handle={} has NO CPU mapping (GEM_MMAP/mmap failed)\n",
+                        bo.handle,
+                    ));
+                }
             }
         }
 

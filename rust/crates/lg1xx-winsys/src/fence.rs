@@ -19,8 +19,9 @@
 //! path computes from `LG1XX_READ_WAIT_MS`, beside the `now_ns` and
 //! `wait_deadline` helpers it shares.
 //!
-//! The C diagnostics (the `fprintf` at `lg1xx_winsys.c:1461`) and the
-//! T-WAIT-TRACE timing (`:1439` to `:1467`) land with the log sink at P7.
+//! The C diagnostic (the `fprintf` at `lg1xx_winsys.c:1461`) prints through the
+//! log sink and the T-WAIT-TRACE timing (`:1439` to `:1467`) lands here through
+//! the `wait_trace` module (unit 16f).
 
 use core::ffi::c_void;
 use core::mem;
@@ -37,6 +38,7 @@ use lg1xx_uapi::{
 use crate::ctx::Ctx;
 use crate::device::Device;
 use crate::ioctl::lg1xx_ioctl;
+use crate::wait_trace::{WAIT_CS_STAT, wait_trace, wait_trace_add};
 
 /// The default `WAIT_CS` deadline offset, the C `3000000000ull` at
 /// `lg1xx_winsys.c:1450`. A zero timeout means three seconds from now.
@@ -115,14 +117,23 @@ impl Fence {
     /// device fd (`:1456`) and returns `out.status == 0` (`:1469`). The C gates
     /// the failure on `if (r)` (`:1457`), `lg1xx_ioctl` returns `Err` exactly
     /// when the kernel returns negative and the gsgpu `WAIT_CS` returns 0 on
-    /// success, so `is_err` carries the C failure. The C diagnostics (`:1461`)
-    /// and the T-WAIT-TRACE timing (`:1439` to `:1467`) land with the log sink at
-    /// P7.
+    /// success, so the port carries the C failure. The C diagnostic (`:1461`)
+    /// prints through the log sink and the T-WAIT-TRACE timing (`:1439` to
+    /// `:1467`) lands here, timing each path through the wait-trace module.
     #[must_use]
     pub fn wait(&self, timeout_ns: u64) -> bool {
+        // The C reads the trace gate and captures the start time before the
+        // seq==0 short-circuit (lg1xx_winsys.c:1439 to :1440).
+        let trace = wait_trace();
+        let t0 = if trace { now_ns() } else { 0 };
+
         // The C short-circuits a seq==0 fence, already signalled, at
-        // lg1xx_winsys.c:1443, before building the WAIT_CS union.
+        // lg1xx_winsys.c:1443, before building the WAIT_CS union, and times the
+        // short-circuit as a signalled wait (:1444 to :1445).
         if self.seq == 0 {
+            if trace {
+                wait_trace_add(&WAIT_CS_STAT, "WAIT_CS", 0, true);
+            }
             return true;
         }
         // SAFETY: WaitCs is a union of zeroable integer fields, so the zeroed
@@ -137,20 +148,38 @@ impl Fence {
 
         // SAFETY: the request matches the gsgpu WAIT_CS numbering and the
         // argument pointer is a live WaitCs the kernel reads and writes, matching
-        // the lg1xx_ioctl contract.
-        let r = unsafe {
+        // the lg1xx_ioctl contract. The C times the failure and prints the
+        // `fprintf` diagnostic (`lg1xx_winsys.c:1457` to `:1462`), so the port
+        // times it and prints the diagnostic through the log sink.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_WAIT_CS,
                 core::ptr::from_mut(&mut arg).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            if trace {
+                wait_trace_add(&WAIT_CS_STAT, "WAIT_CS", now_ns().wrapping_sub(t0), false);
+            }
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: WAIT_CS failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return false;
         }
         // SAFETY: the WAIT_CS ioctl wrote the result into the union, so the out
         // arm read is safe, matching the C read at lg1xx_winsys.c:1469.
         let status = unsafe { arg.out.status };
+        // The C times the success as signalled when the status is zero
+        // (lg1xx_winsys.c:1465 to :1467).
+        if trace {
+            wait_trace_add(
+                &WAIT_CS_STAT,
+                "WAIT_CS",
+                now_ns().wrapping_sub(t0),
+                status == 0,
+            );
+        }
         status == 0
     }
 
@@ -174,7 +203,7 @@ impl Fence {
     /// and the owned `Arc<Device>` carry it. The fence is identified by the full
     /// `(ctx_id, ip_type, ip_instance, ring, seq_no)` tuple, not just seq, the
     /// C comment (`:1530` to `:1532`). The C `fprintf` diagnostic (`:1542`)
-    /// lands with the log sink at P7.
+    /// prints through the log sink on the failure branch.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -199,15 +228,20 @@ impl Fence {
         fh.r#in.what = GSGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD;
         // SAFETY: the request matches the gsgpu FENCE_TO_HANDLE numbering and
         // the argument pointer is a live FenceToHandle the kernel reads and
-        // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        // writes, matching the lg1xx_ioctl contract. The C prints the `fprintf`
+        // diagnostic (`lg1xx_winsys.c:1542`) on the failure branch, so the port
+        // prints it through the log sink.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
                 core::ptr::from_mut(&mut fh).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: FENCE_TO_HANDLE(GET_SYNC_FILE_FD) failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return -1;
         }
         // SAFETY: the FENCE_TO_HANDLE ioctl wrote the result into the union, so
@@ -223,7 +257,7 @@ impl Fence {
     /// `SYNCOBJ_IN` wait on it is a no-op (`:1641` to `:1644`). The C guards
     /// `!fence || !fence->ws` (`:1638`), the reference and the owned `Arc<Device>`
     /// carry it. The C casts the out handle to int (`:1660`). The C `fprintf`
-    /// diagnostic (`:1655`) lands with the log sink at P7.
+    /// diagnostic (`:1655`) prints through the log sink on the failure branch.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -248,15 +282,20 @@ impl Fence {
         fh.r#in.what = GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ;
         // SAFETY: the request matches the gsgpu FENCE_TO_HANDLE numbering and
         // the argument pointer is a live FenceToHandle the kernel reads and
-        // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        // writes, matching the lg1xx_ioctl contract. The C prints the `fprintf`
+        // diagnostic (`lg1xx_winsys.c:1655`) on the failure branch, so the port
+        // prints it through the log sink.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
                 core::ptr::from_mut(&mut fh).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: FENCE_TO_HANDLE(GET_SYNCOBJ) failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return -1;
         }
         // SAFETY: the FENCE_TO_HANDLE ioctl wrote the result into the union, so
@@ -274,7 +313,8 @@ impl Fence {
     /// `GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD` (`:1684` to `:1691`). The C guards
     /// `!fence || !fence->ws` (`:1670`), the reference and the owned
     /// `Arc<Device>` carry it. The C casts the out handle to int (`:1698`). The
-    /// C `fprintf` diagnostic (`:1693`) lands with the log sink at P7.
+    /// C `fprintf` diagnostic (`:1693`) prints through the log sink on the
+    /// failure branch.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -304,15 +344,20 @@ impl Fence {
         fh.r#in.what = GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD;
         // SAFETY: the request matches the gsgpu FENCE_TO_HANDLE numbering and
         // the argument pointer is a live FenceToHandle the kernel reads and
-        // writes, matching the lg1xx_ioctl contract.
-        let r = unsafe {
+        // writes, matching the lg1xx_ioctl contract. The C prints the `fprintf`
+        // diagnostic (`lg1xx_winsys.c:1693`) on the failure branch, so the port
+        // prints it through the log sink.
+        if let Err(errno) = unsafe {
             lg1xx_ioctl(
                 &self.device.fd,
                 DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
                 core::ptr::from_mut(&mut fh).cast::<c_void>(),
             )
-        };
-        if r.is_err() {
+        } {
+            lg1xx_log::stderr(format_args!(
+                "lg1xx: FENCE_TO_HANDLE(GET_SYNCOBJ_FD) failed: {}\n",
+                crate::ioctl::strerror(errno)
+            ));
             return -1;
         }
         // SAFETY: the FENCE_TO_HANDLE ioctl wrote the result into the union, so
@@ -360,9 +405,11 @@ pub fn lg1xx_fence_reference(dst: &mut Option<Arc<Fence>>, src: Option<Arc<Fence
 /// `CLOCK_MONOTONIC` nanosecond clock the zero-timeout `WAIT_CS` default at
 /// `lg1xx_winsys.c:1450` is computed from. The C `os_time_get_nano` reads
 /// `CLOCK_MONOTONIC`, the clock the kernel subtracts the deadline against
-/// (`gsgpu_gem.c:456`). The C `now_ns` is `static`, so this stays private. The
-/// Bo wait-idle path reaches the same clock through `wait_deadline`.
-fn now_ns() -> u64 {
+/// (`gsgpu_gem.c:456`). The C `now_ns` is `static`, but the Bo wait-idle T-WAIT-
+/// TRACE path (`lg1xx_winsys.c:819`) times its wait from the same clock, so this
+/// is `pub(crate)` for that reach. The Bo wait-idle deadline path reaches the
+/// same clock through `wait_deadline`.
+pub(crate) fn now_ns() -> u64 {
     let ts = clock_gettime(ClockId::Monotonic);
     // INFALLIBLE: CLOCK_MONOTONIC counts from boot and never goes negative, so
     // both i64 fields fit u64 and the try_from conversions never fail, the
