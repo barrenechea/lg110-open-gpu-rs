@@ -90,17 +90,20 @@ pub struct DeviceInfo {
     pub dev_info_valid: bool,
 }
 
-/// Reads an env knob per call and applies the winsys rule, the C `getenv`
-/// inside the create (`lg1xx_winsys.c:433`), unmap (`:798`) and import
-/// (`:951`) paths. The `var_os` read hands the rule the encoded bytes,
-/// matching the C `getenv`. The rule is the single owner
-/// `lg1xx_knobs::truthy_whole`, on when the value is set, non-empty and not
-/// exactly "0" (`lg1xx_winsys.c:434`, `:799`, `:952`), distinct from the
-/// driver's `lg1xx_env_truthy` (`lg1xx_state_map.c:47`) which tests the first
-/// character instead.
+/// Reads an env knob per call through the [`lg1xx_knobs`] table, the durable
+/// single-owner form: the env read and the parse rule both come from the table
+/// row the name indexes, not a hardcoded call. The C `getenv` inside the create
+/// (`lg1xx_winsys.c:433`), unmap (`:798`) and import (`:951`) paths apply the
+/// winsys rule (`:434`, `:799`, `:952`), on when the value is set, non-empty and
+/// not exactly "0", which the table lists as `TruthyWhole` for these three knobs,
+/// distinct from the driver's `lg1xx_env_truthy` (`lg1xx_state_map.c:47`) which
+/// tests the first character instead. A name the table does not list reads None
+/// and so off, and a rule that yields a non-`Bool` value also reads off, the
+/// match below taking only `KnobValue::Bool`. The pin test keeps the winsys reads
+/// a subset of the table.
 pub(crate) fn env_knob_on(name: &str) -> bool {
-    let env = std::env::var_os(name);
-    lg1xx_knobs::truthy_whole(env.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+    lg1xx_knobs::read(name)
+        .is_some_and(|value| matches!(value, lg1xx_knobs::KnobValue::Bool(on) if on))
 }
 
 /// Lock a mutex, recovering from poison. The C has no poison concept, so the
@@ -954,12 +957,15 @@ mod tests {
     /// the last.
     #[test]
     fn va_share_registry_find_or_create_and_release() {
+        // The registry keys on the fd number plus the fstat identity, and test
+        // fds are recycled, so a parallel /dev/null entry can match a reused
+        // fd. /dev/zero has its own identity and no other test opens it.
         let fd = rustix::fs::open(
-            "/dev/null",
+            "/dev/zero",
             rustix::fs::OFlags::RDONLY,
             rustix::fs::Mode::empty(),
         )
-        .expect("open /dev/null");
+        .expect("open /dev/zero");
         let e1 = va_share_acquire(&fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
             .expect("acquire");
         let e2 = va_share_acquire(&fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)

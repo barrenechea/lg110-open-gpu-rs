@@ -920,6 +920,10 @@ mod tests {
     /// would otherwise hand the wrong value to a parallel drop or unmap.
     static VA_FREE_KNOB: Mutex<()> = Mutex::new(());
 
+    /// Serializes the tests that drive `LG1XX_MAP_RETRY`, as above for
+    /// `LG1XX_VA_FREE`.
+    static MAP_RETRY_KNOB: Mutex<()> = Mutex::new(());
+
     /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
     /// so the device info falls back to the C defaults.
     fn null_device() -> Device {
@@ -1186,6 +1190,29 @@ mod tests {
 
         // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
         unsafe { std::env::remove_var("LG1XX_VA_FREE") };
+    }
+
+    /// `LG1XX_MAP_RETRY` overrides the map-retry count clamped to at least 1, the
+    /// C S4 map-retry self-check (`lg1xx_winsys.c:654`, `:668-672`). The unit
+    /// test behind the winsys read of this knob, which the subset pin couples by
+    /// name only. Negative control: dropping the `retry_count` `.max(1)` clamp
+    /// returns -3 on the negative arm and fails the one assert, and a wrong
+    /// default fails the unset arm's assert.
+    #[test]
+    fn map_retry_attempts_reads_the_env_count() {
+        let _knob = MAP_RETRY_KNOB.lock().expect("MAP_RETRY_KNOB not poisoned");
+        // SAFETY: edition 2024 makes set_var unsafe because setenv can
+        // reallocate the environ array while another thread reads it in var_os.
+        // The suite runs in parallel, so the race exists. It is test-only, a
+        // concurrent read may see a stale or absent entry, and it is accepted.
+        unsafe { std::env::set_var("LG1XX_MAP_RETRY", "5") };
+        assert_eq!(map_retry_attempts(), 5);
+        // SAFETY: as above, a negative clamps to 1.
+        unsafe { std::env::set_var("LG1XX_MAP_RETRY", "-3") };
+        assert_eq!(map_retry_attempts(), 1);
+        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
+        unsafe { std::env::remove_var("LG1XX_MAP_RETRY") };
+        assert_eq!(map_retry_attempts(), 3);
     }
 
     /// The Bo Drop runs the C `bo_destroy` release path (`lg1xx_winsys.c:598`).

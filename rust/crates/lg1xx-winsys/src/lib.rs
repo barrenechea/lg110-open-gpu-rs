@@ -46,6 +46,10 @@
 //! (`RUST_PORT.md` 6.4). Unit 16a migrates the env parsers to the lg1xx-knobs
 //! crate, the single owner of the env rules, and adds the pin test that couples
 //! the winsys env reads to the knobs table (`RUST_PORT.md` 6.5).
+//! Unit 16d moves the winsys `env_knob_on` to the `lg1xx_knobs::read`
+//! production read, adds the `LG1XX_MAP_RETRY` env test and relaxes the pin
+//! test to a subset membership check as the table grows to the full matrix
+//! (`RUST_PORT.md` 6.5).
 
 pub mod bo;
 pub mod cs;
@@ -60,17 +64,22 @@ pub mod vamgr;
 mod tests {
     use lg1xx_knobs::KNOBS;
 
-    /// The winsys env reads and the knobs table name the same knobs, so a winsys
-    /// read added, dropped or renamed without the table fails here, the pin the
-    /// shared-value rule asks for while the consumer migration is still ahead.
-    /// The scan walks every module source under `src/` with `read_dir`, so a new
-    /// module is scanned automatically with no list to keep in step, and reads the
+    /// The winsys env reads are a subset of the knobs table, so a winsys read
+    /// added or renamed to a name the table does not list fails here, the pin the
+    /// shared-value rule asks for while the consumer migration is still ahead. A
+    /// pure drop does not fail, the check is membership and a removed read leaves
+    /// the subset intact. The table now lists the compiler-nir knobs too, so the
+    /// winsys reads are a strict subset and the check is membership, not equality.
+    /// The scan walks the top-level module sources under `src/` with `read_dir`,
+    /// the winsys modules being flat, so a new top-level module is scanned
+    /// automatically with no list to keep in step, and reads the
     /// env knob names the winsys passes to `env_knob_on` and `var_os`, the two
-    /// forms the winsys reads env through. Negative control: renaming a table name
-    /// or adding a winsys read the table does not list makes the two lists differ
-    /// and fails the assert.
+    /// forms the winsys reads env through. Negative control: adding a winsys read
+    /// the table does not list (`env_knob_on("LG1XX_NEW_UNLISTED")`) makes the
+    /// membership check fail, and renaming a table row the winsys reads away from
+    /// the name the winsys passes fails the same check.
     #[test]
-    fn the_winsys_env_reads_match_the_knobs_table() {
+    fn the_winsys_env_reads_are_a_subset_of_the_knobs_table() {
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sources: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(&src_dir).expect("read the winsys src directory") {
@@ -102,8 +111,16 @@ mod tests {
         }
         read.sort_unstable();
         read.dedup();
-        let mut table: Vec<&str> = KNOBS.iter().map(|k| k.name).collect();
-        table.sort_unstable();
-        assert_eq!(read, table);
+        let table: Vec<&str> = KNOBS.iter().map(|k| k.name).collect();
+        assert!(
+            !read.is_empty(),
+            "the scan collected no winsys env reads, the scan forms changed"
+        );
+        for name in &read {
+            assert!(
+                table.contains(name),
+                "the winsys reads {name} but the knobs table does not list it"
+            );
+        }
     }
 }
