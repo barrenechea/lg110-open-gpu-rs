@@ -1,0 +1,18 @@
+[package]
+name = "lg1xx-capi"
+version = "0.1.0"
+description = "The LG110 C API: the narrow hand-written C surface the C Gallium frontend calls over the Rust crates, NAK style, opening with the winsys device surface"
+publish = false
+edition.workspace = true
+rust-version = "1.85"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+lg1xx-winsys = { path = "../lg1xx-winsys" }
+
+[lints]
+workspace = true

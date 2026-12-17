@@ -1,0 +1,103 @@
+/*
+ * Copyright 2026 Loongson LG110 (7A2000) open-source driver project
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * The narrow C API the C Gallium frontend calls over the Rust crates,
+ * hand-written NAK style (RUST_PORT.md 5.3 and 6.5). The Rust side lives in
+ * the lg1xx-capi crate. This header declares its surface. The frontend links
+ * the Rust static libraries and calls them only through this header, like
+ * nak.h.
+ *
+ * Unit 17 opens the crate with the winsys device surface: the device handle,
+ * the fd accessor, the device info query and the destroy, mirroring the C
+ * lg1xx_winsys_create, lg1xx_winsys_fd, lg1xx_winsys_get_device_info and
+ * lg1xx_winsys_destroy (lg1xx_winsys.c). The Rust winsys device is owned, so
+ * the two C fd accessors (lg1xx_winsys_fd and lg1xx_winsys_get_fd) collapse to
+ * one.
+ */
+
+#ifndef LG1XX_RS_H
+#define LG1XX_RS_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The winsys device, opaque to the C side. The lg1xx-capi crate owns the
+ * Rust Device behind the pointer. The C side never sees its layout. */
+typedef struct lg1xx_rs_device lg1xx_rs_device;
+
+/* Mirror of the C struct lg1xx_device_info (lg1xx_winsys.h:50): the GPU and
+ * device info read once at device creation. The field order and types follow
+ * the C, the uint32_t fields as uint32_t, the uint64_t fields as uint64_t and
+ * the two bool flags as bool, so the layout matches the Rust DeviceInfo the
+ * lg1xx-winsys crate returns. A layout check in the lg1xx-capi tests pins the
+ * two together, the shared-header check RUST_PORT.md and the code rules ask
+ * for. */
+struct lg1xx_device_info {
+   /* From LOONGGPU_INFO_DEV_INFO */
+   uint32_t device_id;
+   uint32_t family;
+   uint32_t num_shader_engines;
+   uint32_t num_shader_arrays_per_engine;
+   uint32_t gpu_counter_freq;      /* kHz */
+   uint32_t cu_active_number;
+   uint32_t enabled_rb_pipes_mask;
+   uint32_t num_rb_pipes;
+   uint32_t num_hw_gfx_contexts;
+   uint64_t virtual_address_offset;
+   uint64_t virtual_address_max;
+   uint64_t high_va_offset;        /* high-segment VA base (0x1_ region) */
+   uint64_t high_va_max;           /* high-segment VA ceiling */
+   uint32_t virtual_address_alignment;
+   uint32_t gart_page_size;
+   uint32_t wave_front_size;
+   uint32_t num_shader_visible_vgprs;
+   uint32_t num_cu_per_sh;
+   uint32_t num_tcc_blocks;
+
+   /* From LOONGGPU_INFO_HW_IP_INFO (gfx ring) */
+   uint32_t gfx_ib_start_alignment;
+   uint32_t gfx_ib_size_alignment;
+   uint32_t gfx_available_rings;
+
+   /* From LOONGGPU_INFO_VRAM_GTT */
+   uint64_t vram_size;
+   uint64_t vram_cpu_accessible_size;
+   uint64_t gtt_size;
+
+   bool accel_working;
+   bool dev_info_valid;
+};
+
+/* Create a device over the C ABI, mirroring the C lg1xx_winsys_create
+ * (lg1xx_winsys.c:396). Dups the caller fd, queries the device info and seeds
+ * the VA manager. Returns the device handle, or NULL when the dup or the VA
+ * manager seed fails, matching the C NULL return from the dup failure (:407)
+ * and the manager init failure (:452). */
+lg1xx_rs_device *lg1xx_rs_device_new(int fd);
+
+/* Return the device fd, mirroring the C lg1xx_winsys_fd (lg1xx_winsys.c:460).
+ * Returns -1 for a NULL handle, the C ws ? ws->fd : -1. The Rust device is
+ * owned, so this collapses the two C fd accessors into one. */
+int lg1xx_rs_device_fd(const lg1xx_rs_device *dev);
+
+/* Return the device info, mirroring the C lg1xx_winsys_get_device_info
+ * (lg1xx_winsys.c:497). The pointer is owned by the device and valid for its
+ * lifetime, the C returns &ws->info. */
+const struct lg1xx_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev);
+
+/* Destroy the device, mirroring the C lg1xx_winsys_destroy (lg1xx_winsys.c:466).
+ * A NULL handle is a no-op, the C if (!ws) return. Runs the Rust Device Drop:
+ * the wait-trace dump, the VA manager release and the fd close. */
+void lg1xx_rs_device_destroy(lg1xx_rs_device *dev);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LG1XX_RS_H */
