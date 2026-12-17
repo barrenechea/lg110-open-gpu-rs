@@ -20,6 +20,13 @@
  * the VA alloc and reserve, mirroring the C lg1xx_winsys_reserve_vmid,
  * lg1xx_winsys_unreserve_vmid, lg1xx_winsys_va_alloc and
  * lg1xx_winsys_va_reserve (lg1xx_winsys.c).
+ *
+ * Unit 19 opens the buffer object surface: the BO create, destroy, reference,
+ * from-handle and the handle, size, winsys and VA accessors, mirroring the C
+ * lg1xx_bo_create, lg1xx_bo_destroy, lg1xx_bo_reference, lg1xx_bo_from_handle,
+ * lg1xx_bo_handle, lg1xx_bo_size, lg1xx_bo_winsys and lg1xx_bo_va
+ * (lg1xx_winsys.c). The device is an Arc<Device> so a BO shares it, the C
+ * bo->ws pointer, and the BO refcount is the Arc strong count.
  */
 
 #ifndef LG1XX_RS_H
@@ -35,6 +42,11 @@ extern "C" {
 /* The winsys device, opaque to the C side. The lg1xx-capi crate owns the
  * Rust Device behind the pointer. The C side never sees its layout. */
 typedef struct lg1xx_rs_device lg1xx_rs_device;
+
+/* The winsys buffer object, opaque to the C side. The lg1xx-capi crate owns the
+ * Rust Bo behind the pointer, an Arc whose strong count is the C refcnt. The C
+ * side never sees its layout. */
+typedef struct lg1xx_rs_bo lg1xx_rs_bo;
 
 /* Mirror of the C struct lg1xx_device_info (lg1xx_winsys.h:50): the GPU and
  * device info read once at device creation. The field order and types follow
@@ -97,8 +109,10 @@ int lg1xx_rs_device_fd(const lg1xx_rs_device *dev);
 const struct lg1xx_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev);
 
 /* Destroy the device, mirroring the C lg1xx_winsys_destroy (lg1xx_winsys.c:466).
- * A NULL handle is a no-op, the C if (!ws) return. Runs the Rust Device Drop:
- * the wait-trace dump, the VA manager release and the fd close. */
+ * A NULL handle is a no-op, the C if (!ws) return. Releases the Arc reference
+ * the create stored, and at a zero strong count runs the Rust Device Drop: the
+ * wait-trace dump, the VA manager release and the fd close. A BO still holding
+ * the device keeps it alive until released. */
 void lg1xx_rs_device_destroy(lg1xx_rs_device *dev);
 
 /* Reserve a VMID for the device, mirroring the C lg1xx_winsys_reserve_vmid
@@ -124,6 +138,49 @@ uint64_t lg1xx_rs_device_va_alloc(const lg1xx_rs_device *dev, uint64_t size);
  * unaligned, out of bounds, overlapping or in the hole. */
 uint64_t lg1xx_rs_device_va_reserve(const lg1xx_rs_device *dev, uint64_t va,
                                     uint64_t size);
+
+/* Create a buffer object, mirroring the C lg1xx_bo_create (lg1xx_winsys.c:551).
+ * Fires the GEM create ioctl over the device fd. A zero alignment defaults to
+ * 16 KiB. Returns the BO handle, or NULL when the create fails, matching the C
+ * NULL return from the create failure (:579). */
+lg1xx_rs_bo *lg1xx_rs_bo_create(const lg1xx_rs_device *dev, uint64_t size,
+                                uint64_t alignment, uint64_t domains,
+                                uint64_t flags);
+
+/* Destroy a buffer object, mirroring the C lg1xx_bo_destroy
+ * (lg1xx_winsys.c:587). A NULL handle is a no-op, the C if (!bo) return.
+ * Releases the Arc reference, and at a zero strong count runs the Rust Bo Drop:
+ * the GPU VA unmap, the CPU munmap and the GEM close. */
+void lg1xx_rs_bo_destroy(lg1xx_rs_bo *bo);
+
+/* Move a BO reference into a slot, mirroring the C lg1xx_bo_reference
+ * (lg1xx_winsys.c:613). Returns early when the slot already holds src, the C
+ * old == src arm (:617), else stores src and releases the old, the C refcnt
+ * dance. */
+void lg1xx_rs_bo_reference(lg1xx_rs_bo **dst, lg1xx_rs_bo *src);
+
+/* Wrap an already-valid GEM handle as a buffer object, mirroring the C
+ * lg1xx_bo_from_handle (lg1xx_winsys.c:970). No GEM create, the size and VA
+ * start at zero and the BO starts unmapped. Returns the BO handle. */
+lg1xx_rs_bo *lg1xx_rs_bo_from_handle(const lg1xx_rs_device *dev,
+                                     uint32_t handle);
+
+/* Return a buffer object's GEM handle, mirroring the C lg1xx_bo_handle
+ * (lg1xx_winsys.c:630). */
+uint32_t lg1xx_rs_bo_handle(const lg1xx_rs_bo *bo);
+
+/* Return a buffer object's size in bytes, mirroring the C lg1xx_bo_size
+ * (lg1xx_winsys.c:636). */
+uint64_t lg1xx_rs_bo_size(const lg1xx_rs_bo *bo);
+
+/* Return the device a buffer object lives on, mirroring the C lg1xx_bo_winsys
+ * (lg1xx_winsys.c:642). The pointer refers to the device and is valid while the
+ * BO holds its shared reference. */
+const lg1xx_rs_device *lg1xx_rs_bo_winsys(const lg1xx_rs_bo *bo);
+
+/* Return a buffer object's GPU VA, mirroring the C lg1xx_bo_va
+ * (lg1xx_winsys.c:809). A NULL handle returns 0, the C NULL arm. */
+uint64_t lg1xx_rs_bo_va(const lg1xx_rs_bo *bo);
 
 #ifdef __cplusplus
 }

@@ -20,6 +20,14 @@
 //! `lg1xx_winsys_unreserve_vmid`, `lg1xx_winsys_va_alloc` and
 //! `lg1xx_winsys_va_reserve` (`lg1xx_winsys.c`).
 //!
+//! Unit 19 opens the buffer object surface: the BO create, destroy, reference,
+//! from-handle and the handle, size, winsys and VA accessors, mirroring the C
+//! `lg1xx_bo_create`, `lg1xx_bo_destroy`, `lg1xx_bo_reference`,
+//! `lg1xx_bo_from_handle`, `lg1xx_bo_handle`, `lg1xx_bo_size`,
+//! `lg1xx_bo_winsys` and `lg1xx_bo_va` (`lg1xx_winsys.c`). The device becomes an
+//! `Arc<Device>` so a BO shares it, the C `bo->ws` pointer, and the BO refcount
+//! is the `Arc` strong count.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -28,7 +36,9 @@
 use std::ffi::c_int;
 use std::os::fd::BorrowedFd;
 use std::ptr;
+use std::sync::Arc;
 
+use lg1xx_winsys::bo::{Bo, lg1xx_bo_reference};
 use lg1xx_winsys::device::{Device, DeviceInfo};
 
 /// Create a device over the C ABI, the entry the Gallium frontend calls at
@@ -39,6 +49,11 @@ use lg1xx_winsys::device::{Device, DeviceInfo};
 /// device handle the C side holds as an opaque `lg1xx_rs_device *`. On failure
 /// returns NULL, matching the C NULL return from the dup failure (`:407`) and
 /// the VA manager init failure (`:452`).
+///
+/// The device is an [`Arc<Device>`] so a BO can share it, the C `bo->ws` shared
+/// pointer (`lg1xx_winsys.c:561`), the [`Bo`] holding an `Arc<Device>`
+/// (`bo.rs:120`). The create hands the one reference to the handle with
+/// [`Arc::into_raw`], and [`lg1xx_rs_device_destroy`] releases it.
 ///
 /// # Safety
 ///
@@ -65,7 +80,7 @@ pub unsafe extern "C" fn lg1xx_rs_device_new(fd: c_int) -> *mut Device {
     // here.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     match Device::new(borrowed) {
-        Ok(device) => Box::into_raw(Box::new(device)),
+        Ok(device) => arc_into_raw_mut(Arc::new(device)),
         Err(_) => ptr::null_mut(),
     }
 }
@@ -116,24 +131,28 @@ pub unsafe extern "C" fn lg1xx_rs_device_info(dev: *const Device) -> *const Devi
 /// Destroy the device over the C ABI.
 ///
 /// Mirrors the C `lg1xx_winsys_destroy` (`lg1xx_winsys.c:466`). A NULL handle is
-/// a no-op, the C `if (!ws) return`. Reclaims the [`Device`] so its `Drop` runs,
-/// the wait-trace dump, the VA manager release and the fd close
-/// (`device.rs:585`), matching the C destroy body.
+/// a no-op, the C `if (!ws) return`. Releases the [`Arc<Device>`] reference the
+/// create stored, and at a zero strong count the [`Device`] `Drop` runs, the
+/// wait-trace dump, the VA manager release and the fd close (`device.rs:585`),
+/// matching the C destroy body. A BO still holding an `Arc<Device>` keeps the
+/// device alive until it is released, the Rust shared-ownership form of the C
+/// `bo->ws` pointer.
 ///
 /// # Safety
 ///
 /// `dev` must be NULL or a valid device handle returned by
 /// [`lg1xx_rs_device_new`] and not yet destroyed. The NULL arm returns without a
-/// reclaim. The non-NULL arm reclaims the Box the create allocated.
+/// reclaim. The non-NULL arm releases the Arc the create stored.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_destroy(dev: *mut Device) {
     if dev.is_null() {
         return;
     }
-    // SAFETY: dev is non-NULL per the check above and points to the Box the
-    // create allocated, so from_raw reclaims it and the drop runs the Device
-    // Drop, the wait-trace dump, the VA manager release and the fd close.
-    unsafe { drop(Box::from_raw(dev)) };
+    // SAFETY: dev is non-NULL per the check above and points to the Arc the
+    // create stored, so from_raw reclaims it and the drop runs the Device Drop
+    // when the strong count reaches zero, the wait-trace dump, the VA manager
+    // release and the fd close.
+    unsafe { drop(Arc::from_raw(dev)) };
 }
 
 /// Reserve a VMID for the device over the C ABI.
@@ -229,6 +248,235 @@ pub unsafe extern "C" fn lg1xx_rs_device_va_reserve(dev: *const Device, va: u64,
     // va_reserve call reserves the range through the VA manager, matching the C
     // lg1xx_winsys_va_reserve (lg1xx_winsys.c:1743).
     unsafe { (*dev).va_reserve(va, size) }
+}
+
+/// Clone the [`Arc`] behind a raw pointer the caller keeps, returning a new
+/// owned reference and leaving the pointer valid.
+///
+/// The C refcounts a BO with `refcnt` (`lg1xx_winsys.c:547`) and shares the
+/// device through the `bo->ws` pointer (`:561`). The Rust [`Bo`] carries the
+/// refcount as an [`Arc`] (`bo.rs:114`) and holds an `Arc<Device>` (`:120`), so
+/// cloning the Arc is the refcount increment and the device share.
+///
+/// # Safety
+///
+/// `ptr` must be a valid handle created by the matching [`Arc::into_raw`] and
+/// not yet released.
+unsafe fn arc_clone<T>(ptr: *mut T) -> Arc<T> {
+    // SAFETY: ptr is a valid Arc handle, from_raw reconstructs the Arc the
+    // create stored, clone adds a reference, and into_raw returns the original
+    // reference to the pointer so the caller's handle stays valid.
+    unsafe {
+        let held = Arc::from_raw(ptr);
+        let cloned = Arc::clone(&held);
+        let _ = Arc::into_raw(held);
+        cloned
+    }
+}
+
+/// Hand an [`Arc`] to the C side as a `*mut` handle.
+///
+/// [`Arc::into_raw`] hands back a `*const T`, the C API uses `*mut` handles and
+/// slots, so cast the pointer. The allocation it owns is mutable, and the
+/// destroy entry releases the handle with the matching [`Arc::from_raw`].
+fn arc_into_raw_mut<T>(arc: Arc<T>) -> *mut T {
+    Arc::into_raw(arc).cast_mut()
+}
+
+/// Create a buffer object over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_create` (`lg1xx_winsys.c:551`): fire the GEM create
+/// ioctl over the device fd and wrap the handle. The C defaults a zero alignment
+/// to 16 KiB (`:567`), which [`Bo::create`] carries. On failure returns NULL,
+/// matching the C NULL return from the create failure (`:579`), and the C
+/// `fprintf` diagnostic (`:577`) is printed by [`Bo::create`] through the log
+/// sink.
+///
+/// # Safety
+///
+/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
+/// not yet destroyed, the C assumes a valid `ws` and reads `ws->fd` with no
+/// NULL check (`:575`). The caller owns the returned handle and releases it with
+/// [`lg1xx_rs_bo_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_create(
+    dev: *const Device,
+    size: u64,
+    alignment: u64,
+    domains: u64,
+    flags: u64,
+) -> *mut Bo {
+    // SAFETY: dev is a valid device handle per the contract, arc_clone shares
+    // the device Arc, and Bo::create fires the GEM create ioctl.
+    match unsafe { Bo::create(arc_clone(dev.cast_mut()), size, alignment, domains, flags) } {
+        Ok(bo) => arc_into_raw_mut(bo),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Destroy a buffer object over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). A NULL handle is a
+/// no-op, the C `if (!bo) return` (`:591`). Releases the [`Arc`] reference the
+/// create stored, so at a zero strong count the [`Bo`] `Drop` runs, the GPU VA
+/// unmap, the CPU munmap and the GEM close (`bo.rs:985`), matching the C destroy
+/// body. The C `assert(bo->refcnt > 0)` (`:594`) is carried by the Arc.
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle returned by [`lg1xx_rs_bo_create`] or
+/// [`lg1xx_rs_bo_from_handle`] and not yet destroyed. The NULL arm returns
+/// without a reclaim. The non-NULL arm releases the Arc.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_destroy(bo: *mut Bo) {
+    if bo.is_null() {
+        return;
+    }
+    // SAFETY: bo is non-NULL per the check above and points to the Arc the
+    // create stored, so from_raw reclaims it and the drop runs the Bo Drop at a
+    // zero strong count, the GPU VA unmap, the CPU munmap and the GEM close.
+    unsafe { drop(Arc::from_raw(bo)) };
+}
+
+/// Move a BO reference into a slot over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_reference` (`lg1xx_winsys.c:613`): the C returns
+/// early when the slot already holds `src` (`:617`), increments `src`'s refcnt
+/// (`:621`), stores `src` (`:623`) and destroys the old (`:626`). The port
+/// returns early on the same pointer equality, clones `src`'s Arc for the slot,
+/// the refcount increment, and moves it in through [`lg1xx_bo_reference`], which
+/// drops the old, the destroy.
+///
+/// # Safety
+///
+/// `dst` must be a valid pointer to a slot holding NULL or a valid BO handle,
+/// and `src` must be NULL or a valid BO handle. The C assumes a valid `dst` and
+/// reads `*dst` with no NULL check (`:615`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_reference(dst: *mut *mut Bo, src: *mut Bo) {
+    // SAFETY: dst is a valid slot pointer per the contract, so the read is sound.
+    let old_ptr = unsafe { *dst };
+    // The C early-returns when the slot already holds src
+    // (lg1xx_winsys.c:617), no refcount change.
+    if old_ptr == src {
+        return;
+    }
+    let old: Option<Arc<Bo>> = if old_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: old_ptr is a valid BO handle, from_raw reclaims it.
+        let held = unsafe { Arc::from_raw(old_ptr) };
+        Some(held)
+    };
+    // The caller keeps src, so clone its Arc for the slot, the C refcnt
+    // increment at lg1xx_winsys.c:621.
+    let src_ref: Option<Arc<Bo>> = if src.is_null() {
+        None
+    } else {
+        // SAFETY: src is a valid BO handle, arc_clone shares it.
+        let shared = unsafe { arc_clone(src) };
+        Some(shared)
+    };
+    let mut slot = old;
+    lg1xx_bo_reference(&mut slot, src_ref);
+    // SAFETY: dst is a valid slot pointer, the write is sound.
+    unsafe {
+        *dst = match slot {
+            Some(arc) => arc_into_raw_mut(arc),
+            None => ptr::null_mut(),
+        };
+    }
+}
+
+/// Wrap an already-valid GEM handle as a buffer object over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_from_handle` (`lg1xx_winsys.c:970`): wrap a DRI2
+/// flink or shared handle as a BO without a GEM create, the C zeroing the size
+/// and the VA and setting the map to `MAP_FAILED` (`:978` to `:980`), which
+/// [`Bo::from_handle`] carries.
+///
+/// # Safety
+///
+/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
+/// not yet destroyed. The C stores `ws` at `:976` with no dereference, but the
+/// Rust [`Bo`] holds a non-null [`Arc<Device>`] (`bo.rs:120`) and `arc_clone`
+/// derefs the handle, so `dev` must be valid. `handle` must be an already-valid
+/// GEM handle. The caller owns the returned handle and releases it with
+/// [`lg1xx_rs_bo_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_from_handle(dev: *const Device, handle: u32) -> *mut Bo {
+    // SAFETY: dev is a valid device handle per the contract, arc_clone shares
+    // the device Arc, and Bo::from_handle wraps the handle without an ioctl.
+    arc_into_raw_mut(unsafe { Bo::from_handle(arc_clone(dev.cast_mut()), handle) })
+}
+
+/// Return a buffer object's GEM handle over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_handle` (`lg1xx_winsys.c:630`), which returns
+/// `bo->handle` with no NULL check.
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle returned by [`lg1xx_rs_bo_create`] or
+/// [`lg1xx_rs_bo_from_handle`] and not yet destroyed. The C reads `bo->handle`
+/// with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_handle(bo: *const Bo) -> u32 {
+    // SAFETY: bo is a valid BO handle per the contract, so the deref is valid.
+    unsafe { (*bo).handle() }
+}
+
+/// Return a buffer object's size over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_size` (`lg1xx_winsys.c:636`), which returns
+/// `bo->size` with no NULL check.
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle and not yet destroyed. The C reads `bo->size`
+/// with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_size(bo: *const Bo) -> u64 {
+    // SAFETY: bo is a valid BO handle per the contract, so the deref is valid.
+    unsafe { (*bo).size() }
+}
+
+/// Return the device a buffer object lives on over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_winsys` (`lg1xx_winsys.c:642`), which returns
+/// `bo->ws` with no NULL check. The returned pointer refers to the device and
+/// stays valid while the [`Bo`] holds its shared reference. The C returns a
+/// mutable `struct lg1xx_winsys *`, the port returns a `const` handle consistent
+/// with the device accessor convention, sound because the [`Bo`] reaches the
+/// device through a shared reference.
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle and not yet destroyed. The C reads `bo->ws`
+/// with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_winsys(bo: *const Bo) -> *const Device {
+    // SAFETY: bo is a valid BO handle per the contract, so the deref is valid.
+    // The winsys() read borrows the device, matching the C bo->ws read.
+    ptr::from_ref(unsafe { (*bo).winsys() })
+}
+
+/// Return a buffer object's GPU VA over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_va` (`lg1xx_winsys.c:809`), which returns
+/// `bo ? bo->va : 0`. A NULL handle returns 0, the C NULL arm.
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The NULL arm
+/// returns 0 without a deref. The non-NULL arm reads the VA through [`Bo::va`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_va(bo: *const Bo) -> u64 {
+    if bo.is_null() {
+        return 0;
+    }
+    // SAFETY: bo is non-NULL per the check above, so the deref is valid.
+    unsafe { (*bo).va() }
 }
 
 #[cfg(test)]
@@ -453,7 +701,7 @@ mod tests {
     /// `lg1xx_winsys_fd` NULL arm and the `lg1xx_winsys_destroy` NULL guard.
     ///
     /// Negative control: dropping the `is_null()` guard in the fd accessor
-    /// derefs NULL and fails, and dropping it in the destroy reclaims a NULL Box
+    /// derefs NULL and fails, and dropping it in the destroy reclaims a null Arc
     /// and fails.
     #[test]
     fn null_handle_reads_fd_as_minus_one_and_destroys_as_a_no_op() {
@@ -573,5 +821,184 @@ mod tests {
         unsafe { lg1xx_rs_device_unreserve_vmid(dev) };
         // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
         unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A BO wrapped from a GEM handle over `/dev/null` returns a non-NULL
+    /// handle whose accessors read it back, the C `lg1xx_bo_from_handle` wrap
+    /// (`lg1xx_winsys.c:970`): the C stores the handle (`:977`) and zeroes the
+    /// size and the VA (`:978`, `:980`), which [`Bo::from_handle`] carries. The
+    /// accessors mirror the C `lg1xx_bo_handle` (`:630`), `lg1xx_bo_size`
+    /// (`:636`), `lg1xx_bo_winsys` (`:642`) and `lg1xx_bo_va` (`:809`). The
+    /// winsys accessor returns the device the BO lives on, the C `bo->ws` read,
+    /// and it equals the device handle the BO was wrapped over.
+    ///
+    /// Negative control: returning `null_mut()` from the from-handle entry fails
+    /// the non-NULL assert, and `Bo::from_handle` storing a wrong handle fails
+    /// the handle assert.
+    #[test]
+    fn bo_from_handle_returns_a_handle_and_the_accessors_read_the_bo() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the from-handle wrap stores the
+        // GEM handle without an ioctl, returning a BO handle.
+        let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
+        assert!(!bo.is_null(), "the from-handle wrap succeeds");
+        // SAFETY: bo is the non-NULL handle the wrap returned.
+        let handle = unsafe { lg1xx_rs_bo_handle(bo) };
+        assert_eq!(handle, 0x1234, "the handle accessor reads the GEM handle");
+        // SAFETY: bo is the non-NULL handle the wrap returned.
+        let size = unsafe { lg1xx_rs_bo_size(bo) };
+        assert_eq!(size, 0, "the from-handle BO carries a zero size");
+        // SAFETY: bo is the non-NULL handle the wrap returned.
+        let va = unsafe { lg1xx_rs_bo_va(bo) };
+        assert_eq!(va, 0, "the from-handle BO carries a zero VA");
+        // SAFETY: bo is the non-NULL handle the wrap returned, the winsys
+        // accessor borrows the device the BO lives on.
+        let winsys = unsafe { lg1xx_rs_bo_winsys(bo) };
+        assert_eq!(
+            winsys.cast_mut(),
+            dev,
+            "the winsys accessor reads the device handle"
+        );
+        // SAFETY: bo is the non-NULL handle the wrap returned, release it.
+        unsafe { lg1xx_rs_bo_destroy(bo) };
+        // SAFETY: dev is the non-NULL handle the create returned, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A BO created over `/dev/null` returns NULL, the C `lg1xx_bo_create`
+    /// `GEM_CREATE` ioctl failure path (`lg1xx_winsys.c:575` to `:579`): the C
+    /// fires the GEM create ioctl over `ws->fd` (`:575`), prints the diagnostic
+    /// on failure (`:577`) and returns NULL (`:579`). `/dev/null` serves no
+    /// gsgpu ioctl, so the create fails and the entry returns NULL. The C
+    /// `fprintf` diagnostic is printed by [`Bo::create`] through the log sink.
+    ///
+    /// Negative control: returning a non-NULL handle from the `Err` arm of the
+    /// create fails the null assert.
+    #[test]
+    fn bo_create_over_dev_null_returns_null() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the GEM create ioctl over
+        // /dev/null fails, so the entry returns NULL like the C.
+        let bo = unsafe { lg1xx_rs_bo_create(dev, 4096, 0, 0, 0) };
+        assert!(
+            bo.is_null(),
+            "the GEM create over /dev/null fails and returns NULL"
+        );
+        // SAFETY: dev is the non-NULL handle, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A BO reference move stores the src into the slot and releases the old,
+    /// the C `lg1xx_bo_reference` (`lg1xx_winsys.c:613`): the C increments the
+    /// src refcnt (`:621`), stores it into the slot (`:623`) and destroys the
+    /// old (`:626`). The port clones the src Arc for the slot, the refcount
+    /// increment, and moves it in through [`lg1xx_bo_reference`], which drops
+    /// the old. After the move the slot holds the src, so the slot pointer
+    /// equals the src handle.
+    ///
+    /// Negative control: storing the old instead of the src in the slot fails
+    /// the equal assert.
+    #[test]
+    fn bo_reference_stores_the_src_into_the_slot() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
+        let a = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1111) };
+        // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
+        let b = unsafe { lg1xx_rs_bo_from_handle(dev, 0x2222) };
+        assert!(
+            !a.is_null() && !b.is_null(),
+            "the from-handle wraps succeed"
+        );
+        let mut slot: *mut Bo = a;
+        // SAFETY: a and b are the non-NULL handles, the slot starts at a, the
+        // reference move stores b into the slot and releases a.
+        unsafe { lg1xx_rs_bo_reference(&raw mut slot, b) };
+        assert_eq!(slot, b, "the reference move stores the src into the slot");
+        // SAFETY: slot is the non-NULL handle over the BO, release it.
+        unsafe { lg1xx_rs_bo_destroy(slot) };
+        // SAFETY: b is the non-NULL handle over the same BO, release it.
+        unsafe { lg1xx_rs_bo_destroy(b) };
+        // SAFETY: dev is the non-NULL handle the create returned, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A NULL src moves NULL into the slot and drops the old, and a NULL slot
+    /// takes a non-NULL src, the C `lg1xx_bo_reference` NULL arms
+    /// (`lg1xx_winsys.c:613`): the C skips the refcnt increment on a NULL src
+    /// (`:620`), stores NULL into the slot (`:623`) and destroys the old
+    /// (`:625` to `:626`), and stores a non-NULL src into a NULL slot with no
+    /// old destroy. The port mirrors both arms through the `Option` guards of
+    /// the reference entry.
+    ///
+    /// Negative control: dropping the `src.is_null()` guard clones a null Arc,
+    /// which derefs NULL and fails, and dropping the `old_ptr.is_null()` guard
+    /// reclaims a null old Arc and fails the second.
+    #[test]
+    fn bo_reference_null_arms_match_the_c() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
+        let a = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1111) };
+        // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
+        let b = unsafe { lg1xx_rs_bo_from_handle(dev, 0x2222) };
+        assert!(
+            !a.is_null() && !b.is_null(),
+            "the from-handle wraps succeed"
+        );
+        let mut slot: *mut Bo = a;
+        // SAFETY: a is the non-NULL handle over the BO, src is NULL, the move
+        // stores NULL into the slot and drops the old.
+        unsafe { lg1xx_rs_bo_reference(&raw mut slot, ptr::null_mut()) };
+        assert!(slot.is_null(), "a NULL src moves NULL into the slot");
+        let mut empty: *mut Bo = ptr::null_mut();
+        // SAFETY: the slot is NULL, src is the non-NULL handle over the BO, the
+        // move stores the src into the slot with no old destroy.
+        unsafe { lg1xx_rs_bo_reference(&raw mut empty, b) };
+        assert_eq!(empty, b, "a NULL slot takes the non-NULL src");
+        // SAFETY: empty is the non-NULL handle over the BO clone, release it.
+        unsafe { lg1xx_rs_bo_destroy(empty) };
+        // SAFETY: b is the non-NULL handle over the same BO, release it.
+        unsafe { lg1xx_rs_bo_destroy(b) };
+        // SAFETY: dev is the non-NULL handle the create returned, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A NULL BO handle reads the VA as 0 and destroys as a no-op, the C
+    /// `lg1xx_bo_va` NULL arm (`return bo ? bo->va : 0`, `lg1xx_winsys.c:811`)
+    /// and the `lg1xx_bo_destroy` NULL guard (`if (!bo) return`, `:591`).
+    ///
+    /// Negative control: dropping the `is_null()` guard in the VA accessor
+    /// derefs NULL and fails, and dropping it in the destroy reclaims a null Arc
+    /// and fails.
+    #[test]
+    fn null_bo_reads_va_as_zero_and_destroys_as_a_no_op() {
+        // SAFETY: NULL is a valid handle argument, the VA accessor returns 0.
+        let va = unsafe { lg1xx_rs_bo_va(ptr::null()) };
+        assert_eq!(va, 0, "a NULL handle reads the VA as 0");
+        // SAFETY: NULL is a valid handle argument, the destroy is a no-op.
+        unsafe { lg1xx_rs_bo_destroy(ptr::null_mut()) };
     }
 }
