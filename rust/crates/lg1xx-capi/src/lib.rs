@@ -15,6 +15,11 @@
 //! so the two C fd accessors (`lg1xx_winsys_fd` and `lg1xx_winsys_get_fd`)
 //! collapse to one.
 //!
+//! Unit 18 adds the device VA and VM surface: the VMID reserve and release and
+//! the VA alloc and reserve, mirroring the C `lg1xx_winsys_reserve_vmid`,
+//! `lg1xx_winsys_unreserve_vmid`, `lg1xx_winsys_va_alloc` and
+//! `lg1xx_winsys_va_reserve` (`lg1xx_winsys.c`).
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -129,6 +134,101 @@ pub unsafe extern "C" fn lg1xx_rs_device_destroy(dev: *mut Device) {
     // create allocated, so from_raw reclaims it and the drop runs the Device
     // Drop, the wait-trace dump, the VA manager release and the fd close.
     unsafe { drop(Box::from_raw(dev)) };
+}
+
+/// Reserve a VMID for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_winsys_reserve_vmid` (`lg1xx_winsys.c:503`), which
+/// fires the VM `RESERVE_VMID` ioctl over the device fd and returns its return,
+/// 0 on success and the `ioctl` failure return on failure (`:511` to `:517`).
+/// The port maps the [`Device::reserve_vmid`] `Ok` to 0 and the `Err` to -1,
+/// the C failure return, matching the caller's non-zero check
+/// (`lg1xx_context.c:7381`).
+///
+/// # Safety
+///
+/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
+/// not yet destroyed, the C assumes a valid `ws` and reads `ws->fd` with no
+/// NULL check. The [`Device::reserve_vmid`] call fires the VM ioctl over the
+/// device fd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_reserve_vmid(dev: *const Device) -> c_int {
+    // SAFETY: the caller guarantees dev is a valid device, so the deref is
+    // valid. reserve_vmid fires the VM ioctl over the device fd, matching the
+    // C lg1xx_winsys_reserve_vmid (lg1xx_winsys.c:503).
+    match unsafe { (*dev).reserve_vmid() } {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// Return a reserved VMID for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_winsys_unreserve_vmid` (`lg1xx_winsys.c:521`), which
+/// fires the VM `UNRESERVE_VMID` ioctl over the device fd and returns void, the
+/// §55 leak fix that does not depend on fd-close timing (`:528`). The port
+/// mirrors the [`Device::unreserve_vmid`] void return.
+///
+/// # Safety
+///
+/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
+/// not yet destroyed, the C assumes a valid `ws` and reads `ws->fd` with no
+/// NULL check. The [`Device::unreserve_vmid`] call fires the VM ioctl over the
+/// device fd.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_unreserve_vmid(dev: *const Device) {
+    // SAFETY: the caller guarantees dev is a valid device, so the deref is
+    // valid. unreserve_vmid fires the VM ioctl over the device fd, matching the
+    // C lg1xx_winsys_unreserve_vmid (lg1xx_winsys.c:521).
+    unsafe { (*dev).unreserve_vmid() };
+}
+
+/// Allocate a GPU virtual address for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_winsys_va_alloc` (`lg1xx_winsys.c:1731`), which guards
+/// `!ws || !ws->vamgr` and returns 0 (`:1736` to `:1737`), else allocates an
+/// aligned range from the interval VA manager. A NULL handle returns 0, the C
+/// `!ws` arm. The Rust device is owned and always carries a VA manager, so the
+/// `!ws->vamgr` arm collapses.
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns 0 without a deref. The non-NULL
+/// arm calls [`Device::va_alloc`], which allocates from the VA manager.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_va_alloc(dev: *const Device, size: u64) -> u64 {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: dev is non-NULL per the check above, so the deref is valid. The
+    // va_alloc call allocates from the VA manager, matching the C
+    // lg1xx_winsys_va_alloc (lg1xx_winsys.c:1731).
+    unsafe { (*dev).va_alloc(size) }
+}
+
+/// Reserve a fixed GPU virtual address range for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_winsys_va_reserve` (`lg1xx_winsys.c:1743`), which guards
+/// `!ws || !ws->vamgr` and returns 0 (`:1745` to `:1746`), else reserves the
+/// fixed range through the interval VA manager. A NULL handle returns 0, the C
+/// `!ws` arm. The Rust device is owned and always carries a VA manager, so the
+/// `!ws->vamgr` arm collapses.
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns 0 without a deref. The non-NULL
+/// arm calls [`Device::va_reserve`], which reserves the range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_va_reserve(dev: *const Device, va: u64, size: u64) -> u64 {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: dev is non-NULL per the check above, so the deref is valid. The
+    // va_reserve call reserves the range through the VA manager, matching the C
+    // lg1xx_winsys_va_reserve (lg1xx_winsys.c:1743).
+    unsafe { (*dev).va_reserve(va, size) }
 }
 
 #[cfg(test)]
@@ -362,5 +462,116 @@ mod tests {
         assert_eq!(fd, -1, "a NULL handle reads fd -1");
         // SAFETY: NULL is a valid handle argument, the destroy is a no-op.
         unsafe { lg1xx_rs_device_destroy(ptr::null_mut()) };
+    }
+
+    /// A NULL handle makes the VA allocator and reserver return 0, the C `!ws`
+    /// arm of `lg1xx_winsys_va_alloc` (`lg1xx_winsys.c:1736`) and
+    /// `lg1xx_winsys_va_reserve` (`:1745`).
+    ///
+    /// Negative control: dropping the `is_null()` guard in either function
+    /// derefs NULL and fails, so the test fails without the fix.
+    #[test]
+    fn null_handle_va_alloc_and_va_reserve_return_zero() {
+        // SAFETY: NULL is a valid handle argument, the VA allocator returns 0.
+        let alloc = unsafe { lg1xx_rs_device_va_alloc(ptr::null(), 4096) };
+        assert_eq!(alloc, 0);
+        // SAFETY: NULL is a valid handle argument, the VA reserver returns 0.
+        let reserve = unsafe { lg1xx_rs_device_va_reserve(ptr::null(), 0x1_0000_0000, 4096) };
+        assert_eq!(reserve, 0);
+    }
+
+    /// A device created over `/dev/null` allocates GPU VAs through the VA
+    /// manager, the C `lg1xx_winsys_va_alloc` interval allocation
+    /// (`lg1xx_winsys.c:1731`). The create seeds the VA manager with the
+    /// fallback high window starting at the `0x1_` base, so the first
+    /// allocation carves the window base and a second one carves the next
+    /// aligned range, showing the manager advances, without the kernel.
+    ///
+    /// Negative control: returning 0 or any other VA instead of the carved
+    /// bases fails the equal asserts.
+    #[test]
+    fn va_alloc_over_dev_null_returns_a_va() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle the create returned.
+        let va = unsafe { lg1xx_rs_device_va_alloc(dev, 4096) };
+        assert_eq!(
+            va, 0x1_0000_0000,
+            "the VA allocation returns the high-window base"
+        );
+        // SAFETY: dev is the non-NULL handle the create returned.
+        let va2 = unsafe { lg1xx_rs_device_va_alloc(dev, 4096) };
+        assert_eq!(
+            va2, 0x1_0000_4000,
+            "the second allocation carves the next aligned range"
+        );
+        // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A device created over `/dev/null` reserves fixed VA ranges through the
+    /// VA manager, the C `lg1xx_winsys_va_reserve` fixed reservation
+    /// (`lg1xx_winsys.c:1743`). The create seeds the VA manager with the
+    /// fallback high window starting at the `0x1_` base, so a 16 KiB aligned
+    /// fixed range at that base reserves and returns the base, and the next
+    /// aligned range reserves in turn, showing the manager advances.
+    ///
+    /// Negative control: returning 0 instead of the reserved va fails the
+    /// equal asserts.
+    #[test]
+    fn va_reserve_over_dev_null_returns_the_fixed_va() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle the create returned.
+        let va = unsafe { lg1xx_rs_device_va_reserve(dev, 0x1_0000_0000, 4096) };
+        assert_eq!(va, 0x1_0000_0000, "the reserve returns the fixed va");
+        // SAFETY: dev is the non-NULL handle the create returned.
+        let va2 = unsafe { lg1xx_rs_device_va_reserve(dev, 0x1_0000_4000, 4096) };
+        assert_eq!(
+            va2, 0x1_0000_4000,
+            "the second reserve carves the next aligned range"
+        );
+        // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A device created over `/dev/null` reserves and releases a VMID through
+    /// the VM ioctl, which `/dev/null` does not serve, so the ioctl fails with
+    /// `ENOTTY`. The reserve entry returns -1, the C `lg1xx_winsys_reserve_vmid`
+    /// ioctl failure return (`lg1xx_winsys.c:503` to `:517`), and the release
+    /// entry returns void, the C `lg1xx_winsys_unreserve_vmid` (`:521`).
+    ///
+    /// Negative control: returning 0 on the `Err` arm of the reserve fails the
+    /// -1 assert. The release entry is void, so its check is that it runs
+    /// without a panic over the failed ioctl.
+    #[test]
+    fn reserve_and_unreserve_vmid_over_dev_null() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle the create returned.
+        let r = unsafe { lg1xx_rs_device_reserve_vmid(dev) };
+        assert_eq!(
+            r, -1,
+            "the VM ioctl over /dev/null fails and the entry returns -1"
+        );
+        // SAFETY: dev is the non-NULL handle the create returned.
+        unsafe { lg1xx_rs_device_unreserve_vmid(dev) };
+        // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
     }
 }

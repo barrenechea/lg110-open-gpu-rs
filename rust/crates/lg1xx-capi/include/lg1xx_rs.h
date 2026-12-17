@@ -15,6 +15,11 @@
  * lg1xx_winsys_destroy (lg1xx_winsys.c). The Rust winsys device is owned, so
  * the two C fd accessors (lg1xx_winsys_fd and lg1xx_winsys_get_fd) collapse to
  * one.
+ *
+ * Unit 18 adds the device VA and VM surface: the VMID reserve and release and
+ * the VA alloc and reserve, mirroring the C lg1xx_winsys_reserve_vmid,
+ * lg1xx_winsys_unreserve_vmid, lg1xx_winsys_va_alloc and
+ * lg1xx_winsys_va_reserve (lg1xx_winsys.c).
  */
 
 #ifndef LG1XX_RS_H
@@ -95,6 +100,30 @@ const struct lg1xx_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev)
  * A NULL handle is a no-op, the C if (!ws) return. Runs the Rust Device Drop:
  * the wait-trace dump, the VA manager release and the fd close. */
 void lg1xx_rs_device_destroy(lg1xx_rs_device *dev);
+
+/* Reserve a VMID for the device, mirroring the C lg1xx_winsys_reserve_vmid
+ * (lg1xx_winsys.c:503). Fires the VM RESERVE_VMID ioctl over the device fd.
+ * Returns 0 on success and -1 on failure, the C ioctl failure return. */
+int lg1xx_rs_device_reserve_vmid(const lg1xx_rs_device *dev);
+
+/* Return a reserved VMID for the device, mirroring the C
+ * lg1xx_winsys_unreserve_vmid (lg1xx_winsys.c:521). Fires the VM
+ * UNRESERVE_VMID ioctl, the VMID leak fix that does not depend on fd-close
+ * timing. */
+void lg1xx_rs_device_unreserve_vmid(const lg1xx_rs_device *dev);
+
+/* Allocate a GPU virtual address for the device, mirroring the C
+ * lg1xx_winsys_va_alloc (lg1xx_winsys.c:1731). A NULL handle returns 0, the C
+ * !ws arm. Allocates an aligned range from the interval VA manager, returning
+ * 0 when the window is exhausted. */
+uint64_t lg1xx_rs_device_va_alloc(const lg1xx_rs_device *dev, uint64_t size);
+
+/* Reserve a fixed GPU virtual address range for the device, mirroring the C
+ * lg1xx_winsys_va_reserve (lg1xx_winsys.c:1743). A NULL handle returns 0, the C
+ * !ws arm. Reserves the fixed range, returning va on success and 0 when it is
+ * unaligned, out of bounds, overlapping or in the hole. */
+uint64_t lg1xx_rs_device_va_reserve(const lg1xx_rs_device *dev, uint64_t va,
+                                    uint64_t size);
 
 #ifdef __cplusplus
 }
