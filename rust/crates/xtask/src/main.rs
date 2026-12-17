@@ -6,6 +6,7 @@ mod ci;
 mod detile_difftest;
 mod difftest;
 mod gen_isa;
+mod gen_knobs;
 mod gen_nir;
 mod header_scan;
 mod parity;
@@ -116,11 +117,15 @@ fn main() -> ExitCode {
         Some("uapi-layout") => uapi_layout::run(&paths),
         Some("uapi-facts") => uapi_layout::print_facts(),
         Some("gen-isa") => gen_isa::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
+        Some("gen-knobs") => {
+            gen_knobs::run(&paths, env::args().nth(2).as_deref() == Some("--check"))
+        }
         Some("gen-nir") => gen_nir::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
         _ => Err(
             "usage: cargo xtask <ci | encoder-difftest | srd-difftest | tile-difftest | \
              detile-difftest | cb-surface-difftest | apply-difftest | parity-corpus | \
-             corpus-capture | uapi-layout | gen-isa [--check] | gen-nir [--check]> \
+             corpus-capture | uapi-layout | gen-isa [--check] | gen-knobs [--check] | \
+             gen-nir [--check]> \
              (uapi-facts is internal to uapi-layout)"
                 .into(),
         ),

@@ -4,9 +4,9 @@
 //! (`RUST_PORT.md` 5.1 and 6.5). The declarative `KNOBS` table lists each knob
 //! and the `KnobRule` that parses its value, and each rule is a pure function
 //! over the encoded env bytes, a faithful port of the distinct C helper that
-//! reads it. The C side will read the same knobs through a generated header from
-//! this list, so there is one definition, and `rust/KNOBS.md` will be generated
-//! from it too.
+//! reads it. The generated C header and `rust/KNOBS.md` project this list, so
+//! there is one definition. The C side reads the knobs through the header once a
+//! C consumer lands.
 //!
 //! Unit 16a landed the crate skeleton, the five parse rules the driver and the
 //! winsys use, and the declarative table for the winsys knobs. Units 16b and 16c
@@ -15,8 +15,10 @@
 //! each row carrying the rule of the C helper that is its primary reader, the
 //! extended rule set for the driver's default-on, leading-zero, first-byte-one,
 //! set, debug-bool, equals, numeric, mode and path shapes, the [`KnobValue`]
-//! result enum that types each rule output, and the [`read`] production read. The
-//! generated C header and `rust/KNOBS.md` land with the generator unit.
+//! result enum that types each rule output, and the [`read`] production read.
+//! Unit 16e lands the `cargo xtask gen-knobs` generator that projects this table
+//! into the generated C header and `rust/KNOBS.md`, the full table pin over every
+//! row, and the faithful signed `LG1XX_TEST_SRD_ATTR` rule.
 //!
 //! `forbid(unsafe_code)` holds for the whole crate. The parsers are pure
 //! functions over the encoded env bytes, the env read itself stays with the
@@ -159,6 +161,15 @@ pub enum KnobRule {
     /// non-empty guard, a base-0 `strtoul` masked to the carried mask, the carried
     /// default for an unset or empty value.
     MaskedUint { default: u64, mask: u64 },
+    /// A signed base-0 `strtol` read with a sentinel for unset, the C
+    /// `v ? (int)strtol(v, NULL, 0) : sentinel` shape. An unset value gives the
+    /// carried sentinel, a set value gives the base-0 signed `strtol` result and
+    /// the `(int)` cast truncates the `long` to i32, so a past-i32 value wraps
+    /// like the C. The C carries this shape at `lg1xx_context.c:1685`, the
+    /// `LG1XX_TEST_SRD_ATTR` attr gate reading `-1` on unset (every attribute
+    /// overridden), distinct from the [`KnobRule::Uint`] rules which keep a
+    /// u64 default on unset.
+    SignedStrtol { sentinel: i32 },
     /// The FS flat-varying dispatch mode, the C `enum lg1xx_fs_flat_mode`
     /// (`lg1xx_aco_isel.cpp:850`) read by `lg1xx_fs_flat_mode` (`:856`).
     FlatMode,
@@ -685,6 +696,28 @@ pub fn masked_uint(env: Option<&[u8]>, default: u64, mask: u64) -> u64 {
     base0_unsigned_at(bytes, 64) & mask
 }
 
+/// The C `v ? (int)strtol(v, NULL, 0) : sentinel` signed shape
+/// (`lg1xx_context.c:1685`): an unset value gives the carried sentinel, a set
+/// value gives the base-0 signed `strtol` result. The `(int)` cast truncates the
+/// `long` to i32, so a past-i32 value wraps like the C, and the signed base-0
+/// accumulation is `base0_signed_at`. A value past `i64::MAX` diverges from the
+/// glibc ERANGE saturation, an edge the attr-index knob never reaches.
+#[must_use]
+#[expect(
+    clippy::as_conversions,
+    reason = "the C (int) cast truncates the long to i32"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the C (int) cast truncates the long to i32, a past-i32 value wraps like the C"
+)]
+pub fn signed_strtol(env: Option<&[u8]>, sentinel: i32) -> i32 {
+    match env {
+        None => sentinel,
+        Some(b) => base0_signed_at(b) as i32,
+    }
+}
+
 /// The C `lg1xx_cb_retry_max_attempts` (`lg1xx_context.h:243`): an unset value
 /// gives one retry, a set value is a `strtol` base-0 over the bytes clamped at
 /// zero for a negative, and the return is the retry count plus one, the total
@@ -933,7 +966,8 @@ pub enum KnobValue {
     /// A boolean knob, the truthy, off-string, default-on, leading-zero,
     /// first-byte, set, debug-bool and equals rules, and the path presence check.
     Bool(bool),
-    /// An integer count, the [`retry_count`] and [`cb_retry`] rules.
+    /// An integer count, the [`retry_count`], [`cb_retry`] and [`signed_strtol`]
+    /// rules.
     Count(i32),
     /// A millisecond count, the [`wait_ms`] rule.
     Ms(u32),
@@ -1100,9 +1134,8 @@ pub const KNOBS: &[Knob] = &[
         name: "LG1XX_CLEAR_TEXTURE",
         rule: KnobRule::TruthyFirstChar,
     },
-    // Two C shapes read this knob: the debug-bool feature gate
-    // (lg1xx_context.c:2456, the primary reader this row carries) and a truthy
-    // pitch gate (lg1xx_screen.c:736), which diverge on the off words.
+    // The C reads this knob two ways and the row carries the primary reader, the
+    // full dual-read note lives in the KNOBS.md Multi-shape section, one home.
     Knob {
         name: "LG1XX_CLOSED_SRD",
         rule: KnobRule::DebugBool(false),
@@ -1579,13 +1612,14 @@ pub const KNOBS: &[Knob] = &[
     // on a presence check (lg1xx_context.c:1684), keeping their prior on unset and
     // assigning 0 on empty like Uint(0), so the divergence is only on unset.
     // TEST_SRD_ATTR is an attr selector, not a value field. The C parses it as a
-    // signed (int)strtol keeping -1 on unset (lg1xx_context.c:1685), so Uint(0)
-    // diverges on unset and on a negative: the C gate stays -1 (every attribute
-    // overridden) while the rule gives 0 or wraps in u64. The faithful signed rule
-    // lands with the generator unit.
+    // signed (int)strtol keeping -1 on unset (lg1xx_context.c:1685), so it carries
+    // the faithful SignedStrtol rule with the -1 sentinel the C uses. The C gate at
+    // :1689 tests `attr_gate >= 0`. A set value below zero therefore behaves like
+    // the -1 sentinel and overrides every attribute. A non-negative set value
+    // selects that one index. The (int) truncation wraps a past-i32 value like the C.
     Knob {
         name: "LG1XX_TEST_SRD_ATTR",
-        rule: KnobRule::Uint(0),
+        rule: KnobRule::SignedStrtol { sentinel: -1 },
     },
     Knob {
         name: "LG1XX_TEST_SRD_FMT",
@@ -1836,6 +1870,7 @@ impl KnobRule {
             KnobRule::MaskedUint { default, mask } => {
                 KnobValue::Uint(masked_uint(env, default, mask))
             }
+            KnobRule::SignedStrtol { sentinel } => KnobValue::Count(signed_strtol(env, sentinel)),
             KnobRule::FlatMode => KnobValue::Flat(flat_mode(env)),
             KnobRule::RbSwapFix => KnobValue::Uint(rb_swap_fix(env)),
             KnobRule::SrdPow2Pad => KnobValue::Uint(srd_pow2pad(env)),
@@ -2436,6 +2471,24 @@ mod tests {
         assert_eq!(masked_uint(Some(b"0xff"), 0, 0xff), 0xff);
     }
 
+    /// The C `v ? (int)strtol(v, NULL, 0) : sentinel` signed shape
+    /// (`lg1xx_context.c:1685`): an unset value gives the carried sentinel, a set
+    /// value gives the base-0 signed parse, an empty value gives 0 like the C
+    /// `strtol("")`, a negative keeps its sign, and the `(int)` cast truncates a
+    /// past-i32 value. Negative control: replacing the carried sentinel on the
+    /// `None` arm with `0` fails the `None` assert, making the empty value give the
+    /// sentinel fails the empty assert, and dropping the negative sign fails the
+    /// `"-1"` assert.
+    #[test]
+    fn signed_strtol_keeps_the_sentinel_and_the_sign() {
+        assert_eq!(signed_strtol(None, -1), -1);
+        assert_eq!(signed_strtol(Some(b""), -1), 0);
+        assert_eq!(signed_strtol(Some(b"2"), -1), 2);
+        assert_eq!(signed_strtol(Some(b"0x10"), -1), 16);
+        assert_eq!(signed_strtol(Some(b"-1"), -1), -1);
+        assert_eq!(signed_strtol(Some(b"4294967297"), -1), 1);
+    }
+
     /// The CB offscreen override: a leading `'0'` gives 0 and a leading `'1'` gives
     /// 1, and any other value gives the auto sentinel, the C
     /// `lg1xx_cbuf_is_offscreen`. Negative control: swapping the 0 and 1 arms fails
@@ -2541,7 +2594,8 @@ mod tests {
     /// on a pinned row fails its assert, a dropped or added row fails the count,
     /// and a renamed pinned name fails its assert. Negative control: a wrong rule
     /// on any pinned row fails its assert, and dropping or adding a row fails the
-    /// count.
+    /// count. This is a readable subset kept for a targeted failure message. The
+    /// authoritative pin over every row is [`every_table_row_matches_its_expected_rule`].
     #[test]
     fn the_table_lists_the_matrix_knobs_and_the_count() {
         let find = |name: &str| KNOBS.iter().find(|k| k.name == name).map(|k| k.rule);
@@ -2597,6 +2651,10 @@ mod tests {
             })
         );
         assert_eq!(
+            find("LG1XX_TEST_SRD_ATTR"),
+            Some(KnobRule::SignedStrtol { sentinel: -1 })
+        );
+        assert_eq!(
             find("LG1XX_CB_SRD_OFFSCREEN"),
             Some(KnobRule::CbSrdOffscreen)
         );
@@ -2650,6 +2708,10 @@ mod tests {
         assert_eq!(KnobRule::Uint(200).parse(None), KnobValue::Uint(200));
         assert_eq!(KnobRule::EnvUint(1).parse(Some(b"")), KnobValue::Uint(1));
         assert_eq!(KnobRule::CbRetry.parse(None), KnobValue::Count(2));
+        assert_eq!(
+            KnobRule::SignedStrtol { sentinel: -1 }.parse(None),
+            KnobValue::Count(-1)
+        );
         assert_eq!(KnobRule::RbSwapFix.parse(None), KnobValue::Uint(1));
         assert_eq!(KnobRule::Path.parse(Some(b"/x/y")), KnobValue::Bool(true));
         assert_eq!(
@@ -2660,5 +2722,222 @@ mod tests {
             KnobRule::EqualsLiteral("reg").parse(Some(b"reg")),
             KnobValue::Bool(true)
         );
+    }
+
+    /// The full snapshot of the KNOBS table, every row with its exact rule, the
+    /// pin [`every_table_row_matches_its_expected_rule`] compares against. A copy
+    /// of the current [`KNOBS`], the matrix verified at unit 16d and the signed
+    /// attr row refined here, so the test locks the table against future drift on
+    /// any row. The `rustfmt::skip` keeps one row per line.
+    #[rustfmt::skip]
+    const EXPECTED_KNOBS: &[Knob] = &[
+        Knob { name: "LG1XX_ACO_BARRIER", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_ACO_CMP0", rule: KnobRule::EqualsLiteral("reg") },
+        Knob { name: "LG1XX_ACO_MASK", rule: KnobRule::EqualsOneOf(&["pair", "gpupair"]) },
+        Knob { name: "LG1XX_ACO_TEXBIAS", rule: KnobRule::EqualsLiteral("degrade") },
+        Knob { name: "LG1XX_ARENA_IMPORT", rule: KnobRule::Path },
+        Knob { name: "LG1XX_ATTR_TABLE", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_ATTR_TABLE_RETIRED", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_BO_DUMP", rule: KnobRule::Path },
+        Knob { name: "LG1XX_CAP_TEXTURE_SWIZZLE", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_CB_CLEAR_OFFSCREEN", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_CB_DEADLINE_MS", rule: KnobRule::Uint(15000) },
+        Knob { name: "LG1XX_CB_DISPLAY_LINEAR", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_CB_GEOM_DERIVE", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CB_GEOM_HW49", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CB_METADATA", rule: KnobRule::TbMetadata },
+        Knob { name: "LG1XX_CB_OFFSCREEN_SURF", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_CB_POLL_MS", rule: KnobRule::Uint(200) },
+        Knob { name: "LG1XX_CB_PRESET", rule: KnobRule::Set },
+        Knob { name: "LG1XX_CB_READ", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CB_READ_N", rule: KnobRule::StrictDword(65536) },
+        Knob { name: "LG1XX_CB_READ_OFF", rule: KnobRule::StrictDword(0) },
+        Knob { name: "LG1XX_CB_RETRY", rule: KnobRule::CbRetry },
+        Knob { name: "LG1XX_CB_SENTINEL", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CB_SETTLE", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CB_SETTLE_POLL_MS", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_CB_SRD_FORMAT", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CB_SRD_OFFSCREEN", rule: KnobRule::CbSrdOffscreen },
+        Knob { name: "LG1XX_CB_VA_FIXED", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_CLEAR_DBCTRL", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CLEAR_READBACK", rule: KnobRule::Set },
+        Knob { name: "LG1XX_CLEAR_RT_SLOTS", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_CLEAR_TEXTURE", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_CLOSED_SRD", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_DECL_TRACE", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_DEPTH_CLEAR_TILED", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_DEPTH_NO_Z32", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_DEPTH_RB_32BIT", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_DRAW1_TEX", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DRAW1_TEX_MUBUF", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DRAW2_DUAL", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DRAW2_EVENT1_FLUSH", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DRAW2_FS_H14", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DRAW2_SLOT20", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_DRAW2_TEX", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DRAW2_VS_FIXED", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DUMP_CB", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_DUMP_CB_N", rule: KnobRule::PositiveUint { default: 4, max: Some(64) } },
+        Knob { name: "LG1XX_DUMP_CFG", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DUMP_IR", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DUMP_NIR", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_DUMP_SHADER", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DUMP_SRD", rule: KnobRule::Set },
+        Knob { name: "LG1XX_DUMP_TEX", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_DUMP_TEX_DWORDS", rule: KnobRule::PositiveUint { default: 64, max: None } },
+        Knob { name: "LG1XX_DUMP_VBO", rule: KnobRule::Set },
+        Knob { name: "LG1XX_ENC_DIAG", rule: KnobRule::Set },
+        Knob { name: "LG1XX_ESSL300", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_EXPORT_METADATA", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_EXPORT_MODIFIER", rule: KnobRule::EqualsOneOf(&["1", "3"]) },
+        Knob { name: "LG1XX_EXPORT_TILING", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_EXP_DONE_LAST_MRT", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_EXTERNAL_IB", rule: KnobRule::Path },
+        Knob { name: "LG1XX_FBO_CLEAR_OFFSCREEN", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_FBO_PIN_ZSBUF", rule: KnobRule::FboPinZsBuf },
+        Knob { name: "LG1XX_FLUSH_WAIT", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_FS2_IMPORT", rule: KnobRule::Path },
+        Knob { name: "LG1XX_FS_BIN", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_FS_FLAT_INTERP", rule: KnobRule::FlatMode },
+        Knob { name: "LG1XX_FS_HEAD_FROM_CARRIERS", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_FS_HEAD_LEGACY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_FS_HEAD_ORACLE_MAX", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_FS_HEAD_RAISE_ONLY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_FS_MIMG_EXEC", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_FS_UBO_FIX", rule: KnobRule::OffString },
+        Knob { name: "LG1XX_FS_USERDATA", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_FS_WQM_PROLOGUE", rule: KnobRule::FirstByteZero },
+        Knob { name: "LG1XX_GEM_METADATA", rule: KnobRule::Set },
+        Knob { name: "LG1XX_IB_DUMP_FILE", rule: KnobRule::Path },
+        Knob { name: "LG1XX_IMG_DST_SEL_DEPTH", rule: KnobRule::DebugBool(true) },
+        Knob { name: "LG1XX_IMPORT_LAYOUT", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_IMPORT_MAP_CHK", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_IMPORT_TILING", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_INDEXED_REJECT", rule: KnobRule::SetFirstByteNotZero },
+        Knob { name: "LG1XX_MAP_RETRY", rule: KnobRule::RetryCount },
+        Knob { name: "LG1XX_MAX_RT_CAP", rule: KnobRule::UintGuarded { default: 1, lo: 1, hi: 8 } },
+        Knob { name: "LG1XX_MTBUF", rule: KnobRule::FirstByteOne },
+        Knob { name: "LG1XX_MULTIDRAW", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_MULTITEX", rule: KnobRule::FirstByteZero },
+        Knob { name: "LG1XX_MULTITEX_UNITS", rule: KnobRule::SetFirstByteNotZero },
+        Knob { name: "LG1XX_NO_ACO", rule: KnobRule::Set },
+        Knob { name: "LG1XX_NO_ARENA_WRITES", rule: KnobRule::Set },
+        Knob { name: "LG1XX_NO_RESERVE_VMID", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_NO_SUBMIT", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_PACK_WH_LEGACY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_PAD_256", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_PITCH_MIN64", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_PITCH_UNIFY", rule: KnobRule::NotFirstByteZero },
+        Knob { name: "LG1XX_PRESENT_DETILE", rule: KnobRule::OffString },
+        Knob { name: "LG1XX_PRESENT_DETILE_BIND", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_PRESENT_DETILE_ONCE", rule: KnobRule::OffString },
+        Knob { name: "LG1XX_PRESENT_LINEAR_CB", rule: KnobRule::Set },
+        Knob { name: "LG1XX_PS_ADDR_FROM_COMPILER", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_RA_FALLBACK", rule: KnobRule::EnvUint(1) },
+        Knob { name: "LG1XX_RA_TRACE", rule: KnobRule::EnvUint(0) },
+        Knob { name: "LG1XX_RA_UNDEF_TEMP", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_RA_WIDE_ALIAS_FIX", rule: KnobRule::OffString },
+        Knob { name: "LG1XX_RB_SWAP_FIX", rule: KnobRule::RbSwapFix },
+        Knob { name: "LG1XX_READ_DETILE", rule: KnobRule::ReadDetile },
+        Knob { name: "LG1XX_READ_WAIT_MS", rule: KnobRule::WaitMs },
+        Knob { name: "LG1XX_REPLICA", rule: KnobRule::Set },
+        Knob { name: "LG1XX_REPLICA_DIR", rule: KnobRule::Path },
+        Knob { name: "LG1XX_RT_BLEND_NONINDEP", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_RT_BLEND_SLOTS", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_RT_CB_SRD_SLOTS", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_RT_METADATA_DISPLAY", rule: KnobRule::Set },
+        Knob { name: "LG1XX_RT_NUM_BITS", rule: KnobRule::DebugBool(true) },
+        Knob { name: "LG1XX_S23_CONST", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SAMP_FILTER", rule: KnobRule::DebugBool(true) },
+        Knob { name: "LG1XX_SCISSOR_CLEAR", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SHADER_ORACLE", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_SHADER_ORACLE_HELPER", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_SHADER_ORACLE_STRICT", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_SHADER_ORACLE_TIMEOUT_MS", rule: KnobRule::OracleTimeoutMs },
+        Knob { name: "LG1XX_SHADER_ORACLE_VERBOSE", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_SIZE_DERIVE", rule: KnobRule::NotFirstByteZero },
+        Knob { name: "LG1XX_SLOT21_22_LEGACY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SLOT32_LEGACY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SLOT86_RESET", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SLOT96_FROM_ATTRS", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SLOT_PARITY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SPI_INPUT_MAP", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SRD_BASE_LEVEL", rule: KnobRule::FirstByteOne },
+        Knob { name: "LG1XX_SRD_BASE_MASK", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SRD_PITCH_ALIGN", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_SRD_PITCH_POW2", rule: KnobRule::FirstByteOne },
+        Knob { name: "LG1XX_SRD_POW2PAD", rule: KnobRule::SrdPow2Pad },
+        Knob { name: "LG1XX_STRIDE_KERNEL_ALIGN", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_STRIDE_TRUTH", rule: KnobRule::Set },
+        Knob { name: "LG1XX_TEST_CLEAR_IA_BIT22", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_TEST_D4_SINGLE_FETCH", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_TEST_IA_S45_ARENA", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_TEST_S10", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEST_SLOT68_BIT11", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_TEST_SLOT96_VAL", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEST_SRD_ATTR", rule: KnobRule::SignedStrtol { sentinel: -1 } },
+        Knob { name: "LG1XX_TEST_SRD_FMT", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEST_SRD_NUMREC", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEST_SRD_OFF", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEST_SRD_STRIDE", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEX_FORCE_FIRST_LEVEL", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_TEX_LEVEL_STRIDE", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_TEX_PITCH_LEVEL", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_TEX_VA_SMALL", rule: KnobRule::DebugBool(true) },
+        Knob { name: "LG1XX_TILED_READ", rule: KnobRule::ReadDetile },
+        Knob { name: "LG1XX_TILE_MACRO_SWAP", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_TILE_PERM_UNIFY", rule: KnobRule::TilePermUnify },
+        Knob { name: "LG1XX_TILE_XY_SWAP", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_TRACE", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_TRANSFER_MAP", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_UNIFORM_OFF_FIX", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_V0_PROBE", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_V0_PROBE_MODE", rule: KnobRule::EqualsLiteral("mask") },
+        Knob { name: "LG1XX_V0_PROBE_OFF", rule: KnobRule::MaskedUint { default: 0, mask: 0xff } },
+        Knob { name: "LG1XX_V0_PROBE_WHEN", rule: KnobRule::V0ProbeWhen },
+        Knob { name: "LG1XX_VA_FREE", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_VA_MGR_SHARED", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_VA_UNMAP_TRACE", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_VBO_ATTR_SLOTS", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_VBO_FALLBACK_BARRIER", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_VBO_OFFSET_FIX", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_VBO_TRACE", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_VBO_VA_REQUIRED", rule: KnobRule::SetFirstByteNotZero },
+        Knob { name: "LG1XX_VBO_VA_SMALL", rule: KnobRule::DebugBool(true) },
+        Knob { name: "LG1XX_VIEWPORT_DERIVE", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_VS2_IMPORT", rule: KnobRule::Path },
+        Knob { name: "LG1XX_VS_BIN", rule: KnobRule::SetNonEmpty },
+        Knob { name: "LG1XX_VS_PSIZ_DROP", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_VS_SRD_ALLATTR_CHAIN_ONLY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_VS_SRD_ALLATTR_SGPR_ONLY", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_VS_SRD_SGPR", rule: KnobRule::DefaultOnOffIfZero },
+        Knob { name: "LG1XX_VS_SRD_SGPR_ALLATTR", rule: KnobRule::FirstByteZero },
+        Knob { name: "LG1XX_VS_SRD_SGPR_N4", rule: KnobRule::TruthyWhole },
+        Knob { name: "LG1XX_VTF", rule: KnobRule::SetFirstByteNotZero },
+        Knob { name: "LG1XX_VTF_TRACE", rule: KnobRule::DebugBool(false) },
+        Knob { name: "LG1XX_WAIT_FENCE_SEQ", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_WAIT_TRACE", rule: KnobRule::TruthyFirstChar },
+        Knob { name: "LG1XX_WARMUP", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_WITH_DUAL", rule: KnobRule::Set },
+        Knob { name: "LG1XX_WITH_WARMUP", rule: KnobRule::Set },
+        Knob { name: "LG1XX_WITH_X11", rule: KnobRule::Set },
+        Knob { name: "LG1XX_WITH_XDMA", rule: KnobRule::Set },
+        Knob { name: "LG1XX_XDMA_DELAY_US", rule: KnobRule::Uint(0) },
+        Knob { name: "LG1XX_Z16_TEX_PROMOTE", rule: KnobRule::DebugBool(true) },
+        Knob { name: "LG1XX_ZBUF_Z16_FORCE_D24", rule: KnobRule::DebugBool(false) },
+    ];
+
+    /// The full table pin: every row carries its exact rule, the durable fix the
+    /// unit 16d matrix watch item names, so a wrong rule on any row fails here
+    /// instead of passing every gate while diverging from the C. The snapshot is
+    /// a copy of the current table, the matrix verified at unit 16d and the
+    /// signed attr row refined here, so the test locks the table against future
+    /// drift: an edit to any row that does not update the snapshot fails.
+    /// Negative control: changing one row's rule in [`KNOBS`], for example
+    /// `LG1XX_ACO_BARRIER` from [`KnobRule::TruthyWhole`] to
+    /// [`KnobRule::TruthyFirstChar`], fails this assert.
+    #[test]
+    fn every_table_row_matches_its_expected_rule() {
+        assert_eq!(KNOBS, EXPECTED_KNOBS);
     }
 }
