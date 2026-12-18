@@ -27,6 +27,15 @@
  * lg1xx_bo_handle, lg1xx_bo_size, lg1xx_bo_winsys and lg1xx_bo_va
  * (lg1xx_winsys.c). The device is an Arc<Device> so a BO shares it, the C
  * bo->ws pointer, and the BO refcount is the Arc strong count.
+ *
+ * Unit 20 opens the context surface: the context create, destroy, id and
+ * winsys accessors and the shared bo-list add and create, mirroring the C
+ * lg1xx_ctx_create, lg1xx_ctx_destroy, lg1xx_ctx_id, lg1xx_ctx_winsys,
+ * lg1xx_ctx_bo_list_add and lg1xx_ctx_bo_list_create (lg1xx_winsys.c). The
+ * context handle is a Box<Ctx>, the C ctx is single-owner, the cs and submit
+ * borrow it, and the CS and Submit units will supersede it to an Arc<Ctx> to
+ * feed Cs::create and Submit::create, which take a &Arc<Ctx>, as the device
+ * did at Unit 19.
  */
 
 #ifndef LG1XX_RS_H
@@ -47,6 +56,11 @@ typedef struct lg1xx_rs_device lg1xx_rs_device;
  * Rust Bo behind the pointer, an Arc whose strong count is the C refcnt. The C
  * side never sees its layout. */
 typedef struct lg1xx_rs_bo lg1xx_rs_bo;
+
+/* The winsys context, opaque to the C side. The lg1xx-capi crate owns the Rust
+ * Ctx behind the pointer, a Box the create stores and the destroy reclaims, the
+ * C ctx is single-owner. The C side never sees its layout. */
+typedef struct lg1xx_rs_ctx lg1xx_rs_ctx;
 
 /* Mirror of the C struct lg1xx_device_info (lg1xx_winsys.h:50): the GPU and
  * device info read once at device creation. The field order and types follow
@@ -181,6 +195,39 @@ const lg1xx_rs_device *lg1xx_rs_bo_winsys(const lg1xx_rs_bo *bo);
 /* Return a buffer object's GPU VA, mirroring the C lg1xx_bo_va
  * (lg1xx_winsys.c:809). A NULL handle returns 0, the C NULL arm. */
 uint64_t lg1xx_rs_bo_va(const lg1xx_rs_bo *bo);
+
+/* Create a context, mirroring the C lg1xx_ctx_create (lg1xx_winsys.c:1082).
+ * Allocates the kernel context with CTX(ALLOC_CTX) at normal priority, then
+ * builds the shared fence BO and the two ring BOs. Returns the context handle,
+ * or NULL when the alloc fails, matching the C NULL return (:1100). */
+lg1xx_rs_ctx *lg1xx_rs_ctx_create(const lg1xx_rs_device *dev, bool skip_fixed_va);
+
+/* Destroy a context, mirroring the C lg1xx_ctx_destroy (lg1xx_winsys.c:1160).
+ * A NULL handle is a no-op, the C if (!ctx) return. Reclaims the Box the create
+ * stored, running the Rust Ctx Drop: the CTX free, the shared bo-list destroy,
+ * the global BO releases and the ring VA reservations returned. */
+void lg1xx_rs_ctx_destroy(lg1xx_rs_ctx *ctx);
+
+/* Return a context's kernel id, mirroring the C lg1xx_ctx_id
+ * (lg1xx_winsys.c:1207). */
+uint32_t lg1xx_rs_ctx_id(const lg1xx_rs_ctx *ctx);
+
+/* Return the device a context lives on, mirroring the C lg1xx_ctx_winsys
+ * (lg1xx_winsys.c:1213). The pointer refers to the device and is valid while
+ * the context holds its shared reference. */
+const lg1xx_rs_device *lg1xx_rs_ctx_winsys(const lg1xx_rs_ctx *ctx);
+
+/* Register a buffer object into a context's shared bo-list set, mirroring the C
+ * lg1xx_ctx_bo_list_add (lg1xx_winsys.c:1220). A NULL ctx or bo is a no-op, the
+ * C if (!ctx || !bo) return. Dedups by BO identity, caps at LG1XX_CTX_MAX_BOS
+ * and increments the BO refcnt, the Arc clone. */
+void lg1xx_rs_ctx_bo_list_add(lg1xx_rs_ctx *ctx, lg1xx_rs_bo *bo);
+
+/* Create a context's shared bo-list, mirroring the C lg1xx_ctx_bo_list_create
+ * (lg1xx_winsys.c:1316). A NULL handle returns 0, the C !ctx arm. Returns the
+ * existing handle when one is set, else builds the shared bo-list from the ring
+ * and fence BOs and the registered global BOs and CREATEs it once. */
+uint32_t lg1xx_rs_ctx_bo_list_create(lg1xx_rs_ctx *ctx);
 
 #ifdef __cplusplus
 }

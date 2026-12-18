@@ -28,6 +28,15 @@
 //! `Arc<Device>` so a BO shares it, the C `bo->ws` pointer, and the BO refcount
 //! is the `Arc` strong count.
 //!
+//! Unit 20 opens the context surface: the context create, destroy, id and
+//! winsys accessors and the shared bo-list add and create, mirroring the C
+//! `lg1xx_ctx_create`, `lg1xx_ctx_destroy`, `lg1xx_ctx_id`,
+//! `lg1xx_ctx_winsys`, `lg1xx_ctx_bo_list_add` and `lg1xx_ctx_bo_list_create`
+//! (`lg1xx_winsys.c`). The context handle is a `Box<Ctx>`, the C ctx is
+//! single-owner, the cs and submit borrow it, and the CS and Submit units will
+//! supersede it to an `Arc<Ctx>` to feed `Cs::create` and `Submit::create`,
+//! which take a `&Arc<Ctx>`, as the device did at Unit 19.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -39,6 +48,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use lg1xx_winsys::bo::{Bo, lg1xx_bo_reference};
+use lg1xx_winsys::ctx::Ctx;
 use lg1xx_winsys::device::{Device, DeviceInfo};
 
 /// Create a device over the C ABI, the entry the Gallium frontend calls at
@@ -477,6 +487,143 @@ pub unsafe extern "C" fn lg1xx_rs_bo_va(bo: *const Bo) -> u64 {
     }
     // SAFETY: bo is non-NULL per the check above, so the deref is valid.
     unsafe { (*bo).va() }
+}
+
+/// Create a context over the C ABI.
+///
+/// Mirrors the C `lg1xx_ctx_create` (`lg1xx_winsys.c:1082`): allocate the
+/// kernel context with `CTX(ALLOC_CTX)` at normal priority, then build the
+/// shared fence BO and the two ring BOs through [`Ctx::create`]. On failure
+/// returns NULL, matching the C NULL return from the alloc failure (`:1100`),
+/// and the C `fprintf` diagnostic (`:1098`) is printed by [`Ctx::create`]
+/// through the log sink. The context handle is a [`Box<Ctx>`], the C ctx is
+/// single-owner, the cs and submit borrow it (`lg1xx_winsys.c:1712`, `:2027`),
+/// so the create hands the one owner to the handle with [`Box::into_raw`] and
+/// the destroy reclaims it.
+///
+/// # Safety
+///
+/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
+/// not yet destroyed. The C assumes a valid `ws` and reads `ws->fd` with no
+/// NULL check (`:1096`). The caller owns the returned handle and releases it
+/// with [`lg1xx_rs_ctx_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_ctx_create(dev: *const Device, skip_fixed_va: bool) -> *mut Ctx {
+    // SAFETY: dev is a valid device handle per the contract, arc_clone shares
+    // the device Arc, and Ctx::create fires the CTX alloc ioctl.
+    match unsafe { Ctx::create(&arc_clone(dev.cast_mut()), skip_fixed_va) } {
+        Ok(ctx) => Box::into_raw(Box::new(ctx)),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Destroy a context over the C ABI.
+///
+/// Mirrors the C `lg1xx_ctx_destroy` (`lg1xx_winsys.c:1160`). A NULL handle is
+/// a no-op, the C `if (!ctx) return` (`:1166`). Reclaims the [`Box`] the create
+/// stored, so its [`Drop`] runs: the `CTX(FREE_CTX)` free, the shared bo-list
+/// destroy, the global BO releases and the ring VA reservations returned to the
+/// manager, and the fence and ring BOs release as the `Ctx` fields drop after
+/// the method, the set the C destroy body runs (`:1169` to `:1203`).
+///
+/// # Safety
+///
+/// `ctx` must be NULL or a valid context handle returned by
+/// [`lg1xx_rs_ctx_create`] and not yet destroyed. The NULL arm returns without
+/// a reclaim. The non-NULL arm reclaims the Box and runs the Drop.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_ctx_destroy(ctx: *mut Ctx) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: ctx is non-NULL per the check above and points to the Box the
+    // create stored, so from_raw reclaims it and the drop runs the Ctx Drop.
+    unsafe { drop(Box::from_raw(ctx)) };
+}
+
+/// Return a context's kernel id over the C ABI.
+///
+/// Mirrors the C `lg1xx_ctx_id` (`lg1xx_winsys.c:1207`), which returns
+/// `ctx->ctx_id` with no NULL check.
+///
+/// # Safety
+///
+/// `ctx` must be a valid context handle returned by [`lg1xx_rs_ctx_create`] and
+/// not yet destroyed. The C reads `ctx->ctx_id` with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_ctx_id(ctx: *const Ctx) -> u32 {
+    // SAFETY: ctx is a valid context handle per the contract, so the deref is
+    // valid.
+    unsafe { (*ctx).ctx_id() }
+}
+
+/// Return the device a context lives on over the C ABI.
+///
+/// Mirrors the C `lg1xx_ctx_winsys` (`lg1xx_winsys.c:1213`), which returns
+/// `ctx->ws` with no NULL check. The returned pointer refers to the device and
+/// stays valid while the [`Ctx`] holds its shared reference. The C returns a
+/// mutable `struct lg1xx_winsys *`, the port returns a `const` handle
+/// consistent with the device accessor convention, sound because the [`Ctx`]
+/// reaches the device through a shared reference.
+///
+/// # Safety
+///
+/// `ctx` must be a valid context handle and not yet destroyed. The C reads
+/// `ctx->ws` with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_ctx_winsys(ctx: *const Ctx) -> *const Device {
+    // SAFETY: ctx is a valid context handle per the contract, so the deref is
+    // valid. The winsys() read borrows the device, matching the C ctx->ws read.
+    ptr::from_ref(unsafe { (*ctx).winsys() })
+}
+
+/// Register a buffer object into a context's shared bo-list set over the C ABI.
+///
+/// Mirrors the C `lg1xx_ctx_bo_list_add` (`lg1xx_winsys.c:1220`): the C guards
+/// a NULL ctx or bo (`:1224`), dedups by BO identity, caps at
+/// `LG1XX_CTX_MAX_BOS` (`:1229`) and increments the BO refcnt (`:1232`). The
+/// port guards both NULL handles, then [`Ctx::bo_list_add`] dedups, caps and
+/// clones the BO Arc, the refcnt increment.
+///
+/// # Safety
+///
+/// `ctx` must be NULL or a valid context handle, and `bo` must be NULL or a
+/// valid BO handle. The C guards both at `:1224`. The non-NULL arm shares the
+/// BO through `arc_clone`, the C refcnt increment.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_ctx_bo_list_add(ctx: *mut Ctx, bo: *mut Bo) {
+    if ctx.is_null() || bo.is_null() {
+        return;
+    }
+    // SAFETY: bo is a valid BO handle per the check above, arc_clone shares it,
+    // the C refcnt increment at lg1xx_winsys.c:1232.
+    let bo_arc = unsafe { arc_clone(bo) };
+    // SAFETY: ctx is a valid context handle per the check above, so the deref
+    // is valid and bo_list_add dedups, caps and clones the BO Arc.
+    unsafe { (*ctx).bo_list_add(&bo_arc) };
+}
+
+/// Create a context's shared bo-list over the C ABI.
+///
+/// Mirrors the C `lg1xx_ctx_bo_list_create` (`lg1xx_winsys.c:1316`): the C
+/// guards a NULL ctx (`:1321`), returns the existing handle when one is set
+/// (`:1323`), and otherwise builds the shared bo-list from the ring and fence
+/// BOs and the registered global BOs and CREATEs it once, returning 0 on an
+/// empty list (`:1328`). The port guards the NULL handle, then
+/// [`Ctx::bo_list_create`] returns the existing handle or CREATEs once.
+///
+/// # Safety
+///
+/// `ctx` must be NULL or a valid context handle. The C guards at `:1321`. The
+/// non-NULL arm derefs and creates the bo-list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_ctx_bo_list_create(ctx: *mut Ctx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: ctx is a valid context handle per the check above, so the deref
+    // is valid and bo_list_create returns the existing handle or CREATEs once.
+    unsafe { (*ctx).bo_list_create() }
 }
 
 #[cfg(test)]
@@ -1000,5 +1147,77 @@ mod tests {
         assert_eq!(va, 0, "a NULL handle reads the VA as 0");
         // SAFETY: NULL is a valid handle argument, the destroy is a no-op.
         unsafe { lg1xx_rs_bo_destroy(ptr::null_mut()) };
+    }
+
+    /// A context over `/dev/null` returns NULL, the C `lg1xx_ctx_create` CTX
+    /// alloc failure path (`lg1xx_winsys.c:1096` to `:1100`): the C fires the
+    /// `CTX(ALLOC_CTX)` ioctl over `ws->fd` (`:1096`), prints the diagnostic on
+    /// failure (`:1098`) and returns NULL (`:1100`). `/dev/null` serves no
+    /// gsgpu ioctl, so the alloc fails and the entry returns NULL. The C
+    /// `fprintf` diagnostic is printed by [`Ctx::create`] through the log sink.
+    ///
+    /// Negative control: returning a non-NULL handle from the `Err` arm of the
+    /// create fails the null assert.
+    #[test]
+    fn ctx_create_over_dev_null_returns_null() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the device create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the CTX alloc ioctl over
+        // /dev/null fails, so the entry returns NULL like the C.
+        let ctx = unsafe { lg1xx_rs_ctx_create(dev, false) };
+        assert!(ctx.is_null(), "the ctx create over /dev/null returns NULL");
+        // SAFETY: dev is the non-NULL handle the device create returned, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A NULL context handle destroys as a no-op, registers as a no-op and
+    /// creates as 0, the C `lg1xx_ctx_destroy` NULL guard (`if (!ctx) return`,
+    /// `lg1xx_winsys.c:1166`), the `lg1xx_ctx_bo_list_add` NULL guard (`if
+    /// (!ctx || !bo) return`, `:1224`) and the `lg1xx_ctx_bo_list_create` NULL
+    /// guard (`if (!ctx) return 0`, `:1321`). The bo-list add exercises both
+    /// arms, a NULL ctx with a non-NULL BO through the ctx arm and a non-NULL
+    /// Ctx placeholder with a NULL BO through the bo arm, the guard returning
+    /// before any ctx deref so the placeholder is a valid argument.
+    ///
+    /// Negative control: dropping the `is_null()` guard in the destroy reclaims
+    /// a null Box and fails, dropping the ctx half of the bo-list add guard
+    /// derefs NULL and fails, dropping the bo half derefs the NULL BO in the
+    /// `arc_clone` and fails, and dropping the guard in the bo-list create
+    /// derefs NULL and fails.
+    #[test]
+    fn null_ctx_guards_match_the_c() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the device create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the from-handle wrap returns a
+        // BO handle without an ioctl.
+        let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
+        assert!(!bo.is_null(), "the from-handle wrap succeeds");
+        // SAFETY: NULL is a valid context handle argument, the destroy is a no-op.
+        unsafe { lg1xx_rs_ctx_destroy(ptr::null_mut()) };
+        // SAFETY: NULL is a valid ctx handle and bo is the non-NULL BO handle,
+        // the add is a no-op through the ctx arm.
+        unsafe { lg1xx_rs_ctx_bo_list_add(ptr::null_mut(), bo) };
+        let mut ctx_slot = std::mem::MaybeUninit::<Ctx>::uninit();
+        // SAFETY: ctx_slot is a non-NULL Ctx placeholder and bo is NULL, the
+        // guard returns through the bo arm before any ctx deref, so the add is
+        // a no-op.
+        unsafe { lg1xx_rs_ctx_bo_list_add(ctx_slot.as_mut_ptr(), ptr::null_mut()) };
+        // SAFETY: NULL is a valid ctx handle, the create returns 0.
+        let handle = unsafe { lg1xx_rs_ctx_bo_list_create(ptr::null_mut()) };
+        assert_eq!(handle, 0, "the NULL ctx creates as 0");
+        // SAFETY: bo is the non-NULL handle over the BO, release it.
+        unsafe { lg1xx_rs_bo_destroy(bo) };
+        // SAFETY: dev is the non-NULL handle the device create returned, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
     }
 }
