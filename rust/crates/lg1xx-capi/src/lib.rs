@@ -37,6 +37,15 @@
 //! supersede it to an `Arc<Ctx>` to feed `Cs::create` and `Submit::create`,
 //! which take a `&Arc<Ctx>`, as the device did at Unit 19.
 //!
+//! Unit 21 opens the fence surface: the fence create, destroy, reference,
+//! set-ip-type, wait and get-seq, mirroring the C `lg1xx_fence_create`,
+//! `lg1xx_fence_destroy`, `lg1xx_fence_reference`, `lg1xx_fence_set_ip_type`,
+//! `lg1xx_fence_wait` and `lg1xx_fence_get_seq` (`lg1xx_winsys.c`). The fence
+//! carries the C `refcnt` (`lg1xx_winsys.c:1342`), so the fence handle is an
+//! `Arc<Fence>` like the BO, the create `Arc::into_raw`s it and the destroy
+//! `Arc::from_raw`s it. The sync-object exports and the last-submit fence land
+//! with the syncobj and submit units.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -50,6 +59,7 @@ use std::sync::Arc;
 use lg1xx_winsys::bo::{Bo, lg1xx_bo_reference};
 use lg1xx_winsys::ctx::Ctx;
 use lg1xx_winsys::device::{Device, DeviceInfo};
+use lg1xx_winsys::fence::{Fence, lg1xx_fence_reference};
 
 /// Create a device over the C ABI, the entry the Gallium frontend calls at
 /// screen creation.
@@ -624,6 +634,191 @@ pub unsafe extern "C" fn lg1xx_rs_ctx_bo_list_create(ctx: *mut Ctx) -> u32 {
     // SAFETY: ctx is a valid context handle per the check above, so the deref
     // is valid and bo_list_create returns the existing handle or CREATEs once.
     unsafe { (*ctx).bo_list_create() }
+}
+
+/// Create a fence over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_create` (`lg1xx_winsys.c:1346`): wrap the
+/// submission `seq` in a fence over the context. The C sets `ws` from
+/// `lg1xx_ctx_winsys` (`:1353`) and `ctx_id` from `lg1xx_ctx_id` (`:1354`), each
+/// guarded on a NULL ctx, the reference type carries that guard, and sets
+/// `ip_type` to GFX (`:1355`), `seq` (`:1356`) and `refcnt` to 1 (`:1357`), the
+/// `Arc` strong count. The C `!f` calloc guard (`:1350`) is the `Arc`
+/// allocation, which the global allocator aborts on rather than returning a
+/// null.
+///
+/// # Safety
+///
+/// `ctx` must be a valid context handle returned by [`lg1xx_rs_ctx_create`] and
+/// not yet destroyed. The C guards a NULL ctx at `:1353` and `:1354`, but the
+/// Rust [`Fence::create`] takes a `&Ctx`, the reference type carries that
+/// guard, so the caller passes a non-NULL ctx. The caller owns the returned
+/// handle and releases it with [`lg1xx_rs_fence_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_create(ctx: *const Ctx, seq: u64) -> *mut Fence {
+    // SAFETY: ctx is a valid context handle per the contract, so the deref is
+    // valid and Fence::create derives the device and ctx id from it.
+    arc_into_raw_mut(unsafe { Fence::create(&*ctx, seq) })
+}
+
+/// Destroy a fence over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_destroy` (`lg1xx_winsys.c:1406`). A NULL handle is
+/// a no-op, the C `if (!fence) return` (`:1408`). Releases the [`Arc`] reference
+/// the create stored, so at a zero strong count the [`Fence`] allocation frees,
+/// matching the C `--refcnt` and `FREE` (`:1412`, `:1415`). The C
+/// `assert(fence->refcnt > 0)` (`:1411`) is carried by the `Arc`. The fence
+/// holds no resource to release, the C `FREE` is the struct drop.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle returned by [`lg1xx_rs_fence_create`]
+/// and not yet destroyed. The NULL arm returns without a reclaim. The non-NULL
+/// arm releases the Arc.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_destroy(fence: *mut Fence) {
+    if fence.is_null() {
+        return;
+    }
+    // SAFETY: fence is non-NULL per the check above and points to the Arc the
+    // create stored, so from_raw reclaims it and the drop frees the allocation
+    // at a zero strong count.
+    unsafe { drop(Arc::from_raw(fence)) };
+}
+
+/// Move a fence reference into a slot over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_reference` (`lg1xx_winsys.c:1419`): the C reads
+/// the old (`:1421`), returns early when the slot already holds `src` (`:1423`),
+/// increments `src`'s refcnt (`:1427`), stores `src` (`:1429`) and destroys the
+/// old (`:1432`). The port returns early on the same pointer equality, clones
+/// `src`'s Arc for the slot, the refcount increment, and moves it in through
+/// [`lg1xx_fence_reference`], which drops the old, the destroy.
+///
+/// # Safety
+///
+/// `dst` must be a valid pointer to a slot holding NULL or a valid fence handle,
+/// and `src` must be NULL or a valid fence handle. The C assumes a valid `dst`
+/// and reads `*dst` with no NULL check (`:1421`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_reference(dst: *mut *mut Fence, src: *mut Fence) {
+    // SAFETY: dst is a valid slot pointer per the contract, so the read is sound.
+    let old_ptr = unsafe { *dst };
+    // The C early-returns when the slot already holds src
+    // (lg1xx_winsys.c:1423), no refcount change.
+    if old_ptr == src {
+        return;
+    }
+    let old: Option<Arc<Fence>> = if old_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: old_ptr is a valid fence handle, from_raw reclaims it.
+        let held = unsafe { Arc::from_raw(old_ptr) };
+        Some(held)
+    };
+    // The caller keeps src, so clone its Arc for the slot, the C refcnt
+    // increment at lg1xx_winsys.c:1427.
+    let src_ref: Option<Arc<Fence>> = if src.is_null() {
+        None
+    } else {
+        // SAFETY: src is a valid fence handle, arc_clone shares it.
+        let shared = unsafe { arc_clone(src) };
+        Some(shared)
+    };
+    let mut slot = old;
+    lg1xx_fence_reference(&mut slot, src_ref);
+    // SAFETY: dst is a valid slot pointer, the write is sound.
+    unsafe {
+        *dst = match slot {
+            Some(arc) => arc_into_raw_mut(arc),
+            None => ptr::null_mut(),
+        };
+    }
+}
+
+/// Set the target ring for a fence over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_set_ip_type` (`lg1xx_winsys.c:1399`): set the
+/// target ring (GFX or DMA) for this fence's `WAIT_CS`. The C guards `!fence`
+/// at `:1401`, the NULL check carries it. The C mutates `fence->ip_type`
+/// through the pointer with no refcnt check (`:1402`). The `Arc` `get_mut`
+/// yields the sole owner, and the C caller mutates a freshly created fence, the
+/// sole owner (`lg1xx_context.c:989` to `:990`), so this is the Rust form of
+/// that mutation. A shared fence is a no-op, the `get_mut` returns None and the
+/// port skips the write, while the C mutates regardless, a divergence. Fences
+/// reach a shared owner through `lg1xx_fence_reference` (`lg1xx_screen.c:1513`),
+/// so a caller that references a fence and then sets its ip type would diverge,
+/// the C writing and the port skipping, though no current caller does both.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle returned by [`lg1xx_rs_fence_create`]
+/// and not yet destroyed. The NULL arm returns without a reclaim. The non-NULL
+/// arm reclaims the Arc, sets the ip type through the sole owner and hands the
+/// handle back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_set_ip_type(fence: *mut Fence, ip_type: u32) {
+    if fence.is_null() {
+        return;
+    }
+    // SAFETY: fence is non-NULL per the check above and points to the Arc the
+    // create stored, so from_raw reclaims it.
+    let mut arc = unsafe { Arc::from_raw(fence) };
+    // The C mutates fence->ip_type through the pointer (lg1xx_winsys.c:1402).
+    // The Arc get_mut yields the sole owner. The C caller mutates a freshly
+    // created fence, the sole owner (lg1xx_context.c:989 to :990).
+    if let Some(f) = Arc::get_mut(&mut arc) {
+        f.set_ip_type(ip_type);
+    }
+    // into_raw hands the handle back so the caller keeps using the original
+    // pointer, the C set-ip-type leaves the handle unchanged.
+    let _ = Arc::into_raw(arc);
+}
+
+/// Wait for a fence over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_wait` (`lg1xx_winsys.c:1436`): wait for the
+/// submission to signal. A NULL handle or a `seq` of zero is "already signalled"
+/// and returns true without the ioctl, the C `!fence || fence->seq == 0` guard
+/// (`:1443`), the NULL arm the NULL check and the `seq` arm [`Fence::wait`]. The
+/// C builds the `WAIT_CS` union (`:1449` to `:1454`), defaults a zero timeout to
+/// three seconds from now (`:1450`), fires the ioctl on the device fd (`:1456`)
+/// and returns `out.status == 0` (`:1469`). The C gates the failure on `if (r)`
+/// (`:1457`), the port carries the C failure.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
+/// arm returns true without a deref. The non-NULL arm reads the seq and fires
+/// the ioctl through [`Fence::wait`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_wait(fence: *const Fence, timeout_ns: u64) -> bool {
+    if fence.is_null() {
+        return true;
+    }
+    // SAFETY: fence is non-NULL per the check above, so the deref is valid and
+    // wait reads the seq and fires the WAIT_CS ioctl.
+    unsafe { (*fence).wait(timeout_ns) }
+}
+
+/// Return the submission sequence a fence wraps over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_get_seq` (`lg1xx_winsys.c:1476`): the submission
+/// sequence this fence wraps, zero for "already signalled". The C returns
+/// `fence ? fence->seq : 0` (`:1478`), the NULL arm the NULL check.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
+/// arm returns 0 without a deref. The non-NULL arm reads the seq through
+/// [`Fence::get_seq`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_get_seq(fence: *const Fence) -> u64 {
+    if fence.is_null() {
+        return 0;
+    }
+    // SAFETY: fence is non-NULL per the check above, so the deref is valid.
+    unsafe { (*fence).get_seq() }
 }
 
 #[cfg(test)]
@@ -1219,5 +1414,44 @@ mod tests {
         unsafe { lg1xx_rs_bo_destroy(bo) };
         // SAFETY: dev is the non-NULL handle the device create returned, release it.
         unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A NULL fence handle destroys as a no-op, sets as a no-op, waits as true
+    /// and reads the seq as 0, and a reference with a NULL slot and a NULL src
+    /// fires the `old == src` early return, the C `lg1xx_fence_destroy` NULL
+    /// guard (`if (!fence) return`, `lg1xx_winsys.c:1408`), the
+    /// `lg1xx_fence_set_ip_type` NULL guard (`if (fence)`, `:1401`), the
+    /// `lg1xx_fence_wait` NULL guard (`!fence || fence->seq == 0`, `:1443`), the
+    /// `lg1xx_fence_get_seq` NULL arm (`fence ? fence->seq : 0`, `:1478`) and
+    /// the C `lg1xx_fence_reference` `old == src` early return (`:1423`). The
+    /// early return is unobservable through the capi surface, a NULL slot and a
+    /// NULL src leave the slot NULL whether it fires or the fall-through runs,
+    /// so the arm is weak and pins only that the path does not corrupt the slot,
+    /// the same weak note the winsys self-assign test carries (`fence.rs:650`),
+    /// and the `src.is_null()` arm needs a non-NULL old, a `Ctx`, so the capi
+    /// cannot reach it here and the winsys test covers it (`fence.rs:642`). The
+    /// fence create, the reference move and the three operations on a live fence
+    /// need a `Ctx`, which no `/dev/null` device can build through the capi, so
+    /// they join the section 6.4 parity harness as a watch item.
+    ///
+    /// Negative control: dropping the `is_null()` guard in the destroy reclaims
+    /// a null Arc and fails, dropping it in the set-ip-type reclaims a null Arc
+    /// and fails, dropping it in the wait derefs NULL and fails, and dropping it
+    /// in the get-seq derefs NULL and fails.
+    #[test]
+    fn null_fence_guards_match_the_c() {
+        // SAFETY: NULL is a valid fence handle argument, the destroy is a no-op.
+        unsafe { lg1xx_rs_fence_destroy(ptr::null_mut()) };
+        // SAFETY: NULL is a valid fence handle argument, the set is a no-op.
+        unsafe { lg1xx_rs_fence_set_ip_type(ptr::null_mut(), 2) };
+        // SAFETY: NULL is a valid fence handle argument, the wait returns true.
+        assert!(unsafe { lg1xx_rs_fence_wait(ptr::null(), 0) });
+        // SAFETY: NULL is a valid fence handle argument, the get-seq returns 0.
+        assert_eq!(unsafe { lg1xx_rs_fence_get_seq(ptr::null()) }, 0);
+        let mut slot: *mut Fence = ptr::null_mut();
+        // SAFETY: the slot is NULL and src is NULL, the pointer equality early
+        // return fires and the slot stays NULL.
+        unsafe { lg1xx_rs_fence_reference(&raw mut slot, ptr::null_mut()) };
+        assert!(slot.is_null(), "the NULL src leaves the slot NULL");
     }
 }

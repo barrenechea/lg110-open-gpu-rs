@@ -36,6 +36,15 @@
  * borrow it, and the CS and Submit units will supersede it to an Arc<Ctx> to
  * feed Cs::create and Submit::create, which take a &Arc<Ctx>, as the device
  * did at Unit 19.
+ *
+ * Unit 21 opens the fence surface: the fence create, destroy, reference,
+ * set-ip-type, wait and get-seq, mirroring the C lg1xx_fence_create,
+ * lg1xx_fence_destroy, lg1xx_fence_reference, lg1xx_fence_set_ip_type,
+ * lg1xx_fence_wait and lg1xx_fence_get_seq (lg1xx_winsys.c). The fence carries
+ * the C refcnt (lg1xx_winsys.c:1342), so the fence handle is an Arc<Fence> like
+ * the BO, the create Arc::into_raws it and the destroy Arc::from_raws it. The
+ * sync-object exports and the last-submit fence land with the syncobj and
+ * submit units.
  */
 
 #ifndef LG1XX_RS_H
@@ -61,6 +70,11 @@ typedef struct lg1xx_rs_bo lg1xx_rs_bo;
  * Ctx behind the pointer, a Box the create stores and the destroy reclaims, the
  * C ctx is single-owner. The C side never sees its layout. */
 typedef struct lg1xx_rs_ctx lg1xx_rs_ctx;
+
+/* The winsys fence, opaque to the C side. The lg1xx-capi crate owns the Rust
+ * Fence behind the pointer, an Arc whose strong count is the C refcnt
+ * (lg1xx_winsys.c:1342). The C side never sees its layout. */
+typedef struct lg1xx_rs_fence lg1xx_rs_fence;
 
 /* Mirror of the C struct lg1xx_device_info (lg1xx_winsys.h:50): the GPU and
  * device info read once at device creation. The field order and types follow
@@ -228,6 +242,40 @@ void lg1xx_rs_ctx_bo_list_add(lg1xx_rs_ctx *ctx, lg1xx_rs_bo *bo);
  * existing handle when one is set, else builds the shared bo-list from the ring
  * and fence BOs and the registered global BOs and CREATEs it once. */
 uint32_t lg1xx_rs_ctx_bo_list_create(lg1xx_rs_ctx *ctx);
+
+/* Create a fence, mirroring the C lg1xx_fence_create (lg1xx_winsys.c:1346).
+ * Wraps the submission seq in a fence over the context, the device and ctx id
+ * from the ctx, the ip type GFX and the refcnt 1, the Arc strong count. The C
+ * guards a NULL ctx, the Rust Fence::create takes a &Ctx, the reference type
+ * carries that guard, so the caller passes a non-NULL ctx. */
+lg1xx_rs_fence *lg1xx_rs_fence_create(const lg1xx_rs_ctx *ctx, uint64_t seq);
+
+/* Destroy a fence, mirroring the C lg1xx_fence_destroy (lg1xx_winsys.c:1406).
+ * A NULL handle is a no-op, the C if (!fence) return. Releases the Arc
+ * reference, and at a zero strong count frees the allocation, the C --refcnt
+ * and FREE. */
+void lg1xx_rs_fence_destroy(lg1xx_rs_fence *fence);
+
+/* Move a fence reference into a slot, mirroring the C lg1xx_fence_reference
+ * (lg1xx_winsys.c:1419). Returns early when the slot already holds src, the C
+ * old == src arm, else stores src and releases the old, the C refcnt dance. */
+void lg1xx_rs_fence_reference(lg1xx_rs_fence **dst, lg1xx_rs_fence *src);
+
+/* Set the target ring for a fence, mirroring the C lg1xx_fence_set_ip_type
+ * (lg1xx_winsys.c:1399). A NULL handle is a no-op, the C if (fence) guard. Sets
+ * the ip type (GFX or DMA) for this fence's WAIT_CS. */
+void lg1xx_rs_fence_set_ip_type(lg1xx_rs_fence *fence, uint32_t ip_type);
+
+/* Wait for a fence, mirroring the C lg1xx_fence_wait (lg1xx_winsys.c:1436). A
+ * NULL handle or a seq of zero is already signalled and returns true without
+ * the ioctl, the C !fence || seq == 0 guard. A zero timeout defaults to three
+ * seconds from now. Returns true if signalled. */
+bool lg1xx_rs_fence_wait(const lg1xx_rs_fence *fence, uint64_t timeout_ns);
+
+/* Return the submission sequence a fence wraps, mirroring the C
+ * lg1xx_fence_get_seq (lg1xx_winsys.c:1476). A NULL handle returns 0, the C
+ * fence ? fence->seq : 0 arm. Zero means already signalled. */
+uint64_t lg1xx_rs_fence_get_seq(const lg1xx_rs_fence *fence);
 
 #ifdef __cplusplus
 }
