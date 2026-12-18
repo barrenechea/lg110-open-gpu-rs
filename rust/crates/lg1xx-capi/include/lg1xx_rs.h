@@ -79,6 +79,20 @@
  * (:2045). The lg1xx_rs_submit_sync struct mirrors the C lg1xx_submit_sync
  * (lg1xx_winsys.h:392) as a pointer-plus-count pair, and a layout check pins it
  * against the Rust SubmitSyncC.
+ *
+ * Unit 25 closes the buffer object surface: the CPU and GPU VA mapping, the
+ * idle wait, the metadata setters, the prime export and import, the creation
+ * info and tiling queries, and the read-wait deadline helper, mirroring the C
+ * lg1xx_bo_map, lg1xx_bo_map_fresh, lg1xx_bo_unmap, lg1xx_bo_va_map,
+ * lg1xx_bo_va_unmap, lg1xx_bo_wait_idle, lg1xx_bo_set_metadata_full,
+ * lg1xx_bo_set_metadata, lg1xx_bo_export_fd, lg1xx_bo_import_fd,
+ * lg1xx_bo_query_info, lg1xx_bo_get_tiling and lg1xx_read_wait_deadline_ns
+ * (lg1xx_winsys.c). The lg1xx_rs_bo_info struct mirrors the C lg1xx_bo_info
+ * (lg1xx_winsys.h:192) and a layout check pins it against the Rust BoInfo. The
+ * fresh CPU mapping entry lg1xx_rs_bo_map_fresh hands the owned CpuMap
+ * pointer to the C caller, which munmaps it, the C contract, so the CpuMap
+ * Drop is prevented to avoid a double munmap. The bo accessors are const and
+ * the mutators mut, joining the unit 23 convention.
  */
 
 #ifndef LG1XX_RS_H
@@ -288,6 +302,109 @@ const lg1xx_rs_device *lg1xx_rs_bo_winsys(const lg1xx_rs_bo *bo);
 /* Return a buffer object's GPU VA, mirroring the C lg1xx_bo_va
  * (lg1xx_winsys.c:809). A NULL handle returns 0, the C NULL arm. */
 uint64_t lg1xx_rs_bo_va(const lg1xx_rs_bo *bo);
+
+/* Map a buffer object into the CPU address space, mirroring the C
+ * lg1xx_bo_map (lg1xx_winsys.c:648). Returns the cached mapping when set, else
+ * fires the GEM_MMAP ioctl and mmaps the region over the device fd, caching it,
+ * and returns MAP_FAILED after the bounded S4 retries (:695). The C carries no
+ * NULL-handle guard, so the handle must be valid. The BO caches the mapping,
+ * released with lg1xx_rs_bo_unmap or lg1xx_rs_bo_destroy. */
+void *lg1xx_rs_bo_map(const lg1xx_rs_bo *bo);
+
+/* Map a buffer object into the CPU address space without caching, mirroring the
+ * C lg1xx_bo_map_fresh (lg1xx_winsys.c:699). A NULL handle returns MAP_FAILED,
+ * the C !bo arm (:705). Otherwise fires the GEM_MMAP ioctl and mmaps a fresh
+ * region, returning MAP_FAILED on either failure (:712, :720). The caller owns
+ * the returned mapping and releases it with munmap, the C contract, so the Rust
+ * CpuMap Drop is prevented to avoid a double munmap. */
+void *lg1xx_rs_bo_map_fresh(const lg1xx_rs_bo *bo);
+
+/* Release a buffer object's cached CPU mapping, mirroring the C
+ * lg1xx_bo_unmap (lg1xx_winsys.c:724). Munmaps the cached region and resets it,
+ * an unmapped BO a no-op (:726). The C carries no NULL-handle guard, so the
+ * handle must be valid. */
+void lg1xx_rs_bo_unmap(const lg1xx_rs_bo *bo);
+
+/* Map a buffer object into the GPU virtual address space, mirroring the C
+ * lg1xx_bo_va_map (lg1xx_winsys.c:733). Fires the GEM_VA map ioctl over the
+ * device fd, records the VA on the BO on success (:757) and returns it, or 0 on
+ * failure after an fprintf (:754). The C carries no NULL-handle guard, so the
+ * handle must be valid. */
+uint64_t lg1xx_rs_bo_va_map(lg1xx_rs_bo *bo, uint64_t va_address,
+                            uint64_t offset_in_bo, uint64_t map_size,
+                            uint32_t flags);
+
+/* Unmap a buffer object from the GPU virtual address space, mirroring the C
+ * lg1xx_bo_va_unmap (lg1xx_winsys.c:762). A zero va_address is a no-op, the C
+ * !va_address arm (:766). Otherwise fires the GEM_VA unmap ioctl, returns the
+ * interval to the VA manager under the knob and clears the BO VA when it
+ * matches. The C carries no NULL-handle guard on the BO, so it must be valid. */
+void lg1xx_rs_bo_va_unmap(lg1xx_rs_bo *bo, uint64_t va_address);
+
+/* Wait for the GPU to finish writing a buffer object, mirroring the C
+ * lg1xx_bo_wait_idle (lg1xx_winsys.c:815). A zero timeout defaults to three
+ * seconds from now (:823). Fires the GEM_WAIT_IDLE ioctl and returns -errno on
+ * failure (:830) or the out status (:837). The C carries no NULL-handle guard,
+ * so the handle must be valid. */
+int lg1xx_rs_bo_wait_idle(const lg1xx_rs_bo *bo, uint64_t timeout_ns);
+
+/* Set a buffer object's full metadata, mirroring the C
+ * lg1xx_bo_set_metadata_full (lg1xx_winsys.c:849). A NULL handle returns
+ * -EINVAL, the C !bo || !bo->ws arm (:856). Returns -EINVAL when size_metadata
+ * exceeds the 256-byte data array before the ioctl (:864), memcpy's
+ * size_metadata bytes from umd_metadata when non-zero (:872), fires the
+ * GEM_METADATA ioctl and returns -errno on failure (:877) or 0. */
+int lg1xx_rs_bo_set_metadata_full(const lg1xx_rs_bo *bo, uint64_t flags,
+                                  uint64_t tiling_info, uint32_t size_metadata,
+                                  const uint32_t *umd_metadata);
+
+/* Set a buffer object's tiling metadata, mirroring the C lg1xx_bo_set_metadata
+ * (lg1xx_winsys.c:883). Delegates to lg1xx_rs_bo_set_metadata_full with zero
+ * flags, a zero size and a null metadata. A NULL handle returns -EINVAL, the C
+ * reaching it through the delegated full setter's guard (:856). */
+int lg1xx_rs_bo_set_metadata(const lg1xx_rs_bo *bo, uint64_t tiling_info);
+
+/* Export a buffer object as a dmabuf fd, mirroring the C lg1xx_bo_export_fd
+ * (lg1xx_winsys.c:891). A NULL handle returns -1, the C !bo || !bo->ws ||
+ * !bo->handle arm (:896). Otherwise fires the core PRIME_HANDLE_TO_FD ioctl with
+ * DRM_CLOEXEC and returns -1 on failure (:908) or the fd (:911). The caller
+ * owns the returned fd and closes it. */
+int lg1xx_rs_bo_export_fd(const lg1xx_rs_bo *bo);
+
+/* Import a dmabuf fd as a buffer object, mirroring the C lg1xx_bo_import_fd
+ * (lg1xx_winsys.c:915). Fires the core PRIME_FD_TO_HANDLE ioctl over the device
+ * fd and returns NULL on failure (:922). Otherwise builds the BO over the
+ * device, backfills the size from the creation info under G5 and runs the S4
+ * opt-in map probe. The C carries no NULL-handle guard on the winsys, so the
+ * device must be valid. Returns the BO handle. */
+lg1xx_rs_bo *lg1xx_rs_bo_import_fd(const lg1xx_rs_device *dev, int fd);
+
+/* Mirror of the C struct lg1xx_bo_info (lg1xx_winsys.h:192): the creation info
+ * of a BO returned by lg1xx_rs_bo_query_info. The field order and types follow
+ * the C, the four uint64_t fields as uint64_t, so the layout matches the Rust
+ * BoInfo the lg1xx-winsys crate returns. A layout check in the lg1xx-capi tests
+ * pins the two together, the device_info layout-check precedent. */
+struct lg1xx_rs_bo_info {
+    /* Authoritative allocation size, the value the import backfills. */
+    uint64_t size;
+    uint64_t alignment;
+    uint64_t domains;
+    uint64_t flags;
+};
+
+/* Query a buffer object's creation info, mirroring the C lg1xx_bo_query_info
+ * (lg1xx_winsys.c:990). A NULL handle returns -EINVAL, the C !bo || !bo->ws ||
+ * !bo->handle || !info arm (:996). Otherwise fires the GEM_OP
+ * GET_GEM_CREATE_INFO ioctl and returns -errno on failure (:1005) or fills the
+ * info and returns 0. */
+int lg1xx_rs_bo_query_info(const lg1xx_rs_bo *bo, struct lg1xx_rs_bo_info *info);
+
+/* Read a buffer object's tiling flags, mirroring the C lg1xx_bo_get_tiling
+ * (lg1xx_winsys.c:1016). A NULL handle returns -EINVAL, the C !bo || !bo->ws ||
+ * !bo->handle || !tiling_info arm (:1021). Otherwise fires the GEM_METADATA
+ * GET_METADATA ioctl and returns -errno on failure (:1029) or writes the tiling
+ * and returns 0. */
+int lg1xx_rs_bo_get_tiling(const lg1xx_rs_bo *bo, uint64_t *tiling_info);
 
 /* Create a context, mirroring the C lg1xx_ctx_create (lg1xx_winsys.c:1082).
  * Allocates the kernel context with CTX(ALLOC_CTX) at normal priority, then
@@ -499,6 +616,13 @@ uint64_t lg1xx_rs_submit_read_fence(const lg1xx_rs_submit *submit,
  * lg1xx_submit_last_seq (lg1xx_winsys.c:2110). A NULL handle returns 0, the C
  * ternary arm. */
 uint64_t lg1xx_rs_submit_last_seq(const lg1xx_rs_submit *submit);
+
+/* Return the read-wait deadline, mirroring the C lg1xx_read_wait_deadline_ns
+ * (lg1xx_winsys.c:103). Reads LG1XX_READ_WAIT_MS per call and returns the
+ * deadline now_ns() + ms milliseconds, defaulting 3000 ms for an unset or empty
+ * value (:106). The readback path feeds this to lg1xx_rs_fence_wait and the
+ * read path to lg1xx_rs_bo_wait_idle. */
+uint64_t lg1xx_rs_read_wait_deadline_ns(void);
 
 #ifdef __cplusplus
 }

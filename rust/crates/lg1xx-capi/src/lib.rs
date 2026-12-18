@@ -80,6 +80,21 @@
 //! (`lg1xx_winsys.h:392`) as a pointer-plus-count pair over the Rust
 //! `SubmitSync` slices.
 //!
+//! Unit 25 closes the buffer object surface: the CPU and GPU VA mapping, the
+//! idle wait, the metadata setters, the prime export and import, the creation
+//! info and tiling queries, and the read-wait deadline helper, mirroring the C
+//! `lg1xx_bo_map`, `lg1xx_bo_map_fresh`, `lg1xx_bo_unmap`, `lg1xx_bo_va_map`,
+//! `lg1xx_bo_va_unmap`, `lg1xx_bo_wait_idle`, `lg1xx_bo_set_metadata_full`,
+//! `lg1xx_bo_set_metadata`, `lg1xx_bo_export_fd`, `lg1xx_bo_import_fd`,
+//! `lg1xx_bo_query_info`, `lg1xx_bo_get_tiling` and
+//! `lg1xx_read_wait_deadline_ns` (`lg1xx_winsys.c`). The `lg1xx_rs_bo_info`
+//! struct mirror and its layout check pin the C `lg1xx_bo_info`
+//! (`lg1xx_winsys.h:192`) against the Rust `BoInfo`. The fresh CPU mapping
+//! entry `lg1xx_rs_bo_map_fresh` hands the owned `CpuMap` pointer to the C
+//! caller, which `munmap`s it, the C contract, so the `CpuMap` `Drop` is
+//! prevented to avoid a double `munmap`. The bo accessors are `const` and the
+//! mutators `mut`, joining the unit 23 convention.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -90,11 +105,13 @@ use std::os::fd::BorrowedFd;
 use std::ptr;
 use std::sync::Arc;
 
-use lg1xx_winsys::bo::{Bo, lg1xx_bo_reference};
+use rustix::io::Errno;
+
+use lg1xx_winsys::bo::{Bo, BoInfo, lg1xx_bo_reference};
 use lg1xx_winsys::cs::Cs;
 use lg1xx_winsys::ctx::Ctx;
 use lg1xx_winsys::device::{Device, DeviceInfo};
-use lg1xx_winsys::fence::{Fence, lg1xx_fence_reference};
+use lg1xx_winsys::fence::{Fence, lg1xx_fence_reference, lg1xx_read_wait_deadline_ns};
 use lg1xx_winsys::submit::{Submit, SubmitSync};
 
 /// The C-ABI mirror of the C `struct lg1xx_submit_sync` (`lg1xx_winsys.h:392`):
@@ -528,6 +545,16 @@ fn arc_into_raw_mut<T>(arc: Arc<T>) -> *mut T {
     Arc::into_raw(arc).cast_mut()
 }
 
+/// The C `MAP_FAILED` sentinel, `(void *)-1`.
+///
+/// The C `lg1xx_bo_map` (`lg1xx_winsys.c:695`) and `lg1xx_bo_map_fresh`
+/// (`:706`, `:712`, `:720`) return `MAP_FAILED` on failure. The C callers
+/// compare the return against `MAP_FAILED` and never dereference it, so the
+/// exposed-provenance pointer carries the `-1` bit pattern without a cast.
+fn map_failed() -> *mut u8 {
+    ptr::with_exposed_provenance_mut::<u8>(usize::MAX)
+}
+
 /// Create a buffer object over the C ABI.
 ///
 /// Mirrors the C `lg1xx_bo_create` (`lg1xx_winsys.c:551`): fire the GEM create
@@ -722,6 +749,415 @@ pub unsafe extern "C" fn lg1xx_rs_bo_va(bo: *const Bo) -> u64 {
     }
     // SAFETY: bo is non-NULL per the check above, so the deref is valid.
     unsafe { (*bo).va() }
+}
+
+/// Map a buffer object into the CPU address space over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_map` (`lg1xx_winsys.c:648`): the C returns the
+/// cached `bo->map` when set (`:657`), else fires the `GEM_MMAP` ioctl and
+/// `mmap`s the region over the device fd, caching it (`:674` to `:687`), and
+/// returns `MAP_FAILED` after the bounded S4 retries (`:695`). The port
+/// returns the [`Bo::map`] cached byte view, the `Err` the C `MAP_FAILED`. The
+/// C carries no in-function NULL-handle guard, so the port relies on the
+/// contract and a NULL handle is UB on the port side. The C `fprintf` S4
+/// self-check diagnostic (`:689`) is printed by [`Bo::map`] through the log
+/// sink. The `const` handle is the read-only convention, [`Bo::map`] being
+/// `&self` over the `Mutex` cache (`bo.rs:130`).
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle returned by [`lg1xx_rs_bo_create`] or
+/// [`lg1xx_rs_bo_from_handle`] and not yet destroyed. The C reads `bo->map`
+/// with no NULL check. The caller owns the returned mapping, the BO caching
+/// it, released with [`lg1xx_rs_bo_unmap`] or [`lg1xx_rs_bo_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_map(bo: *const Bo) -> *mut u8 {
+    // SAFETY: bo is a valid BO handle per the contract, the deref is valid and
+    // map returns the cached byte view, the C lg1xx_bo_map (lg1xx_winsys.c:648).
+    match unsafe { (*bo).map() } {
+        Ok(ptr) => ptr,
+        Err(_) => map_failed(),
+    }
+}
+
+/// Map a buffer object into the CPU address space without caching over the C
+/// ABI.
+///
+/// Mirrors the C `lg1xx_bo_map_fresh` (`lg1xx_winsys.c:699`): the C guards
+/// `!bo` and returns `MAP_FAILED` (`:705` to `:706`), fires the `GEM_MMAP`
+/// ioctl (`:709`) and `mmap`s a fresh region the caller `munmap`s (`:715`),
+/// returning `MAP_FAILED` on either failure (`:712`, `:720`). The port guards
+/// the NULL handle like the C. The [`Bo::map_fresh`] owned `CpuMap` replaces
+/// the caller `munmap`, so the entry prevents the `CpuMap` `Drop` from
+/// releasing the region and hands the pointer to the C caller, which releases
+/// it, the C contract, avoiding a double `munmap`. The C `fprintf` diagnostics
+/// (`:711`, `:718`) are printed by [`Bo::map_fresh`] through the log sink.
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
+/// at `:705`. The caller owns the returned mapping and releases it with
+/// `munmap`, the C contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_map_fresh(bo: *const Bo) -> *mut u8 {
+    if bo.is_null() {
+        return map_failed();
+    }
+    // SAFETY: bo is non-NULL per the check above, the deref is valid and
+    // map_fresh maps a fresh region, the C lg1xx_bo_map_fresh
+    // (lg1xx_winsys.c:699).
+    match unsafe { (*bo).map_fresh() } {
+        Ok(map) => {
+            let ptr = map.as_ptr();
+            // The C returns a fresh void * the caller munmaps
+            // (lg1xx_winsys.c:960), so the entry prevents the CpuMap Drop from
+            // munmap-ing the region and hands the pointer to the C caller, the
+            // C contract, avoiding a double munmap.
+            #[expect(
+                clippy::mem_forget,
+                reason = "the C caller munmaps the fresh mapping, the Drop would double munmap"
+            )]
+            {
+                std::mem::forget(map);
+            }
+            ptr
+        }
+        Err(_) => map_failed(),
+    }
+}
+
+/// Release a buffer object's cached CPU mapping over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_unmap` (`lg1xx_winsys.c:724`): the C `munmap`s the
+/// cached region and resets `bo->map` to `MAP_FAILED` (`:726` to `:729`), an
+/// unmapped BO a no-op. The port drops the owned `CpuMap`, whose `Drop`
+/// `munmap`s, through [`Bo::unmap`]. The C carries no in-function
+/// NULL-handle guard, so the port relies on the contract and a NULL handle is
+/// UB on the port side. The `const` handle is the read-only convention,
+/// [`Bo::unmap`] being `&self` over the `Mutex` cache (`bo.rs:130`).
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle and not yet destroyed. The C reads `bo->map`
+/// with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_unmap(bo: *const Bo) {
+    // SAFETY: bo is a valid BO handle per the contract, the deref is valid and
+    // unmap releases the cached CPU mapping, the C lg1xx_bo_unmap
+    // (lg1xx_winsys.c:724).
+    unsafe { (*bo).unmap() }
+}
+
+/// Map a buffer object into the GPU virtual address space over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_va_map` (`lg1xx_winsys.c:733`): the C fires the
+/// `GEM_VA` map ioctl over the device fd (`:746`), records `bo->va` on success
+/// (`:757`) and returns the VA, or 0 on failure after an `fprintf` (`:748` to
+/// `:754`). The port returns the [`Bo::va_map`] mapped VA, the `Err` the C 0
+/// return, and the C failure `fprintf` is printed by [`Bo::va_map`] through
+/// the log sink. The C carries no in-function NULL-handle guard, so the port
+/// relies on the contract and a NULL handle is UB on the port side. The `mut`
+/// handle is the mutator convention, [`Bo::va_map`] being `&mut self`.
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle and not yet destroyed. The C reads `bo->handle`
+/// with no NULL check. The caller owns the returned VA.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_va_map(
+    bo: *mut Bo,
+    va_address: u64,
+    offset_in_bo: u64,
+    map_size: u64,
+    flags: u32,
+) -> u64 {
+    // SAFETY: bo is a valid BO handle per the contract, the deref is valid and
+    // va_map borrows the BO mutably, the C lg1xx_bo_va_map
+    // (lg1xx_winsys.c:733). The Err arm is the C 0 failure return, the u64
+    // default.
+    unsafe { (*bo).va_map(va_address, offset_in_bo, map_size, flags) }.unwrap_or_default()
+}
+
+/// Unmap a buffer object from the GPU virtual address space over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_va_unmap` (`lg1xx_winsys.c:762`): the C guards a
+/// zero `va_address` as a no-op (`:766` to `:767`), fires the `GEM_VA` unmap
+/// ioctl (`:782`), returns the interval to the VA manager under the knob
+/// (`:801`) and clears `bo->va` when it matches (`:804`). The port carries all
+/// of that through [`Bo::va_unmap`]. The C carries no in-function
+/// NULL-handle guard on the BO, so the port relies on the contract and a NULL
+/// handle is UB on the port side. The `mut` handle is the mutator convention,
+/// [`Bo::va_unmap`] being `&mut self`.
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle and not yet destroyed. The C reads
+/// `bo->handle` with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_va_unmap(bo: *mut Bo, va_address: u64) {
+    // SAFETY: bo is a valid BO handle per the contract, the deref is valid and
+    // va_unmap borrows the BO mutably, the C lg1xx_bo_va_unmap
+    // (lg1xx_winsys.c:762).
+    unsafe { (*bo).va_unmap(va_address) }
+}
+
+/// Wait for the GPU to finish writing a buffer object over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_wait_idle` (`lg1xx_winsys.c:815`): the C builds the
+/// `GEM_WAIT_IDLE` union (`:817`), defaults a zero timeout to three seconds
+/// from now (`:823`), fires the ioctl (`:825`) and returns `-errno` on failure
+/// (`:830`) or `out.status` (`:837`). The port carries that through
+/// [`Bo::wait_idle`]. The C carries no in-function NULL-handle guard, so the
+/// port relies on the contract and a NULL handle is UB on the port side. The
+/// `const` handle is the read-only convention, [`Bo::wait_idle`] being
+/// `&self`.
+///
+/// # Safety
+///
+/// `bo` must be a valid BO handle and not yet destroyed. The C reads `bo->handle`
+/// with no NULL check.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_wait_idle(bo: *const Bo, timeout_ns: u64) -> c_int {
+    // SAFETY: bo is a valid BO handle per the contract, the deref is valid and
+    // wait_idle fires the GEM_WAIT_IDLE ioctl, the C lg1xx_bo_wait_idle
+    // (lg1xx_winsys.c:815).
+    unsafe { (*bo).wait_idle(timeout_ns) }
+}
+
+/// The GEM metadata data byte bound, the capi owner of the metadata size
+/// bound, pinned to the uapi array by a test.
+///
+/// The uapi `GemMetadataData.data` is a `[u32; 64]` array
+/// (`lg1xx-uapi/src/types.rs:244`), 256 bytes, the C rejects a
+/// `size_metadata` past `sizeof(md.data.data)` before the memcpy
+/// (`lg1xx_winsys.c:864`), and the Rust method enforces the same bound from
+/// the same array (`bo.rs:713`). The guard in `set_metadata_full` checks
+/// against this const.
+const METADATA_DATA_MAX_BYTES: u32 = 256;
+
+/// Set a buffer object's full metadata over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_set_metadata_full` (`lg1xx_winsys.c:849`): the C
+/// guards `!bo || !bo->ws` and returns `-EINVAL` (`:856` to `:857`), returns
+/// `-EINVAL` when `size_metadata` exceeds the 256-byte data array before the
+/// ioctl (`:864` to `:865`), memcpy's `size_metadata` bytes from
+/// `umd_metadata` when non-zero (`:872` to `:873`), fires the `GEM_METADATA`
+/// ioctl (`:875`) and returns `-errno` on failure (`:877`) or 0. The port
+/// guards the NULL bo and the oversized size like the C, the owned
+/// `Arc<Device>` carrying the `!bo->ws` arm, and carries the metadata through
+/// [`Bo::set_metadata_full`], which applies the same bounds and copy. The C
+/// `umd_metadata` array plus a byte count becomes a `&[u32]` slice of
+/// `ceil(size_metadata / 4)` words, the byte range the C memcpy reads. A zero
+/// size yields an empty slice, the C `lg1xx_bo_set_metadata` passing a NULL
+/// array with a zero size (`:887`).
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
+/// at `:856`. `umd_metadata` must be NULL or point to `ceil(size_metadata / 4)`
+/// `u32` words, non-null when `size_metadata` is greater than zero, the C
+/// caller supplying the 64-word array (`lg1xx_screen.c:1091`), alive for the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_set_metadata_full(
+    bo: *const Bo,
+    flags: u64,
+    tiling_info: u64,
+    size_metadata: u32,
+    umd_metadata: *const u32,
+) -> c_int {
+    if bo.is_null() {
+        // The C returns -EINVAL for a NULL bo or winsys
+        // (lg1xx_winsys.c:856-857).
+        return -Errno::INVAL.raw_os_error();
+    }
+    // The C rejects a size past the data array before the memcpy
+    // (lg1xx_winsys.c:864), so the port rejects before building the slice, and
+    // the slice length stays within the array the C caller supplies
+    // (lg1xx_screen.c:1091). The bound is METADATA_DATA_MAX_BYTES, the single
+    // owner pinned to the uapi array by a test.
+    if size_metadata > METADATA_DATA_MAX_BYTES {
+        return -Errno::INVAL.raw_os_error();
+    }
+    // INFALLIBLE: size_metadata is a u32 and usize is 64-bit on the targets,
+    // so the conversion never fails.
+    let len = usize::try_from(size_metadata)
+        .unwrap_or(usize::MAX)
+        .div_ceil(4);
+    // A zero size yields an empty slice over a dangling non-null pointer, since
+    // from_raw_parts rejects a null pointer even at length zero, and the C
+    // lg1xx_bo_set_metadata passes a NULL array with a zero size
+    // (lg1xx_winsys.c:887).
+    let base = if size_metadata == 0 {
+        ptr::dangling::<u32>()
+    } else {
+        umd_metadata
+    };
+    // SAFETY: base is non-null and aligned, and valid for len u32 words per the
+    // # Safety contract above, len at most 64 under the bound above and the C
+    // caller supplying the 64-word umd_metadata array (lg1xx_screen.c:1091), so
+    // from_raw_parts is in range.
+    let meta: &[u32] = unsafe { std::slice::from_raw_parts(base, len) };
+    // SAFETY: bo is non-NULL per the check above, the deref is valid and
+    // set_metadata_full fires the GEM_METADATA ioctl, the C
+    // lg1xx_bo_set_metadata_full (lg1xx_winsys.c:849).
+    unsafe { (*bo).set_metadata_full(flags, tiling_info, size_metadata, meta) }
+}
+
+/// Set a buffer object's tiling metadata over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_set_metadata` (`lg1xx_winsys.c:883`): the C
+/// delegates to `lg1xx_bo_set_metadata_full` with zero flags, a zero size and a
+/// NULL metadata (`:887`), the comment (`:885` to `:886`) recording that this
+/// sends the same bytes as the old implementation. The C function itself
+/// carries no in-function NULL-handle guard but reaches `-EINVAL` for a NULL
+/// bo through the delegated full setter's guard (`:856`), so the C is NULL
+/// safe, and the port guards the NULL handle to match, returning `-EINVAL`.
+/// The port delegates through [`Bo::set_metadata`], which calls
+/// `set_metadata_full` with the empty slice.
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The port
+/// guards the NULL handle like the C.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_set_metadata(bo: *const Bo, tiling_info: u64) -> c_int {
+    if bo.is_null() {
+        // The C reaches -EINVAL for a NULL bo through the delegated full
+        // setter's guard (lg1xx_winsys.c:856), so the port guards to match.
+        return -Errno::INVAL.raw_os_error();
+    }
+    // SAFETY: bo is non-NULL per the check above, the deref is valid and
+    // set_metadata delegates to set_metadata_full with zero flags, zero size
+    // and a null metadata, the C lg1xx_bo_set_metadata (lg1xx_winsys.c:883).
+    unsafe { (*bo).set_metadata(tiling_info) }
+}
+
+/// Export a buffer object as a dmabuf fd over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_export_fd` (`lg1xx_winsys.c:891`): the C guards
+/// `!bo || !bo->ws || !bo->handle` and returns -1 (`:896` to `:897`), fires the
+/// core `PRIME_HANDLE_TO_FD` ioctl with `DRM_CLOEXEC` (`:902` to `:905`) and
+/// returns -1 on failure after an `fprintf` (`:907` to `:908`) or the fd
+/// (`:911`). The port guards the NULL bo like the C, the owned `Arc<Device>`
+/// carrying the `!bo->ws` arm and [`Bo::export_fd`] checking the zero handle,
+/// and carries the export through [`Bo::export_fd`]. The C failure `fprintf`
+/// is printed by [`Bo::export_fd`] through the log sink.
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
+/// at `:896`. The caller owns the returned fd and closes it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_export_fd(bo: *const Bo) -> c_int {
+    if bo.is_null() {
+        // The C returns -1 for a NULL bo, winsys or zero handle
+        // (lg1xx_winsys.c:896-897).
+        return -1;
+    }
+    // SAFETY: bo is non-NULL per the check above, the deref is valid and
+    // export_fd fires the PRIME_HANDLE_TO_FD ioctl, the C lg1xx_bo_export_fd
+    // (lg1xx_winsys.c:891).
+    unsafe { (*bo).export_fd() }
+}
+
+/// Import a dmabuf fd as a buffer object over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_import_fd` (`lg1xx_winsys.c:915`): the C fires the
+/// core `PRIME_FD_TO_HANDLE` ioctl over `ws->fd` (`:920` to `:922`), returns
+/// NULL on failure, calloc's the BO and sets the device, handle, size 0, map
+/// `MAP_FAILED`, va 0 and refcnt 1 (`:924` to `:932`), backfills the size from
+/// the creation info under G5 (`:938` to `:943`) and runs the S4 opt-in map
+/// probe (`:950` to `:963`). The port carries that through [`Bo::import_fd`],
+/// the owned `Arc<Bo>` the refcnt. The C carries no in-function NULL-handle
+/// guard on the winsys, dereferencing `ws->fd`, so the port relies on the
+/// contract and a NULL device is UB on the port side, the `arc_clone`
+/// deref. The device handle is `const`, the read-only convention, the C
+/// reading `ws->fd` without mutation.
+///
+/// # Safety
+///
+/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
+/// not yet destroyed. `fd` must be a valid dmabuf fd. The caller owns the
+/// returned handle and releases it with [`lg1xx_rs_bo_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_import_fd(dev: *const Device, fd: c_int) -> *mut Bo {
+    // SAFETY: dev is a valid device handle per the contract, arc_clone shares
+    // the device Arc, the C derefs ws->fd with no NULL check
+    // (lg1xx_winsys.c:921), and Bo::import_fd fires the PRIME_FD_TO_HANDLE
+    // ioctl.
+    match Bo::import_fd(unsafe { arc_clone(dev.cast_mut()) }, fd) {
+        Ok(bo) => arc_into_raw_mut(bo),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Query a buffer object's creation info over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_query_info` (`lg1xx_winsys.c:990`): the C guards
+/// `!bo || !bo->ws || !bo->handle || !info` and returns `-EINVAL` (`:996` to
+/// `:997`), fires the `GEM_OP` `GET_GEM_CREATE_INFO` ioctl (`:999` to `:1003`)
+/// and returns `-errno` on failure (`:1005`) or fills the info and returns 0
+/// (`:1007` to `:1011`). The port guards the NULL bo like the C, the owned
+/// `Arc<Device>` carrying the `!bo->ws` arm, [`Bo::query_info`] checking the
+/// zero handle and the `&mut` carrying the `!info` arm, and carries the query
+/// through [`Bo::query_info`], mapping the `Err` to the C negative errno.
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
+/// at `:996`. `info` must point to a valid [`BoInfo`] the call fills.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_query_info(bo: *const Bo, info: *mut BoInfo) -> c_int {
+    if bo.is_null() {
+        // The C returns -EINVAL for a NULL bo, winsys, zero handle or info
+        // (lg1xx_winsys.c:996-997).
+        return -Errno::INVAL.raw_os_error();
+    }
+    // SAFETY: info is a valid out pointer per the contract, the C guards
+    // !info (lg1xx_winsys.c:996), the port relies on the contract.
+    let info_ref = unsafe { &mut *info };
+    // SAFETY: bo is non-NULL per the check above, the deref is valid and
+    // query_info fires the GEM_OP ioctl, the C lg1xx_bo_query_info
+    // (lg1xx_winsys.c:990).
+    match unsafe { (*bo).query_info(info_ref) } {
+        Ok(()) => 0,
+        // INFALLIBLE: query_info returns Err only from an Errno, the zero
+        // handle (bo.rs:273) or the ioctl errno, so raw_os_error is always Some.
+        Err(err) => -err.raw_os_error().unwrap_or(-1),
+    }
+}
+
+/// Read a buffer object's tiling flags over the C ABI.
+///
+/// Mirrors the C `lg1xx_bo_get_tiling` (`lg1xx_winsys.c:1016`): the C guards
+/// `!bo || !bo->ws || !bo->handle || !tiling_info` and returns `-EINVAL`
+/// (`:1021` to `:1022`), fires the `GEM_METADATA` `GET_METADATA` ioctl (`:1024`
+/// to `:1027`) and returns `-errno` on failure (`:1029`) or writes the tiling
+/// and returns 0 (`:1031` to `:1032`). The port guards the NULL bo like the C,
+/// the owned `Arc<Device>` carrying the `!bo->ws` arm, [`Bo::get_tiling`]
+/// checking the zero handle and the `&mut` carrying the `!tiling_info` arm,
+/// and carries the read through [`Bo::get_tiling`].
+///
+/// # Safety
+///
+/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
+/// at `:1021`. `tiling_info` must point to a valid `u64` the call fills.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_bo_get_tiling(bo: *const Bo, tiling_info: *mut u64) -> c_int {
+    if bo.is_null() {
+        // The C returns -EINVAL for a NULL bo, winsys, zero handle or
+        // tiling_info (lg1xx_winsys.c:1021-1022).
+        return -Errno::INVAL.raw_os_error();
+    }
+    // SAFETY: tiling_info is a valid out pointer per the contract, the C
+    // guards !tiling_info (lg1xx_winsys.c:1021), the port relies on the
+    // contract.
+    let tiling_ref = unsafe { &mut *tiling_info };
+    // SAFETY: bo is non-NULL per the check above, the deref is valid and
+    // get_tiling fires the GEM_METADATA ioctl, the C lg1xx_bo_get_tiling
+    // (lg1xx_winsys.c:1016).
+    unsafe { (*bo).get_tiling(tiling_ref) }
 }
 
 /// Create a context over the C ABI.
@@ -1665,10 +2101,24 @@ pub unsafe extern "C" fn lg1xx_rs_submit_last_seq(submit: *const Submit) -> u64 
     unsafe { (*submit).last_seq() }
 }
 
+/// Return the read-wait deadline over the C ABI.
+///
+/// Mirrors the C `lg1xx_read_wait_deadline_ns` (`lg1xx_winsys.c:103`): read
+/// `LG1XX_READ_WAIT_MS` per call and return the deadline `now_ns() + ms`
+/// milliseconds, the C defaulting 3000 ms for an unset or empty value (`:106`)
+/// and the `+` wrapping (`:108`). The readback path (`lg1xx_context.c:5252`,
+/// `:5969`) feeds this to `lg1xx_fence_wait`, and the read path (`:5956`) to
+/// `lg1xx_bo_wait_idle`. The entry delegates to the [`lg1xx_read_wait_deadline_ns`]
+/// winsys function, which carries the knob parse and the wrapping add.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_read_wait_deadline_ns() -> u64 {
+    lg1xx_read_wait_deadline_ns()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::{align_of, offset_of, size_of};
+    use std::mem::{align_of, offset_of, size_of, size_of_val};
     use std::os::fd::AsRawFd;
 
     /// The descriptor numbers are process-global and the cargo tests run in
@@ -1710,6 +2160,27 @@ mod tests {
         T::C_TYPE
     }
 
+    /// Build the offset and type probe lines for one field of a struct mirror,
+    /// the two `_Static_assert` lines every layout check pushes per field.
+    fn field_probe_lines(
+        struct_name: &str,
+        field: &str,
+        offset: usize,
+        c_type: &str,
+    ) -> [String; 2] {
+        [
+            format!(
+                "_Static_assert(offsetof({struct_name}, {field}) == {offset}, \
+                 \"offsetof {field}\");"
+            ),
+            format!(
+                "_Static_assert(__builtin_types_compatible_p(\
+                 __typeof((({struct_name} *)0)->{field}), {c_type}), \
+                 \"type {field}\");"
+            ),
+        ]
+    }
+
     /// Build the C probe source that asserts the `lg1xx_device_info` layout
     /// against the Rust [`DeviceInfo`]: the struct size and alignment, every
     /// field offset and every field type, as `_Static_assert` lines the host C
@@ -1733,20 +2204,11 @@ mod tests {
         macro_rules! field {
             ($field:ident) => {{
                 let name = stringify!($field);
-                probes.push(format!(
-                    "_Static_assert(offsetof(struct lg1xx_device_info, {}) == {}, \
-                     \"offsetof {}\");",
+                probes.extend(field_probe_lines(
+                    "struct lg1xx_device_info",
                     name,
                     offset_of!(DeviceInfo, $field),
-                    name
-                ));
-                probes.push(format!(
-                    "_Static_assert(__builtin_types_compatible_p(\
-                     __typeof(((struct lg1xx_device_info *)0)->{}), {}), \
-                     \"type {}\");",
-                    name,
                     c_type_of(&info.$field),
-                    name
                 ));
             }};
         }
@@ -1810,20 +2272,11 @@ mod tests {
         macro_rules! field {
             ($field:ident) => {{
                 let name = stringify!($field);
-                probes.push(format!(
-                    "_Static_assert(offsetof(struct lg1xx_rs_submit_sync, {}) == {}, \
-                     \"offsetof {}\");",
+                probes.extend(field_probe_lines(
+                    "struct lg1xx_rs_submit_sync",
                     name,
                     offset_of!(SubmitSyncC, $field),
-                    name
-                ));
-                probes.push(format!(
-                    "_Static_assert(__builtin_types_compatible_p(\
-                     __typeof(((struct lg1xx_rs_submit_sync *)0)->{}), {}), \
-                     \"type {}\");",
-                    name,
                     c_type_of(&sync.$field),
-                    name
                 ));
             }};
         }
@@ -1831,6 +2284,46 @@ mod tests {
         field!(num_syncobj_in);
         field!(syncobj_out);
         field!(num_syncobj_out);
+        let mut src = probes.join("\n");
+        src.push('\n');
+        src
+    }
+
+    /// Build the C probe source that asserts the `lg1xx_rs_bo_info` layout
+    /// against the Rust [`BoInfo`]: the struct size and alignment, every field
+    /// offset and every field type, as `_Static_assert` lines the host C
+    /// compiler checks. Each line is one probe, joined with newlines.
+    fn bo_info_probe_source() -> String {
+        let mut probes: Vec<String> = vec![
+            String::from("#include \"lg1xx_rs.h\""),
+            String::from("#include <stddef.h>"),
+            format!(
+                "_Static_assert(sizeof(struct lg1xx_rs_bo_info) == {}, \
+                 \"sizeof lg1xx_rs_bo_info\");",
+                size_of::<BoInfo>()
+            ),
+            format!(
+                "_Static_assert(_Alignof(struct lg1xx_rs_bo_info) == {}, \
+                 \"alignof lg1xx_rs_bo_info\");",
+                align_of::<BoInfo>()
+            ),
+        ];
+        let info = BoInfo::default();
+        macro_rules! field {
+            ($field:ident) => {{
+                let name = stringify!($field);
+                probes.extend(field_probe_lines(
+                    "struct lg1xx_rs_bo_info",
+                    name,
+                    offset_of!(BoInfo, $field),
+                    c_type_of(&info.$field),
+                ));
+            }};
+        }
+        field!(size);
+        field!(alignment);
+        field!(domains);
+        field!(flags);
         let mut src = probes.join("\n");
         src.push('\n');
         src
@@ -1893,6 +2386,37 @@ mod tests {
         assert!(
             status.success(),
             "the lg1xx_rs_submit_sync layout matches the Rust SubmitSyncC"
+        );
+    }
+
+    /// The `lg1xx_rs_bo_info` header struct matches the Rust [`BoInfo`] layout:
+    /// size, alignment, every field offset and every field type, checked by
+    /// compiling the header with the host C compiler against `_Static_assert`
+    /// probes built from the Rust type.
+    ///
+    /// Negative control: changing a header field type fails the type assert, and
+    /// adding or dropping a header field fails the size assert, so a divergent
+    /// edit on either side fails this test. Every [`BoInfo`] field is a `u64`,
+    /// so swapping two fields does not move the offsets. A type change or a
+    /// field count change is what fails. A [`BoInfo`] field type change fails
+    /// the [`CType`] bound for a type with no C spelling, and fails the type
+    /// assert for a type that maps to a different spelling than the header.
+    #[test]
+    fn the_capi_bo_info_layout_matches_the_rust_bo_info() {
+        let _lock = lock_fds();
+        let probe = std::env::temp_dir().join("lg1xx_capi_bo_info_layout.c");
+        std::fs::write(&probe, bo_info_probe_source()).expect("write the layout probe");
+        let include_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
+        let status = std::process::Command::new("cc")
+            .args(["-std=gnu11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
+            .arg("-I")
+            .arg(include_dir)
+            .arg(&probe)
+            .status()
+            .expect("run the host C compiler on the layout probe");
+        assert!(
+            status.success(),
+            "the lg1xx_rs_bo_info layout matches the Rust BoInfo"
         );
     }
 
@@ -2273,6 +2797,144 @@ mod tests {
         assert_eq!(va, 0, "a NULL handle reads the VA as 0");
         // SAFETY: NULL is a valid handle argument, the destroy is a no-op.
         unsafe { lg1xx_rs_bo_destroy(ptr::null_mut()) };
+    }
+
+    /// A NULL BO handle returns the C error value from each entry:
+    /// `lg1xx_bo_map_fresh` `MAP_FAILED` (`lg1xx_winsys.c:705` to `:706`),
+    /// `lg1xx_bo_set_metadata_full` `-EINVAL` (`:856` to `:857`),
+    /// `lg1xx_bo_set_metadata` `-EINVAL` (the C delegates to the full setter at
+    /// `:887`, NULL safe through its guard at `:856`), `lg1xx_bo_export_fd` -1
+    /// (`:896` to `:897`), `lg1xx_bo_query_info` `-EINVAL` (`:996` to `:997`) and
+    /// `lg1xx_bo_get_tiling` `-EINVAL` (`:1021` to `:1022`). The port mirrors
+    /// each guard, the owned `Arc<Device>` carrying the `!bo->ws` arm and the
+    /// Rust methods checking the zero handle.
+    ///
+    /// Negative control: dropping an `is_null()` guard derefs NULL and the
+    /// entry faults, so the test fails with the guard reverted.
+    #[test]
+    fn null_bo_guarded_entries_return_the_c_error_values() {
+        // SAFETY: NULL is a valid handle argument, the fresh map returns
+        // MAP_FAILED.
+        let map = unsafe { lg1xx_rs_bo_map_fresh(ptr::null()) };
+        assert_eq!(map, map_failed(), "a NULL handle maps fresh as MAP_FAILED");
+        // SAFETY: NULL is a valid handle argument, the full metadata set
+        // returns -EINVAL.
+        let meta = unsafe { lg1xx_rs_bo_set_metadata_full(ptr::null(), 0, 0, 0, ptr::null()) };
+        assert_eq!(
+            meta,
+            -Errno::INVAL.raw_os_error(),
+            "a NULL handle sets the full metadata as -EINVAL"
+        );
+        // SAFETY: NULL is a valid handle argument, the tiling metadata set
+        // returns -EINVAL.
+        let meta_alias = unsafe { lg1xx_rs_bo_set_metadata(ptr::null(), 0) };
+        assert_eq!(
+            meta_alias,
+            -Errno::INVAL.raw_os_error(),
+            "a NULL handle sets the tiling metadata as -EINVAL"
+        );
+        let mut info = BoInfo::default();
+        // SAFETY: NULL is a valid handle argument, the creation info query
+        // returns -EINVAL.
+        let info_rc = unsafe { lg1xx_rs_bo_query_info(ptr::null(), &raw mut info) };
+        assert_eq!(
+            info_rc,
+            -Errno::INVAL.raw_os_error(),
+            "a NULL handle queries the creation info as -EINVAL"
+        );
+        let mut tiling = 0u64;
+        // SAFETY: NULL is a valid handle argument, the tiling read returns
+        // -EINVAL.
+        let tiling_rc = unsafe { lg1xx_rs_bo_get_tiling(ptr::null(), &raw mut tiling) };
+        assert_eq!(
+            tiling_rc,
+            -Errno::INVAL.raw_os_error(),
+            "a NULL handle reads the tiling as -EINVAL"
+        );
+        // SAFETY: NULL is a valid handle argument, the prime export returns -1.
+        let fd = unsafe { lg1xx_rs_bo_export_fd(ptr::null()) };
+        assert_eq!(fd, -1, "a NULL handle exports as -1");
+    }
+
+    /// Over `/dev/null` the gsgpu ioctls are rejected, so the BO entries return
+    /// the C error values: `lg1xx_bo_map` `MAP_FAILED` (`lg1xx_winsys.c:695`),
+    /// `lg1xx_bo_va_map` 0 (`:754`), `lg1xx_bo_wait_idle` `-errno` (`:830`),
+    /// `lg1xx_bo_export_fd` -1 (`:908`) and `lg1xx_bo_query_info` `-errno`
+    /// (`:1005`). The from-handle BO carries a non-zero handle, so the entries
+    /// fire the ioctls and the null device rejects them with `ENOTTY`. The C
+    /// `fprintf` diagnostics are printed through the log sink.
+    ///
+    /// Negative control: returning a different value from any entry, such as a
+    /// null handle from the map or the mapped VA from the va map, fails the
+    /// assert.
+    #[test]
+    fn bo_ioctls_over_dev_null_return_the_c_error_values() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, the from-handle wrap stores the
+        // GEM handle without an ioctl, returning a BO handle.
+        let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
+        assert!(!bo.is_null(), "the from-handle wrap succeeds");
+        // SAFETY: bo is the non-NULL handle, the GEM_MMAP ioctl over /dev/null
+        // fails, so the map returns MAP_FAILED like the C.
+        let map = unsafe { lg1xx_rs_bo_map(bo) };
+        assert_eq!(
+            map,
+            map_failed(),
+            "the map over /dev/null returns MAP_FAILED"
+        );
+        // SAFETY: bo is the non-NULL handle, the GEM_VA ioctl over /dev/null
+        // fails, so the va map returns 0 like the C.
+        let va = unsafe { lg1xx_rs_bo_va_map(bo, 0x1000_0000, 0, 4096, 0) };
+        assert_eq!(va, 0, "the va map over /dev/null returns 0");
+        // SAFETY: bo is the non-NULL handle, the GEM_WAIT_IDLE ioctl over
+        // /dev/null fails, so the wait returns -errno like the C.
+        let idle = unsafe { lg1xx_rs_bo_wait_idle(bo, 0) };
+        assert_eq!(
+            idle,
+            -Errno::NOTTY.raw_os_error(),
+            "the wait idle over /dev/null returns -errno"
+        );
+        // SAFETY: bo is the non-NULL handle, the PRIME_HANDLE_TO_FD ioctl over
+        // /dev/null fails, so the export returns -1 like the C.
+        let exported = unsafe { lg1xx_rs_bo_export_fd(bo) };
+        assert_eq!(exported, -1, "the export over /dev/null returns -1");
+        let mut info = BoInfo::default();
+        // SAFETY: bo is the non-NULL handle, the GEM_OP ioctl over /dev/null
+        // fails, so the query returns -errno like the C.
+        let info_rc = unsafe { lg1xx_rs_bo_query_info(bo, &raw mut info) };
+        assert_eq!(
+            info_rc,
+            -Errno::NOTTY.raw_os_error(),
+            "the query over /dev/null returns -errno"
+        );
+        // SAFETY: bo is the non-NULL handle over the BO, release it.
+        unsafe { lg1xx_rs_bo_destroy(bo) };
+        // SAFETY: dev is the non-NULL handle the create returned, release it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// The metadata size bound pins the uapi `GemMetadataData.data` array size:
+    /// the capi guard rejects a `size_metadata` past `METADATA_DATA_MAX_BYTES`,
+    /// and the bound is the uapi `[u32; 64]` data array, 256 bytes.
+    ///
+    /// Negative control: changing `METADATA_DATA_MAX_BYTES` to a value other
+    /// than the uapi array byte size fails this test, and a change to the uapi
+    /// array length fails it too, so a divergent edit on either side fails the
+    /// test.
+    #[test]
+    fn the_metadata_bound_pins_the_uapi_data_array() {
+        let data_bytes = size_of_val(&lg1xx_uapi::GemMetadataData::default().data);
+        assert_eq!(
+            data_bytes,
+            usize::try_from(METADATA_DATA_MAX_BYTES).expect("the bound fits a usize"),
+            "the metadata bound pins the uapi GemMetadataData.data array size"
+        );
     }
 
     /// A context over `/dev/null` returns NULL, the C `lg1xx_ctx_create` CTX
