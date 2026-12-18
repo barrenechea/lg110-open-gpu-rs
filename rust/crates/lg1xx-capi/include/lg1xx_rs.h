@@ -69,6 +69,16 @@
  * not have. The cs handle is a Box<Cs>, single owner, the C cs has no refcnt.
  * The device and ctx handles are const, the read-only convention, and the cs
  * accessors are const and the mutators mut.
+ *
+ * Unit 24 opens the submit surface: the submit create, destroy, gfx, gfx-sync,
+ * xdma, read-fence and last-seq, mirroring the C lg1xx_submit_create,
+ * lg1xx_submit_destroy, lg1xx_submit_gfx, lg1xx_submit_gfx_sync,
+ * lg1xx_submit_xdma, lg1xx_submit_read_fence and lg1xx_submit_last_seq
+ * (lg1xx_winsys.c). The submit handle is a Box<Submit>, single owner, the C
+ * submit has no refcnt, and the submit destroy mirrors the C FREE(submit)
+ * (:2045). The lg1xx_rs_submit_sync struct mirrors the C lg1xx_submit_sync
+ * (lg1xx_winsys.h:392) as a pointer-plus-count pair, and a layout check pins it
+ * against the Rust SubmitSyncC.
  */
 
 #ifndef LG1XX_RS_H
@@ -105,6 +115,11 @@ typedef struct lg1xx_rs_fence lg1xx_rs_fence;
  * Cs behind the pointer, a Box the create stores and the destroy reclaims, the
  * C cs is single-owner. The C side never sees its layout. */
 typedef struct lg1xx_rs_cs lg1xx_rs_cs;
+
+/* The submit container, opaque to the C side. The lg1xx-capi crate owns the Rust
+ * Submit behind the pointer, a Box the create stores and the destroy reclaims,
+ * the C submit is single-owner. The C side never sees its layout. */
+typedef struct lg1xx_rs_submit lg1xx_rs_submit;
 
 /* Mirror of the C struct lg1xx_device_info (lg1xx_winsys.h:50): the GPU and
  * device info read once at device creation. The field order and types follow
@@ -422,6 +437,68 @@ uint32_t lg1xx_rs_cs_used_dw(const lg1xx_rs_cs *cs);
  * collapsing on the owned Arc fields. Maps the context fence BO and reads the
  * u64 value. */
 uint64_t lg1xx_rs_cs_read_fence(const lg1xx_rs_cs *cs);
+
+/* Mirror of the C struct lg1xx_submit_sync (lg1xx_winsys.h:392): the per-submit
+ * syncobj dependencies, a pointer and a count per array. The layout matches the
+ * Rust SubmitSyncC the lg1xx-capi crate converts into the SubmitSync slices, the
+ * C unsigned counts are the uint32_t on the supported targets. A layout check in
+ * the lg1xx-capi tests pins the two together, the device_info layout-check
+ * precedent. */
+struct lg1xx_rs_submit_sync {
+    const uint32_t *syncobj_in;
+    uint32_t num_syncobj_in;
+    const uint32_t *syncobj_out;
+    uint32_t num_syncobj_out;
+};
+
+/* Create a submit container, mirroring the C lg1xx_submit_create
+ * (lg1xx_winsys.c:2032). Builds the submit over the context, cloning the ctx Arc
+ * the C stores at :2038. Returns the submit handle. The C has no NULL check on
+ * the ctx, so the ctx must be valid. */
+lg1xx_rs_submit *lg1xx_rs_submit_create(const lg1xx_rs_ctx *ctx);
+
+/* Destroy a submit container, mirroring the C lg1xx_submit_destroy
+ * (lg1xx_winsys.c:2043). A NULL handle is a no-op, the C free(NULL). Reclaims
+ * the Box the create stored, releasing the ctx Arc clone, the shared-ownership
+ * strengthening the C borrowed submit->ctx pointer does not have. */
+void lg1xx_rs_submit_destroy(lg1xx_rs_submit *submit);
+
+/* Submit a pre-built IB on the GFX ring, mirroring the C lg1xx_submit_gfx
+ * (lg1xx_winsys.c:2066). Runs the submit core on the context with the ring BO
+ * and the per-submit residency list, fence chunk offset 0. Returns the seq, the
+ * C submit_ring guard collapsing on the owned container. The C has no NULL guard
+ * on the submit, so it must be valid. */
+uint64_t lg1xx_rs_submit_gfx(lg1xx_rs_submit *submit, const uint32_t *ib,
+                             uint32_t num_dw, lg1xx_rs_bo *const *bos,
+                             uint32_t num_bos);
+
+/* Submit a pre-built IB on the GFX ring with sync chunks, mirroring the C
+ * lg1xx_submit_gfx_sync (lg1xx_winsys.c:2075). The sync may be NULL. The sync
+ * arrays are read synchronously by the ioctl, so the caller keeps them alive for
+ * the call (lg1xx_winsys.h:390). */
+uint64_t lg1xx_rs_submit_gfx_sync(lg1xx_rs_submit *submit, const uint32_t *ib,
+                                  uint32_t num_dw, lg1xx_rs_bo *const *bos,
+                                  uint32_t num_bos,
+                                  const struct lg1xx_rs_submit_sync *sync);
+
+/* Submit a pre-built IB on the XDMA ring, mirroring the C lg1xx_submit_xdma
+ * (lg1xx_winsys.c:2085). Targets the DMA ring BO and the fence chunk offset 16,
+ * the M0b XDMA CS#1 recipe. */
+uint64_t lg1xx_rs_submit_xdma(lg1xx_rs_submit *submit, const uint32_t *ib,
+                              uint32_t num_dw, lg1xx_rs_bo *const *bos,
+                              uint32_t num_bos);
+
+/* Read a submit's fence value, mirroring the C lg1xx_submit_read_fence
+ * (lg1xx_winsys.c:2094). A NULL handle, ctx or fence BO returns 0, the C guard
+ * (:2098), the latter two collapsing on the owned Arc fields. Maps the context
+ * fence BO and reads the u32 at the ring offset. */
+uint64_t lg1xx_rs_submit_read_fence(const lg1xx_rs_submit *submit,
+                                    uint32_t ip_type);
+
+/* Return the submission seq a submit last recorded, mirroring the C
+ * lg1xx_submit_last_seq (lg1xx_winsys.c:2110). A NULL handle returns 0, the C
+ * ternary arm. */
+uint64_t lg1xx_rs_submit_last_seq(const lg1xx_rs_submit *submit);
 
 #ifdef __cplusplus
 }
