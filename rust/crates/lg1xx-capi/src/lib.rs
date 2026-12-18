@@ -46,6 +46,17 @@
 //! `Arc::from_raw`s it. The sync-object exports and the last-submit fence land
 //! with the syncobj and submit units.
 //!
+//! Unit 22 opens the sync-object surface: the last-submit fence and the
+//! signalled sync-file export over the device, the four syncobj bridge calls and
+//! the three fence exports, mirroring the C `lg1xx_winsys_last_submit_fence`,
+//! `lg1xx_winsys_export_signalled_sync_file`, `lg1xx_syncobj_create`,
+//! `lg1xx_syncobj_destroy`, `lg1xx_syncobj_import_sync_file`,
+//! `lg1xx_syncobj_export_sync_file`, `lg1xx_fence_export_sync_file`,
+//! `lg1xx_fence_export_syncobj` and `lg1xx_fence_export_syncobj_fd`
+//! (`lg1xx_winsys.c`). The device functions take a `*const Device` and the fence
+//! exports a `*const Fence`, the read-only convention. The last-submit fence
+//! shares the device Arc so the returned fence can own it, the C `f->ws = ws`.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -268,6 +279,176 @@ pub unsafe extern "C" fn lg1xx_rs_device_va_reserve(dev: *const Device, va: u64,
     // va_reserve call reserves the range through the VA manager, matching the C
     // lg1xx_winsys_va_reserve (lg1xx_winsys.c:1743).
     unsafe { (*dev).va_reserve(va, size) }
+}
+
+/// Wrap the device's last successful submit as a fence over the C ABI.
+///
+/// Mirrors the C `lg1xx_winsys_last_submit_fence` (`lg1xx_winsys.c:1367`): the
+/// lock-free read of the recorded `(ctx_id, ip_type, seq)` triple
+/// (`:1378` to `:1380`), NULL when `seq == 0` (`:1382`), and the fence the
+/// recorded fields build through [`Device::last_submit_fence`] (`device.rs:266`),
+/// the `Arc` strong count carrying the C `refcnt` (`:1393`). A NULL handle
+/// returns NULL, the C `if (!ws) return NULL` (`:1373`). The receiver is the
+/// shared `Arc` so the fence can own the device, the C `f->ws = ws` shared
+/// pointer (`:1389`), so the entry shares the device Arc through `arc_clone`
+/// and releases the clone after the call.
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns NULL without a deref. The non-NULL
+/// arm shares the device Arc and reads the recorded triple. The caller owns the
+/// returned fence handle and releases it with [`lg1xx_rs_fence_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_last_submit_fence(dev: *const Device) -> *mut Fence {
+    if dev.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: dev is non-NULL per the guard above, arc_clone shares the device
+    // Arc, the C f->ws = ws shared pointer (lg1xx_winsys.c:1389), and
+    // last_submit_fence reads the recorded triple and builds the fence or None.
+    let dev_arc = unsafe { arc_clone(dev.cast_mut()) };
+    let fence = dev_arc.last_submit_fence();
+    // The C does not hold a device reference across the call, the fence owns
+    // its own via the Arc::clone inside last_submit_fence, so release the clone.
+    drop(dev_arc);
+    match fence {
+        Some(arc) => arc_into_raw_mut(arc),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Export an already-signalled `sync_file` for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_winsys_export_signalled_sync_file`
+/// (`lg1xx_winsys.c:1494`): mint a `DRM_SYNCOBJ_CREATE_SIGNALED` syncobj
+/// (`:1501`), return -1 on a negative handle (`:1502` to `:1503`), export it as a
+/// true `sync_file` fd (`:1505`), destroy the syncobj (`:1506`) and return the fd
+/// (`:1508`), the C not gating the export result. A NULL handle returns -1, the
+/// C `if (!ws) return -1` (`:1498`). The fd is importable as a kernel fence.
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL
+/// arm mints, exports and destroys the syncobj through
+/// [`Device::export_signalled_sync_file`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_export_signalled_sync_file(dev: *const Device) -> c_int {
+    if dev.is_null() {
+        return -1;
+    }
+    // SAFETY: dev is non-NULL per the guard above, so the deref is valid and
+    // export_signalled_sync_file mints a signalled syncobj and exports it, the
+    // C lg1xx_winsys_export_signalled_sync_file (lg1xx_winsys.c:1494).
+    unsafe { (*dev).export_signalled_sync_file() }
+}
+
+/// Create a `drm_syncobj` for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_syncobj_create` (`lg1xx_winsys.c:1559`): fire the DRM
+/// core `SYNCOBJ_CREATE` ioctl over the device fd with `flags`, which may carry
+/// `DRM_SYNCOBJ_CREATE_SIGNALED`, and return the handle (`:1574`). A NULL handle
+/// returns -1, the C `if (!ws) return -1` (`:1564`). The handle is file-private to
+/// this device's drm file and can be fed to the `SYNCOBJ_IN/OUT` CS chunks,
+/// released with [`lg1xx_rs_device_syncobj_destroy`].
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL
+/// arm fires the ioctl through [`Device::syncobj_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_syncobj_create(dev: *const Device, flags: u32) -> c_int {
+    if dev.is_null() {
+        return -1;
+    }
+    // SAFETY: dev is non-NULL per the guard above, so the deref is valid and
+    // syncobj_create fires the SYNCOBJ_CREATE ioctl, the C lg1xx_syncobj_create
+    // (lg1xx_winsys.c:1559).
+    unsafe { (*dev).syncobj_create(flags) }
+}
+
+/// Destroy a `drm_syncobj` handle for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_syncobj_destroy` (`lg1xx_winsys.c:1578`): fire the DRM
+/// core `SYNCOBJ_DESTROY` ioctl and drop the result (`:1586`). A NULL handle or a
+/// zero handle is a no-op, the C `if (!ws || !handle) return` (`:1582`), the NULL
+/// arm the NULL check and the zero check [`Device::syncobj_destroy`].
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns without a deref. The non-NULL arm
+/// fires the ioctl through [`Device::syncobj_destroy`], which guards a zero handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_syncobj_destroy(dev: *const Device, handle: u32) {
+    if dev.is_null() {
+        return;
+    }
+    // SAFETY: dev is non-NULL per the guard above, so the deref is valid and
+    // syncobj_destroy fires the SYNCOBJ_DESTROY ioctl, the C lg1xx_syncobj_destroy
+    // (lg1xx_winsys.c:1578).
+    unsafe { (*dev).syncobj_destroy(handle) };
+}
+
+/// Import a `sync_file` fd into a `drm_syncobj` handle for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_syncobj_import_sync_file` (`lg1xx_winsys.c:1590`): fire
+/// the DRM core `SYNCOBJ_FD_TO_HANDLE` ioctl with the `IMPORT_SYNC_FILE` flag over
+/// the device fd and return the handle (`:1607`). A NULL handle or a negative fd
+/// returns -1, the C `if (!ws || sync_file_fd < 0) return -1` (`:1595`), the NULL
+/// arm the NULL check and the negative check [`Device::syncobj_import_sync_file`].
+/// The handle can be passed to the submit `syncobj_in` to make this GPU wait on an
+/// external fence.
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL arm
+/// fires the ioctl through [`Device::syncobj_import_sync_file`], which guards a
+/// negative fd. `sync_file_fd` is a descriptor the ioctl reads, not consumed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_syncobj_import_sync_file(
+    dev: *const Device,
+    sync_file_fd: c_int,
+) -> c_int {
+    if dev.is_null() {
+        return -1;
+    }
+    // SAFETY: dev is non-NULL per the guard above, so the deref is valid and
+    // syncobj_import_sync_file fires the SYNCOBJ_FD_TO_HANDLE ioctl, the C
+    // lg1xx_syncobj_import_sync_file (lg1xx_winsys.c:1590).
+    unsafe { (*dev).syncobj_import_sync_file(sync_file_fd) }
+}
+
+/// Export a `drm_syncobj` handle as a `sync_file` fd for the device over the C ABI.
+///
+/// Mirrors the C `lg1xx_syncobj_export_sync_file` (`lg1xx_winsys.c:1611`): fire
+/// the DRM core `SYNCOBJ_HANDLE_TO_FD` ioctl with the `EXPORT_SYNC_FILE` flag over
+/// the device fd and return the fd (`:1628`). A NULL handle or a zero handle
+/// returns -1, the C `if (!ws || !handle) return -1` (`:1616`), the NULL arm the
+/// NULL check and the zero check [`Device::syncobj_export_sync_file`]. The fd can
+/// be passed across processes and re-imported by any DRM driver.
+///
+/// # Safety
+///
+/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
+/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL arm
+/// fires the ioctl through [`Device::syncobj_export_sync_file`], which guards a
+/// zero handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_device_syncobj_export_sync_file(
+    dev: *const Device,
+    handle: u32,
+) -> c_int {
+    if dev.is_null() {
+        return -1;
+    }
+    // SAFETY: dev is non-NULL per the guard above, so the deref is valid and
+    // syncobj_export_sync_file fires the SYNCOBJ_HANDLE_TO_FD ioctl, the C
+    // lg1xx_syncobj_export_sync_file (lg1xx_winsys.c:1611).
+    unsafe { (*dev).syncobj_export_sync_file(handle) }
 }
 
 /// Clone the [`Arc`] behind a raw pointer the caller keeps, returning a new
@@ -819,6 +1000,93 @@ pub unsafe extern "C" fn lg1xx_rs_fence_get_seq(fence: *const Fence) -> u64 {
     }
     // SAFETY: fence is non-NULL per the check above, so the deref is valid.
     unsafe { (*fence).get_seq() }
+}
+
+/// Export a fence as a `sync_file` fd over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_export_sync_file` (`lg1xx_winsys.c:1519`): a
+/// `seq` of zero is "never submitted", already signalled, and exports through
+/// [`lg1xx_rs_device_export_signalled_sync_file`] (`:1527` to `:1528`), a `seq` of
+/// one or more goes through the gsgpu `FENCE_TO_HANDLE` ioctl with
+/// `GET_SYNC_FILE_FD` and the kernel returns the fd in `out.handle` (`:1547`). The
+/// fence is identified by the full `(ctx_id, ip_type, ip_instance, ring, seq_no)`
+/// tuple, not just seq, the C comment (`:1530` to `:1532`). A NULL handle returns
+/// -1, the C `!fence` arm of `if (!fence || !fence->ws) return -1` (`:1524`), the
+/// `!fence->ws` arm carried by the owned `Arc<Device>` the fence holds. The C
+/// takes a mutable pointer but only reads, so this tightens to `*const` like the
+/// `wait` entry, the Rust `export_sync_file` being immutable.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
+/// arm returns -1 without a deref. The non-NULL arm reads the tuple and fires the
+/// ioctl through [`Fence::export_sync_file`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_export_sync_file(fence: *const Fence) -> c_int {
+    if fence.is_null() {
+        return -1;
+    }
+    // SAFETY: fence is non-NULL per the guard above, so the deref is valid and
+    // export_sync_file reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
+    // lg1xx_fence_export_sync_file (lg1xx_winsys.c:1519).
+    unsafe { (*fence).export_sync_file() }
+}
+
+/// Export a fence as a `drm_syncobj` handle over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_export_syncobj` (`lg1xx_winsys.c:1633`): a `seq` of
+/// zero is "already signalled" and mints a `SIGNALED` syncobj so a `SYNCOBJ_IN`
+/// wait on it is a no-op (`:1641` to `:1644`), a `seq` of one or more goes through
+/// the gsgpu `FENCE_TO_HANDLE` ioctl with `GET_SYNCOBJ` and returns the handle
+/// (`:1660`). A NULL handle returns -1, the C `!fence` arm of
+/// `if (!fence || !fence->ws) return -1` (`:1638`), the `!fence->ws` arm carried by
+/// the owned `Arc<Device>`. The C takes a mutable pointer but only reads, so this
+/// tightens to `*const` like the `wait` entry, the Rust `export_syncobj` being
+/// immutable.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
+/// arm returns -1 without a deref. The non-NULL arm reads the tuple and fires the
+/// ioctl through [`Fence::export_syncobj`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj(fence: *const Fence) -> c_int {
+    if fence.is_null() {
+        return -1;
+    }
+    // SAFETY: fence is non-NULL per the guard above, so the deref is valid and
+    // export_syncobj reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
+    // lg1xx_fence_export_syncobj (lg1xx_winsys.c:1633).
+    unsafe { (*fence).export_syncobj() }
+}
+
+/// Export a fence as a syncobj fd over the C ABI.
+///
+/// Mirrors the C `lg1xx_fence_export_syncobj_fd` (`lg1xx_winsys.c:1665`): a
+/// `seq` of zero mints a `SIGNALED` syncobj, exports it as a `sync_file` fd and
+/// destroys it (`:1673` to `:1682`), the C inlining this rather than calling
+/// `lg1xx_winsys_export_signalled_sync_file`, and the port inlines it too through
+/// [`Fence::export_syncobj_fd`]. A `seq` of one or more goes through the gsgpu
+/// `FENCE_TO_HANDLE` ioctl with `GET_SYNCOBJ_FD` and returns the fd (`:1698`). A
+/// NULL handle returns -1, the C `!fence` arm of `if (!fence || !fence->ws)
+/// return -1` (`:1670`), the `!fence->ws` arm carried by the owned `Arc<Device>`.
+/// The C takes a mutable pointer but only reads, so this tightens to `*const` like
+/// the `wait` entry, the Rust `export_syncobj_fd` being immutable.
+///
+/// # Safety
+///
+/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
+/// arm returns -1 without a deref. The non-NULL arm reads the tuple and fires the
+/// ioctl through [`Fence::export_syncobj_fd`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj_fd(fence: *const Fence) -> c_int {
+    if fence.is_null() {
+        return -1;
+    }
+    // SAFETY: fence is non-NULL per the guard above, so the deref is valid and
+    // export_syncobj_fd reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
+    // lg1xx_fence_export_syncobj_fd (lg1xx_winsys.c:1665).
+    unsafe { (*fence).export_syncobj_fd() }
 }
 
 #[cfg(test)]
@@ -1453,5 +1721,129 @@ mod tests {
         // return fires and the slot stays NULL.
         unsafe { lg1xx_rs_fence_reference(&raw mut slot, ptr::null_mut()) };
         assert!(slot.is_null(), "the NULL src leaves the slot NULL");
+    }
+
+    /// A NULL device handle makes the sync-object device surface return its C
+    /// NULL-arm value: the last-submit fence as NULL, the signalled sync-file and
+    /// the three syncobj calls as -1 and the syncobj destroy as a no-op. The
+    /// `!ws` guard fires the NULL arm in each, `if (!ws)` at
+    /// `lg1xx_winsys_last_submit_fence` (`lg1xx_winsys.c:1373`),
+    /// `lg1xx_winsys_export_signalled_sync_file` (`:1498`) and
+    /// `lg1xx_syncobj_create` (`:1564`), and `!ws` as the first disjunct of the
+    /// `if (!ws || !handle)`, `if (!ws || sync_file_fd < 0)` and
+    /// `if (!ws || !handle)` guards at `lg1xx_syncobj_destroy` (`:1582`),
+    /// `lg1xx_syncobj_import_sync_file` (`:1595`) and
+    /// `lg1xx_syncobj_export_sync_file` (`:1616`).
+    ///
+    /// Negative control: dropping the `is_null()` guard in any of the six derefs
+    /// NULL and fails, the last-submit fence reclaiming a null Arc and the rest
+    /// derefing the null device.
+    #[test]
+    fn null_device_syncobj_guards_match_the_c() {
+        // SAFETY: NULL is a valid device handle argument, the last-submit fence
+        // returns NULL.
+        let fence = unsafe { lg1xx_rs_device_last_submit_fence(ptr::null()) };
+        assert!(
+            fence.is_null(),
+            "a NULL device returns a NULL last-submit fence"
+        );
+        // SAFETY: NULL is a valid device handle argument, the signalled sync-file
+        // export returns -1.
+        let sync_file = unsafe { lg1xx_rs_device_export_signalled_sync_file(ptr::null()) };
+        assert_eq!(
+            sync_file, -1,
+            "a NULL device exports the signalled sync-file as -1"
+        );
+        // SAFETY: NULL is a valid device handle argument, the syncobj create
+        // returns -1.
+        let handle = unsafe { lg1xx_rs_device_syncobj_create(ptr::null(), 0) };
+        assert_eq!(handle, -1, "a NULL device creates a syncobj as -1");
+        // SAFETY: NULL is a valid device handle argument, the syncobj destroy is
+        // a no-op.
+        unsafe { lg1xx_rs_device_syncobj_destroy(ptr::null(), 5) };
+        // SAFETY: NULL is a valid device handle argument, the import returns -1.
+        let imported = unsafe { lg1xx_rs_device_syncobj_import_sync_file(ptr::null(), 0) };
+        assert_eq!(imported, -1, "a NULL device imports a sync-file as -1");
+        // SAFETY: NULL is a valid device handle argument, the export returns -1.
+        let exported = unsafe { lg1xx_rs_device_syncobj_export_sync_file(ptr::null(), 5) };
+        assert_eq!(exported, -1, "a NULL device exports a syncobj as -1");
+    }
+
+    /// A device over `/dev/null` runs the sync-object device surface: the
+    /// last-submit fence returns NULL with no submit recorded, the `seq == 0` arm
+    /// of `lg1xx_winsys_last_submit_fence` (`lg1xx_winsys.c:1382`), and the
+    /// signalled sync-file and the three syncobj calls return -1 because
+    /// `/dev/null` serves no DRM ioctl, so `SYNCOBJ_CREATE` fails. The syncobj
+    /// destroy is a no-op over the failed ioctl, the C dropping the result
+    /// (`:1586`).
+    ///
+    /// Negative control: dropping the `seq == 0` guard in
+    /// `Device::last_submit_fence` (`device.rs:270`) builds a fence over seq 0 and
+    /// returns non-NULL, failing the null assert. The -1 returns pin the ioctl
+    /// failure path, a success return failing the equal asserts.
+    #[test]
+    fn device_syncobj_surface_over_dev_null() {
+        let _lock = lock_fds();
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is a valid open descriptor, the create dups it and seeds
+        // the VA manager, returning a handle or NULL.
+        let dev = unsafe { lg1xx_rs_device_new(fd) };
+        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        // SAFETY: dev is the non-NULL handle, no submit recorded so the seq == 0
+        // arm returns NULL.
+        let fence = unsafe { lg1xx_rs_device_last_submit_fence(dev) };
+        assert!(
+            fence.is_null(),
+            "the last-submit fence is NULL with no submit recorded"
+        );
+        // SAFETY: dev is the non-NULL handle, SYNCOBJ_CREATE over /dev/null
+        // fails, so the signalled sync-file export returns -1.
+        let sync_file = unsafe { lg1xx_rs_device_export_signalled_sync_file(dev) };
+        assert_eq!(
+            sync_file, -1,
+            "the signalled sync-file export fails over /dev/null"
+        );
+        // SAFETY: dev is the non-NULL handle, the SYNCOBJ_CREATE ioctl fails.
+        let handle = unsafe { lg1xx_rs_device_syncobj_create(dev, 0) };
+        assert_eq!(handle, -1, "the syncobj create fails over /dev/null");
+        // SAFETY: dev is the non-NULL handle, the SYNCOBJ_DESTROY ioctl fails and
+        // the result is dropped, so this is a no-op.
+        unsafe { lg1xx_rs_device_syncobj_destroy(dev, 5) };
+        // SAFETY: dev is the non-NULL handle, the SYNCOBJ_FD_TO_HANDLE ioctl
+        // fails, and fd is a valid descriptor the ioctl reads without consuming.
+        let imported = unsafe { lg1xx_rs_device_syncobj_import_sync_file(dev, fd) };
+        assert_eq!(imported, -1, "the sync-file import fails over /dev/null");
+        // SAFETY: dev is the non-NULL handle, the SYNCOBJ_HANDLE_TO_FD ioctl fails.
+        let exported = unsafe { lg1xx_rs_device_syncobj_export_sync_file(dev, 5) };
+        assert_eq!(exported, -1, "the sync-file export fails over /dev/null");
+        // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
+        unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    /// A NULL fence handle makes the three fence exports return -1, the C `!fence`
+    /// arms of `lg1xx_fence_export_sync_file` (`lg1xx_winsys.c:1524`),
+    /// `lg1xx_fence_export_syncobj` (`:1638`) and `lg1xx_fence_export_syncobj_fd`
+    /// (`:1670`). The C also guards `!fence->ws`, carried by the owned
+    /// `Arc<Device>` the fence holds. The live exports need a `Ctx` to build a
+    /// fence, which no `/dev/null` device can build through the capi, so they join
+    /// the section 6.4 parity harness as a watch item.
+    ///
+    /// Negative control: dropping the `is_null()` guard in any of the three
+    /// derefs NULL and fails.
+    #[test]
+    fn null_fence_export_guards_match_the_c() {
+        // SAFETY: NULL is a valid fence handle argument, the sync-file export
+        // returns -1.
+        let sync_file = unsafe { lg1xx_rs_fence_export_sync_file(ptr::null()) };
+        assert_eq!(sync_file, -1, "a NULL fence exports the sync-file as -1");
+        // SAFETY: NULL is a valid fence handle argument, the syncobj export
+        // returns -1.
+        let syncobj = unsafe { lg1xx_rs_fence_export_syncobj(ptr::null()) };
+        assert_eq!(syncobj, -1, "a NULL fence exports the syncobj as -1");
+        // SAFETY: NULL is a valid fence handle argument, the syncobj-fd export
+        // returns -1.
+        let syncobj_fd = unsafe { lg1xx_rs_fence_export_syncobj_fd(ptr::null()) };
+        assert_eq!(syncobj_fd, -1, "a NULL fence exports the syncobj fd as -1");
     }
 }

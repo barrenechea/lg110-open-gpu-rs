@@ -45,6 +45,17 @@
  * the BO, the create Arc::into_raws it and the destroy Arc::from_raws it. The
  * sync-object exports and the last-submit fence land with the syncobj and
  * submit units.
+ *
+ * Unit 22 opens the sync-object surface: the last-submit fence and the signalled
+ * sync-file export over the device, the four syncobj bridge calls and the three
+ * fence exports, mirroring the C lg1xx_winsys_last_submit_fence,
+ * lg1xx_winsys_export_signalled_sync_file, lg1xx_syncobj_create,
+ * lg1xx_syncobj_destroy, lg1xx_syncobj_import_sync_file,
+ * lg1xx_syncobj_export_sync_file, lg1xx_fence_export_sync_file,
+ * lg1xx_fence_export_syncobj and lg1xx_fence_export_syncobj_fd (lg1xx_winsys.c).
+ * The device functions take a const device handle and the fence exports a const
+ * fence handle, the read-only convention. The last-submit fence shares the
+ * device Arc so the returned fence can own it, the C f->ws = ws.
  */
 
 #ifndef LG1XX_RS_H
@@ -167,6 +178,40 @@ uint64_t lg1xx_rs_device_va_alloc(const lg1xx_rs_device *dev, uint64_t size);
 uint64_t lg1xx_rs_device_va_reserve(const lg1xx_rs_device *dev, uint64_t va,
                                     uint64_t size);
 
+/* Wrap the device's last successful submit as a fence, mirroring the C
+ * lg1xx_winsys_last_submit_fence (lg1xx_winsys.c:1367). A NULL handle returns
+ * NULL, the C !ws arm, and a device with no submit recorded returns NULL, the C
+ * seq == 0 arm (:1382). The returned fence owns the device, the C f->ws = ws. */
+lg1xx_rs_fence *lg1xx_rs_device_last_submit_fence(const lg1xx_rs_device *dev);
+
+/* Export an already-signalled sync_file for the device, mirroring the C
+ * lg1xx_winsys_export_signalled_sync_file (lg1xx_winsys.c:1494). Mints a
+ * SIGNALED syncobj, exports it as a true sync_file fd and destroys it. A NULL
+ * handle returns -1, the C !ws arm. The fd is importable as a kernel fence. */
+int lg1xx_rs_device_export_signalled_sync_file(const lg1xx_rs_device *dev);
+
+/* Create a drm_syncobj for the device, mirroring the C lg1xx_syncobj_create
+ * (lg1xx_winsys.c:1559). Fires the DRM core SYNCOBJ_CREATE ioctl, flags may carry
+ * DRM_SYNCOBJ_CREATE_SIGNALED. A NULL handle returns -1, the C !ws arm. */
+int lg1xx_rs_device_syncobj_create(const lg1xx_rs_device *dev, uint32_t flags);
+
+/* Destroy a drm_syncobj handle for the device, mirroring the C
+ * lg1xx_syncobj_destroy (lg1xx_winsys.c:1578). A NULL or zero handle is a no-op,
+ * the C !ws || !handle arm. */
+void lg1xx_rs_device_syncobj_destroy(const lg1xx_rs_device *dev, uint32_t handle);
+
+/* Import a sync_file fd into a drm_syncobj handle for the device, mirroring the C
+ * lg1xx_syncobj_import_sync_file (lg1xx_winsys.c:1590). A NULL handle or a
+ * negative fd returns -1, the C !ws || sync_file_fd < 0 arm. */
+int lg1xx_rs_device_syncobj_import_sync_file(const lg1xx_rs_device *dev,
+                                             int sync_file_fd);
+
+/* Export a drm_syncobj handle as a sync_file fd for the device, mirroring the C
+ * lg1xx_syncobj_export_sync_file (lg1xx_winsys.c:1611). A NULL or zero handle
+ * returns -1, the C !ws || !handle arm. */
+int lg1xx_rs_device_syncobj_export_sync_file(const lg1xx_rs_device *dev,
+                                             uint32_t handle);
+
 /* Create a buffer object, mirroring the C lg1xx_bo_create (lg1xx_winsys.c:551).
  * Fires the GEM create ioctl over the device fd. A zero alignment defaults to
  * 16 KiB. Returns the BO handle, or NULL when the create fails, matching the C
@@ -276,6 +321,24 @@ bool lg1xx_rs_fence_wait(const lg1xx_rs_fence *fence, uint64_t timeout_ns);
  * lg1xx_fence_get_seq (lg1xx_winsys.c:1476). A NULL handle returns 0, the C
  * fence ? fence->seq : 0 arm. Zero means already signalled. */
 uint64_t lg1xx_rs_fence_get_seq(const lg1xx_rs_fence *fence);
+
+/* Export a fence as a sync_file fd, mirroring the C lg1xx_fence_export_sync_file
+ * (lg1xx_winsys.c:1519). A seq of zero is already signalled and exports through
+ * the signalled sync-file path, a seq of one or more goes through the gsgpu
+ * FENCE_TO_HANDLE ioctl. A NULL handle returns -1, the C !fence arm. */
+int lg1xx_rs_fence_export_sync_file(const lg1xx_rs_fence *fence);
+
+/* Export a fence as a drm_syncobj handle, mirroring the C
+ * lg1xx_fence_export_syncobj (lg1xx_winsys.c:1633). A seq of zero mints a
+ * SIGNALED syncobj, a seq of one or more goes through the gsgpu FENCE_TO_HANDLE
+ * ioctl. A NULL handle returns -1, the C !fence arm. */
+int lg1xx_rs_fence_export_syncobj(const lg1xx_rs_fence *fence);
+
+/* Export a fence as a syncobj fd, mirroring the C lg1xx_fence_export_syncobj_fd
+ * (lg1xx_winsys.c:1665). A seq of zero mints a SIGNALED syncobj and exports it as
+ * a sync_file fd, a seq of one or more goes through the gsgpu FENCE_TO_HANDLE
+ * ioctl. A NULL handle returns -1, the C !fence arm. */
+int lg1xx_rs_fence_export_syncobj_fd(const lg1xx_rs_fence *fence);
 
 #ifdef __cplusplus
 }
