@@ -32,10 +32,10 @@
  * winsys accessors and the shared bo-list add and create, mirroring the C
  * lg1xx_ctx_create, lg1xx_ctx_destroy, lg1xx_ctx_id, lg1xx_ctx_winsys,
  * lg1xx_ctx_bo_list_add and lg1xx_ctx_bo_list_create (lg1xx_winsys.c). The
- * context handle is a Box<Ctx>, the C ctx is single-owner, the cs and submit
- * borrow it, and the CS and Submit units will supersede it to an Arc<Ctx> to
- * feed Cs::create and Submit::create, which take a &Arc<Ctx>, as the device
- * did at Unit 19.
+ * context handle starts as a Box<Ctx>, the C ctx is single-owner, the cs and
+ * submit borrow it, and Unit 23 supersedes it to an Arc<Ctx> to feed
+ * Cs::create and Submit::create, which take a &Arc<Ctx>, as the device did at
+ * Unit 19.
  *
  * Unit 21 opens the fence surface: the fence create, destroy, reference,
  * set-ip-type, wait and get-seq, mirroring the C lg1xx_fence_create,
@@ -56,6 +56,19 @@
  * The device functions take a const device handle and the fence exports a const
  * fence handle, the read-only convention. The last-submit fence shares the
  * device Arc so the returned fence can own it, the C f->ws = ws.
+ *
+ * Unit 23 opens the command-stream surface: the cs create, destroy, add-dword,
+ * add-bo, set-ip-type, set-ib-flags, set-fence-offset, flush, used-dw and
+ * read-fence, mirroring the C lg1xx_cs_create, lg1xx_cs_destroy,
+ * lg1xx_cs_add_dword, lg1xx_cs_add_bo, lg1xx_cs_set_ip_type,
+ * lg1xx_cs_set_ib_flags, lg1xx_cs_set_fence_offset, lg1xx_cs_flush,
+ * lg1xx_cs_used_dw and lg1xx_cs_read_fence (lg1xx_winsys.c). The context
+ * handle becomes an Arc<Ctx>, superseding the Unit 20 Box<Ctx> statement, and a
+ * Cs or Submit holding a clone keeps the Ctx alive past the ctx handle
+ * destroy, the shared-ownership strengthening the C borrowed ctx pointer does
+ * not have. The cs handle is a Box<Cs>, single owner, the C cs has no refcnt.
+ * The device and ctx handles are const, the read-only convention, and the cs
+ * accessors are const and the mutators mut.
  */
 
 #ifndef LG1XX_RS_H
@@ -78,14 +91,20 @@ typedef struct lg1xx_rs_device lg1xx_rs_device;
 typedef struct lg1xx_rs_bo lg1xx_rs_bo;
 
 /* The winsys context, opaque to the C side. The lg1xx-capi crate owns the Rust
- * Ctx behind the pointer, a Box the create stores and the destroy reclaims, the
- * C ctx is single-owner. The C side never sees its layout. */
+ * Ctx behind the pointer, an Arc the create stores and the destroy releases,
+ * superseding the Unit 20 Box so a Cs or Submit can share it, the C cs and
+ * submit borrow the ctx. The C side never sees its layout. */
 typedef struct lg1xx_rs_ctx lg1xx_rs_ctx;
 
 /* The winsys fence, opaque to the C side. The lg1xx-capi crate owns the Rust
  * Fence behind the pointer, an Arc whose strong count is the C refcnt
  * (lg1xx_winsys.c:1342). The C side never sees its layout. */
 typedef struct lg1xx_rs_fence lg1xx_rs_fence;
+
+/* The command stream, opaque to the C side. The lg1xx-capi crate owns the Rust
+ * Cs behind the pointer, a Box the create stores and the destroy reclaims, the
+ * C cs is single-owner. The C side never sees its layout. */
+typedef struct lg1xx_rs_cs lg1xx_rs_cs;
 
 /* Mirror of the C struct lg1xx_device_info (lg1xx_winsys.h:50): the GPU and
  * device info read once at device creation. The field order and types follow
@@ -262,9 +281,11 @@ uint64_t lg1xx_rs_bo_va(const lg1xx_rs_bo *bo);
 lg1xx_rs_ctx *lg1xx_rs_ctx_create(const lg1xx_rs_device *dev, bool skip_fixed_va);
 
 /* Destroy a context, mirroring the C lg1xx_ctx_destroy (lg1xx_winsys.c:1160).
- * A NULL handle is a no-op, the C if (!ctx) return. Reclaims the Box the create
- * stored, running the Rust Ctx Drop: the CTX free, the shared bo-list destroy,
- * the global BO releases and the ring VA reservations returned. */
+ * A NULL handle is a no-op, the C if (!ctx) return. Releases the Arc reference
+ * the create stored, and at a zero strong count runs the Rust Ctx Drop: the
+ * CTX free, the shared bo-list destroy, the global BO releases and the ring VA
+ * reservations returned. A Cs or Submit still holding a clone keeps the Ctx
+ * alive past this release. */
 void lg1xx_rs_ctx_destroy(lg1xx_rs_ctx *ctx);
 
 /* Return a context's kernel id, mirroring the C lg1xx_ctx_id
@@ -339,6 +360,68 @@ int lg1xx_rs_fence_export_syncobj(const lg1xx_rs_fence *fence);
  * a sync_file fd, a seq of one or more goes through the gsgpu FENCE_TO_HANDLE
  * ioctl. A NULL handle returns -1, the C !fence arm. */
 int lg1xx_rs_fence_export_syncobj_fd(const lg1xx_rs_fence *fence);
+
+/* Create a command stream, mirroring the C lg1xx_cs_create
+ * (lg1xx_winsys.c:1751). Allocates the cs, points its index buffer and VA at
+ * the context GFX ring BO, maps it and memsets LG1XX_RING_SIZE over the map.
+ * Returns the cs handle, or NULL when the map fails, the C goto fail at :1771
+ * destroying the cs at :1777 and returning NULL at :1778. The C derefs the ctx
+ * with no NULL check, so both handles must be valid. */
+lg1xx_rs_cs *lg1xx_rs_cs_create(const lg1xx_rs_device *dev,
+                                const lg1xx_rs_ctx *ctx);
+
+/* Destroy a command stream, mirroring the C lg1xx_cs_destroy
+ * (lg1xx_winsys.c:1782). A NULL handle is a no-op, the C if (!cs) return.
+ * Reclaims the Box the create stored, releasing each BO it holds, the C BO
+ * destroy loop (:1789). The ring and fence BOs are ctx-owned and are not
+ * destroyed here. */
+void lg1xx_rs_cs_destroy(lg1xx_rs_cs *cs);
+
+/* Append a dword to the command stream's index buffer, mirroring the C
+ * lg1xx_cs_add_dword (lg1xx_winsys.c:1798). A NULL handle or a full buffer
+ * returns false, the C !cs || ib_dw >= LG1XX_IB_SIZE / 4 guard (:1800). */
+bool lg1xx_rs_cs_add_dword(lg1xx_rs_cs *cs, uint32_t dword);
+
+/* Register a buffer object into a command stream's residency list, mirroring
+ * the C lg1xx_cs_add_bo (lg1xx_winsys.c:1808). Capped at LG1XX_MAX_BOS, the C
+ * num_bos guard (:1810). The C has no NULL guard on either handle, unlike the
+ * other CS functions, so both handles must be valid. The BO reference count is
+ * the Arc clone, the C bo->refcnt++ (:1814). */
+void lg1xx_rs_cs_add_bo(lg1xx_rs_cs *cs, lg1xx_rs_bo *bo);
+
+/* Select the target ring for a command stream, mirroring the C
+ * lg1xx_cs_set_ip_type (lg1xx_winsys.c:1818). A NULL handle is a no-op, the C
+ * if (!cs) return. Resets the index buffer, reselects the context ring BO by
+ * ip type, and re-maps and memsets it only on the map success arm. */
+void lg1xx_rs_cs_set_ip_type(lg1xx_rs_cs *cs, uint32_t ip_type);
+
+/* Set a command stream's FENCE chunk offset, mirroring the C
+ * lg1xx_cs_set_fence_offset (lg1xx_winsys.c:1839). A NULL handle is a no-op,
+ * the C if (cs) guard. Stores the offset. */
+void lg1xx_rs_cs_set_fence_offset(lg1xx_rs_cs *cs, uint32_t offset);
+
+/* Set a command stream's IB chunk flags, mirroring the C
+ * lg1xx_cs_set_ib_flags (lg1xx_winsys.c:1846). A NULL handle is a no-op, the C
+ * if (cs) guard. Stores the flags. */
+void lg1xx_rs_cs_set_ib_flags(lg1xx_rs_cs *cs, uint32_t flags);
+
+/* Flush a command stream, mirroring the C lg1xx_cs_flush
+ * (lg1xx_winsys.c:2003). A NULL handle returns 0, the C !cs arm. Runs the
+ * submit core over the command stream passing the ring BO CPU mapping as the
+ * index buffer, then resets the index buffer to zero. Returns the fence seq. */
+uint64_t lg1xx_rs_cs_flush(lg1xx_rs_cs *cs);
+
+/* Return the dwords a command stream has used, mirroring the C
+ * lg1xx_cs_used_dw (lg1xx_winsys.c:1853). A NULL handle returns 0, the C
+ * ternary arm. */
+uint32_t lg1xx_rs_cs_used_dw(const lg1xx_rs_cs *cs);
+
+/* Read a command stream's fence value, mirroring the C lg1xx_cs_read_fence
+ * (lg1xx_winsys.c:1859). A NULL handle, ctx or fence BO returns 0, the C
+ * !cs || !cs->ctx || !cs->ctx->fence_bo guard (:1863), the latter two
+ * collapsing on the owned Arc fields. Maps the context fence BO and reads the
+ * u64 value. */
+uint64_t lg1xx_rs_cs_read_fence(const lg1xx_rs_cs *cs);
 
 #ifdef __cplusplus
 }

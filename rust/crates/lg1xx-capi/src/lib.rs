@@ -32,10 +32,10 @@
 //! winsys accessors and the shared bo-list add and create, mirroring the C
 //! `lg1xx_ctx_create`, `lg1xx_ctx_destroy`, `lg1xx_ctx_id`,
 //! `lg1xx_ctx_winsys`, `lg1xx_ctx_bo_list_add` and `lg1xx_ctx_bo_list_create`
-//! (`lg1xx_winsys.c`). The context handle is a `Box<Ctx>`, the C ctx is
-//! single-owner, the cs and submit borrow it, and the CS and Submit units will
-//! supersede it to an `Arc<Ctx>` to feed `Cs::create` and `Submit::create`,
-//! which take a `&Arc<Ctx>`, as the device did at Unit 19.
+//! (`lg1xx_winsys.c`). The context handle starts as a `Box<Ctx>`, the C ctx is
+//! single-owner, the cs and submit borrow it, and Unit 23 supersedes it to an
+//! `Arc<Ctx>` to feed `Cs::create` and `Submit::create`, which take a
+//! `&Arc<Ctx>`, as the device did at Unit 19.
 //!
 //! Unit 21 opens the fence surface: the fence create, destroy, reference,
 //! set-ip-type, wait and get-seq, mirroring the C `lg1xx_fence_create`,
@@ -57,6 +57,19 @@
 //! exports a `*const Fence`, the read-only convention. The last-submit fence
 //! shares the device Arc so the returned fence can own it, the C `f->ws = ws`.
 //!
+//! Unit 23 opens the command-stream surface: the cs create, destroy, add-dword,
+//! add-bo, set-ip-type, set-ib-flags, set-fence-offset, flush, used-dw and
+//! read-fence, mirroring the C `lg1xx_cs_create`, `lg1xx_cs_destroy`,
+//! `lg1xx_cs_add_dword`, `lg1xx_cs_add_bo`, `lg1xx_cs_set_ip_type`,
+//! `lg1xx_cs_set_ib_flags`, `lg1xx_cs_set_fence_offset`, `lg1xx_cs_flush`,
+//! `lg1xx_cs_used_dw` and `lg1xx_cs_read_fence` (`lg1xx_winsys.c`). The context
+//! handle becomes an `Arc<Ctx>`, superseding the Unit 20 `Box<Ctx>` statement,
+//! because `Cs::create` and `Submit::create` take a `&Arc<Ctx>` and clone it,
+//! the C cs and submit borrow the ctx (`lg1xx_winsys.c:1712`, `:2027`). The cs
+//! handle is a `Box<Cs>` single owner, the C cs has no refcnt. The device and
+//! ctx handles are `const`, the read-only convention, and the cs accessors are
+//! `const` and the mutators `mut`.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -68,6 +81,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use lg1xx_winsys::bo::{Bo, lg1xx_bo_reference};
+use lg1xx_winsys::cs::Cs;
 use lg1xx_winsys::ctx::Ctx;
 use lg1xx_winsys::device::{Device, DeviceInfo};
 use lg1xx_winsys::fence::{Fence, lg1xx_fence_reference};
@@ -687,10 +701,11 @@ pub unsafe extern "C" fn lg1xx_rs_bo_va(bo: *const Bo) -> u64 {
 /// shared fence BO and the two ring BOs through [`Ctx::create`]. On failure
 /// returns NULL, matching the C NULL return from the alloc failure (`:1100`),
 /// and the C `fprintf` diagnostic (`:1098`) is printed by [`Ctx::create`]
-/// through the log sink. The context handle is a [`Box<Ctx>`], the C ctx is
-/// single-owner, the cs and submit borrow it (`lg1xx_winsys.c:1712`, `:2027`),
-/// so the create hands the one owner to the handle with [`Box::into_raw`] and
-/// the destroy reclaims it.
+/// through the log sink. The context handle is an [`Arc<Ctx>`], superseding the
+/// Unit 20 [`Box<Ctx>`] statement, because `Cs::create` (`cs.rs:105`) and
+/// `Submit::create` (`submit.rs:104`) take a `&Arc<Ctx>` and clone it, the C cs
+/// and submit borrow the ctx (`lg1xx_winsys.c:1712`, `:2027`), and the create
+/// hands the one reference to the handle with [`Arc::into_raw`].
 ///
 /// # Safety
 ///
@@ -703,7 +718,7 @@ pub unsafe extern "C" fn lg1xx_rs_ctx_create(dev: *const Device, skip_fixed_va: 
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
     // the device Arc, and Ctx::create fires the CTX alloc ioctl.
     match unsafe { Ctx::create(&arc_clone(dev.cast_mut()), skip_fixed_va) } {
-        Ok(ctx) => Box::into_raw(Box::new(ctx)),
+        Ok(ctx) => arc_into_raw_mut(Arc::new(ctx)),
         Err(_) => ptr::null_mut(),
     }
 }
@@ -711,25 +726,29 @@ pub unsafe extern "C" fn lg1xx_rs_ctx_create(dev: *const Device, skip_fixed_va: 
 /// Destroy a context over the C ABI.
 ///
 /// Mirrors the C `lg1xx_ctx_destroy` (`lg1xx_winsys.c:1160`). A NULL handle is
-/// a no-op, the C `if (!ctx) return` (`:1166`). Reclaims the [`Box`] the create
-/// stored, so its [`Drop`] runs: the `CTX(FREE_CTX)` free, the shared bo-list
-/// destroy, the global BO releases and the ring VA reservations returned to the
-/// manager, and the fence and ring BOs release as the `Ctx` fields drop after
-/// the method, the set the C destroy body runs (`:1169` to `:1203`).
+/// a no-op, the C `if (!ctx) return` (`:1166`). Releases the [`Arc`] reference
+/// the create stored, and at a zero strong count its [`Drop`] runs: the
+/// `CTX(FREE_CTX)` free, the shared bo-list destroy, the global BO releases and
+/// the ring VA reservations returned to the manager, and the fence and ring BOs
+/// release as the `Ctx` fields drop after the method, the set the C destroy body
+/// runs (`:1169` to `:1203`). A `Cs` or `Submit` still holding a clone keeps the
+/// `Ctx` alive past this release, the shared-ownership strengthening the C
+/// borrowed ctx pointer does not have.
 ///
 /// # Safety
 ///
 /// `ctx` must be NULL or a valid context handle returned by
 /// [`lg1xx_rs_ctx_create`] and not yet destroyed. The NULL arm returns without
-/// a reclaim. The non-NULL arm reclaims the Box and runs the Drop.
+/// a release. The non-NULL arm releases the Arc.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_ctx_destroy(ctx: *mut Ctx) {
     if ctx.is_null() {
         return;
     }
-    // SAFETY: ctx is non-NULL per the check above and points to the Box the
-    // create stored, so from_raw reclaims it and the drop runs the Ctx Drop.
-    unsafe { drop(Box::from_raw(ctx)) };
+    // SAFETY: ctx is non-NULL per the check above and points to the Arc the
+    // create stored, so from_raw releases it and the drop runs the Ctx Drop at
+    // a zero strong count.
+    unsafe { drop(Arc::from_raw(ctx)) };
 }
 
 /// Return a context's kernel id over the C ABI.
@@ -1087,6 +1106,242 @@ pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj_fd(fence: *const Fence) -
     // export_syncobj_fd reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
     // lg1xx_fence_export_syncobj_fd (lg1xx_winsys.c:1665).
     unsafe { (*fence).export_syncobj_fd() }
+}
+
+/// Create a command stream over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_create` (`lg1xx_winsys.c:1751`): CALLOC the cs, set
+/// the fields, point `ib_bo` and `ib_va` at the context GFX ring BO (`:1767`,
+/// `:1768`), map it (`:1769`) and fail on `MAP_FAILED` (`:1770`), then memset
+/// `LG1XX_RING_SIZE` over the ring map (`:1772`). The port shares the device and
+/// ctx Arcs through `arc_clone`, [`Cs::create`] maps the ring BO and clones
+/// them, and the `Err` is the C `MAP_FAILED` NULL return. The C CALLOC failure
+/// (`:1755`) is the `Box::new` abort, the documented allocation divergence. The
+/// C derefs the ctx (`:1767`) with no NULL check and the port clones both Arcs,
+/// so both handles must be valid.
+///
+/// # Safety
+///
+/// `dev` and `ctx` must be valid handles returned by [`lg1xx_rs_device_new`] and
+/// [`lg1xx_rs_ctx_create`] and not yet destroyed. The caller owns the returned
+/// handle and releases it with [`lg1xx_rs_cs_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_create(dev: *const Device, ctx: *const Ctx) -> *mut Cs {
+    // SAFETY: dev is a valid device handle per the contract, arc_clone shares
+    // the device Arc, the C stores it at lg1xx_winsys.c:1758.
+    let dev_arc = unsafe { arc_clone(dev.cast_mut()) };
+    // SAFETY: ctx is a valid context handle per the contract, arc_clone shares
+    // the ctx Arc, the C derefs it at lg1xx_winsys.c:1767.
+    let ctx_arc = unsafe { arc_clone(ctx.cast_mut()) };
+    match Cs::create(&dev_arc, &ctx_arc) {
+        Ok(cs) => Box::into_raw(Box::new(cs)),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Destroy a command stream over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_destroy` (`lg1xx_winsys.c:1782`). A NULL handle is a
+/// no-op, the C `if (!cs) return` (`:1786`). Reclaims the [`Box`] the create
+/// stored, so its [`Drop`] runs: the `bos` `Vec` drop releases each `Arc<Bo>`,
+/// the C `lg1xx_bo_destroy` loop (`:1789`), and the `ib_bo` and the context
+/// fence BO are not destroyed here, ctx-owned, the C `:1792`. The C `FREE(cs)`
+/// (`:1794`) is the struct drop.
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle returned by
+/// [`lg1xx_rs_cs_create`] and not yet destroyed. The NULL arm returns without a
+/// reclaim. The non-NULL arm reclaims the Box and runs the Drop.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_destroy(cs: *mut Cs) {
+    if cs.is_null() {
+        return;
+    }
+    // SAFETY: cs is non-NULL per the check above and points to the Box the
+    // create stored, so from_raw reclaims it and the drop runs the Cs Drop.
+    unsafe { drop(Box::from_raw(cs)) };
+}
+
+/// Append a dword to the command stream's index buffer over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_add_dword` (`lg1xx_winsys.c:1798`). A NULL handle or
+/// a full buffer returns false, the C `!cs || ib_dw >= LG1XX_IB_SIZE / 4` guard
+/// (`:1800`). Otherwise [`Cs::add_dword`] writes through the cached ring map and
+/// advances `ib_dw`, the C `ib_map[ib_dw++]` (`:1803`).
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C guards both at
+/// `:1800`. The non-NULL arm derefs and appends.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_add_dword(cs: *mut Cs, dword: u32) -> bool {
+    if cs.is_null() {
+        return false;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // add_dword appends the dword bounded by LG1XX_IB_SIZE / 4, the C
+    // lg1xx_cs_add_dword (lg1xx_winsys.c:1798).
+    unsafe { (*cs).add_dword(dword) }
+}
+
+/// Register a buffer object into a command stream's residency list over the C
+/// ABI.
+///
+/// Mirrors the C `lg1xx_cs_add_bo` (`lg1xx_winsys.c:1808`): capped at
+/// `LG1XX_MAX_BOS` (`:1810`), it pushes the BO and increments its refcnt
+/// (`:1813`, `:1814`). The C has no NULL guard on either handle, unlike the
+/// other CS functions, the port carries cs as a reference and shares the BO
+/// through `arc_clone`, the C `bo->refcnt++`.
+///
+/// # Safety
+///
+/// `cs` and `bo` must be valid handles returned by [`lg1xx_rs_cs_create`] and
+/// [`lg1xx_rs_bo_create`] or [`lg1xx_rs_bo_from_handle`] and not yet destroyed.
+/// The C derefs both with no NULL check (`:1810`, `:1814`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_add_bo(cs: *mut Cs, bo: *mut Bo) {
+    // SAFETY: bo is a valid BO handle per the contract, arc_clone shares it, the
+    // C refcnt increment at lg1xx_winsys.c:1814.
+    let bo_arc = unsafe { arc_clone(bo) };
+    // SAFETY: cs is a valid command-stream handle per the contract, so the deref
+    // is valid and add_bo pushes the BO Arc capped at LG1XX_MAX_BOS, the C
+    // lg1xx_cs_add_bo (lg1xx_winsys.c:1808).
+    unsafe { (*cs).add_bo(&bo_arc) };
+}
+
+/// Select the target ring for a command stream over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_set_ip_type` (`lg1xx_winsys.c:1818`). A NULL handle
+/// is a no-op, the C `if (!cs) return` (`:1820`). Otherwise [`Cs::set_ip_type`]
+/// resets `ib_dw` (`:1825`), reselects the context ring BO by ip type
+/// (`:1826` to `:1831`), re-maps and memsets `LG1XX_RING_SIZE` only on the map
+/// success arm (`:1833` to `:1835`).
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C guards at `:1820`.
+/// The non-NULL arm derefs and reselects.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_set_ip_type(cs: *mut Cs, ip_type: u32) {
+    if cs.is_null() {
+        return;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // set_ip_type reselects the ring BO and resets the IB, the C
+    // lg1xx_cs_set_ip_type (lg1xx_winsys.c:1818).
+    unsafe { (*cs).set_ip_type(ip_type) }
+}
+
+/// Set a command stream's FENCE chunk offset over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_set_fence_offset` (`lg1xx_winsys.c:1839`). A NULL
+/// handle is a no-op, the C `if (cs)` guard (`:1841`). Otherwise
+/// [`Cs::set_fence_offset`] stores the offset (`:1842`).
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C guards at `:1841`.
+/// The non-NULL arm derefs and stores.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_set_fence_offset(cs: *mut Cs, offset: u32) {
+    if cs.is_null() {
+        return;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // set_fence_offset stores the offset, the C lg1xx_cs_set_fence_offset
+    // (lg1xx_winsys.c:1839).
+    unsafe { (*cs).set_fence_offset(offset) }
+}
+
+/// Set a command stream's IB chunk flags over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_set_ib_flags` (`lg1xx_winsys.c:1846`). A NULL handle
+/// is a no-op, the C `if (cs)` guard (`:1848`). Otherwise [`Cs::set_ib_flags`]
+/// stores the flags (`:1849`).
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C guards at `:1848`.
+/// The non-NULL arm derefs and stores.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_set_ib_flags(cs: *mut Cs, flags: u32) {
+    if cs.is_null() {
+        return;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // set_ib_flags stores the flags, the C lg1xx_cs_set_ib_flags
+    // (lg1xx_winsys.c:1846).
+    unsafe { (*cs).set_ib_flags(flags) }
+}
+
+/// Flush a command stream over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_flush` (`lg1xx_winsys.c:2003`). A NULL handle returns
+/// 0, the C `if (!cs) return 0` (`:2007`). Otherwise [`Cs::flush`] runs the
+/// submit core on the command stream passing the ring BO CPU mapping as `ib`,
+/// the C `cs->ib_map` (`:2011`), then resets `ib_dw` to 0 on both arms (`:2015`)
+/// and returns the seq.
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C guards at `:2007`.
+/// The non-NULL arm derefs, submits and resets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_flush(cs: *mut Cs) -> u64 {
+    if cs.is_null() {
+        return 0;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // flush runs the submit core and resets the IB, the C lg1xx_cs_flush
+    // (lg1xx_winsys.c:2003).
+    unsafe { (*cs).flush() }
+}
+
+/// Return the dwords a command stream has used over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_used_dw` (`lg1xx_winsys.c:1853`), which returns
+/// `cs ? cs->ib_dw : 0`. A NULL handle returns 0. The port returns a `const`
+/// handle, the read-only accessor convention, sound because [`Cs::used_dw`] is
+/// immutable.
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C reads it with the
+/// ternary at `:1855`, no separate NULL arm beyond it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_used_dw(cs: *const Cs) -> u32 {
+    if cs.is_null() {
+        return 0;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // used_dw reads ib_dw, the C lg1xx_cs_used_dw (lg1xx_winsys.c:1853).
+    unsafe { (*cs).used_dw() }
+}
+
+/// Read a command stream's fence value over the C ABI.
+///
+/// Mirrors the C `lg1xx_cs_read_fence` (`lg1xx_winsys.c:1859`). A NULL handle,
+/// ctx or fence BO returns 0, the C `!cs || !cs->ctx || !cs->ctx->fence_bo`
+/// guard (`:1863`), the latter two collapsing on the owned `Arc` fields.
+/// Otherwise [`Cs::read_fence`] maps the context fence BO and reads a u64 after
+/// a full barrier, the C `__sync_synchronize` (`:1870`) and `*p` (`:1871`),
+/// returning 0 on the map failure (`:1867`). The port returns a `const` handle,
+/// the read-only accessor convention.
+///
+/// # Safety
+///
+/// `cs` must be NULL or a valid command-stream handle. The C guards at `:1863`.
+/// The non-NULL arm derefs and reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cs_read_fence(cs: *const Cs) -> u64 {
+    if cs.is_null() {
+        return 0;
+    }
+    // SAFETY: cs is non-NULL per the guard above, so the deref is valid and
+    // read_fence maps the fence BO and reads the value, the C
+    // lg1xx_cs_read_fence (lg1xx_winsys.c:1859).
+    unsafe { (*cs).read_fence() }
 }
 
 #[cfg(test)]
@@ -1648,7 +1903,7 @@ mod tests {
     /// before any ctx deref so the placeholder is a valid argument.
     ///
     /// Negative control: dropping the `is_null()` guard in the destroy reclaims
-    /// a null Box and fails, dropping the ctx half of the bo-list add guard
+    /// a null Arc and fails, dropping the ctx half of the bo-list add guard
     /// derefs NULL and fails, dropping the bo half derefs the NULL BO in the
     /// `arc_clone` and fails, and dropping the guard in the bo-list create
     /// derefs NULL and fails.
@@ -1845,5 +2100,51 @@ mod tests {
         // returns -1.
         let syncobj_fd = unsafe { lg1xx_rs_fence_export_syncobj_fd(ptr::null()) };
         assert_eq!(syncobj_fd, -1, "a NULL fence exports the syncobj fd as -1");
+    }
+
+    /// A NULL command-stream handle makes the eight CS functions return their C
+    /// NULL-arm value: the destroy and the three setters are no-ops, the
+    /// add-dword returns false, the flush returns 0 and the used-dw and
+    /// read-fence return 0. The `!cs` guard fires the NULL arm in each,
+    /// `if (!cs)` at `lg1xx_cs_destroy` (`lg1xx_winsys.c:1786`) and
+    /// `lg1xx_cs_set_ip_type` (`:1820`), `!cs` as the first disjunct of the
+    /// `!cs || ib_dw >= LG1XX_IB_SIZE / 4` guard at `lg1xx_cs_add_dword`
+    /// (`:1800`), `if (cs)` at `lg1xx_cs_set_fence_offset` (`:1841`) and
+    /// `lg1xx_cs_set_ib_flags` (`:1848`), `cs ? cs->ib_dw : 0` at
+    /// `lg1xx_cs_used_dw` (`:1855`), `!cs` as the first disjunct of the
+    /// `!cs || !cs->ctx || !cs->ctx->fence_bo` guard at `lg1xx_cs_read_fence`
+    /// (`:1863`) and `if (!cs)` at `lg1xx_cs_flush` (`:2007`). The create and
+    /// the add-bo carry no C NULL guard and the port derefs both handles, the
+    /// create needs a live device and ctx and the add-bo a live cs and bo, and
+    /// the live CS operations need a `Ctx`, which no `/dev/null` device can
+    /// build through the capi, so they join the section 6.4 parity harness as a
+    /// watch item.
+    ///
+    /// Negative control: dropping the `is_null()` guard in the destroy reclaims
+    /// a null Box and fails, dropping it in the add-dword, the flush, the
+    /// used-dw or the read-fence derefs NULL and fails, and dropping it in the
+    /// three setters derefs NULL and fails.
+    #[test]
+    fn null_cs_guards_match_the_c() {
+        // SAFETY: NULL is a valid cs handle argument, the destroy is a no-op.
+        unsafe { lg1xx_rs_cs_destroy(ptr::null_mut()) };
+        // SAFETY: NULL is a valid cs handle argument, the add-dword returns
+        // false.
+        assert!(!unsafe { lg1xx_rs_cs_add_dword(ptr::null_mut(), 0x1) });
+        // SAFETY: NULL is a valid cs handle argument, the set-ip-type is a
+        // no-op.
+        unsafe { lg1xx_rs_cs_set_ip_type(ptr::null_mut(), 2) };
+        // SAFETY: NULL is a valid cs handle argument, the set-fence-offset is
+        // a no-op.
+        unsafe { lg1xx_rs_cs_set_fence_offset(ptr::null_mut(), 16) };
+        // SAFETY: NULL is a valid cs handle argument, the set-ib-flags is a
+        // no-op.
+        unsafe { lg1xx_rs_cs_set_ib_flags(ptr::null_mut(), 0x55) };
+        // SAFETY: NULL is a valid cs handle argument, the flush returns 0.
+        assert_eq!(unsafe { lg1xx_rs_cs_flush(ptr::null_mut()) }, 0);
+        // SAFETY: NULL is a valid cs handle argument, the used-dw returns 0.
+        assert_eq!(unsafe { lg1xx_rs_cs_used_dw(ptr::null()) }, 0);
+        // SAFETY: NULL is a valid cs handle argument, the read-fence returns 0.
+        assert_eq!(unsafe { lg1xx_rs_cs_read_fence(ptr::null()) }, 0);
     }
 }
