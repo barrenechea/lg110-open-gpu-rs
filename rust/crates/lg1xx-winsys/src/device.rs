@@ -232,8 +232,8 @@ impl Device {
 
     /// Mirror of the C `lg1xx_winsys_fd` (`lg1xx_winsys.c:459`) and
     /// `lg1xx_winsys_get_fd` (`:490`), which both return the raw fd. The C has
-    /// two because `lg1xx_winsys_fd` handles a `NULL` winsys. The Rust device is
-    /// owned, so the two collapse to one.
+    /// two that differ only in the `NULL` guard of `lg1xx_winsys_fd`, and a Rust
+    /// `&self` cannot be `NULL`, so one method covers both.
     #[must_use]
     pub fn fd(&self) -> RawFd {
         self.fd.as_raw_fd()
@@ -288,9 +288,9 @@ impl Device {
     /// Mirror of the C `lg1xx_winsys_va_alloc` (`lg1xx_winsys.c:1731`): allocate
     /// a GPU VA range from the device's VA manager, preferring the high window
     /// because the CP cannot fetch the IB from the low segment. The C guards
-    /// `!ws || !ws->vamgr` and returns 0 (`:1736` to `:1737`). The Rust device is
-    /// owned and `Device::new` returns `Err` when the seed fails, so a device
-    /// always carries a `Vamgr` and the guard collapses. The manager answers the
+    /// `!ws || !ws->vamgr` and returns 0 (`:1736` to `:1737`). `&self` is never
+    /// `NULL` and `Device::new` returns `Err` when the seed fails, so a device
+    /// always has a `Vamgr` and the guard collapses. The manager answers the
     /// alloc and returns 0 when the window is exhausted, matching the C.
     #[must_use]
     pub fn va_alloc(&self, size: u64) -> u64 {

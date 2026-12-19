@@ -74,7 +74,7 @@ impl Fence {
     #[must_use]
     pub fn create(ctx: &Ctx, seq: u64) -> Arc<Fence> {
         Arc::new(Fence {
-            device: Arc::clone(ctx.device()),
+            device: Arc::clone(ctx.winsys()),
             ctx_id: ctx.ctx_id(),
             ip_type: GSGPU_HW_IP_GFX,
             seq,
@@ -485,14 +485,12 @@ mod tests {
     /// ip type or a different seq fails the assert.
     #[test]
     fn fence_create_mirrors_the_c_fields() {
-        let (device, ctx) = fence_ctx();
+        let (_device, ctx) = fence_ctx();
         let fence = Fence::create(&ctx, 42);
         assert_eq!(fence.ctx_id, 7);
         assert_eq!(fence.ip_type, GSGPU_HW_IP_GFX);
         assert_eq!(fence.seq, 42);
-        // The fence device is the context device, the shared C `ws` pointer.
-        assert!(Arc::ptr_eq(&fence.device, ctx.device()));
-        assert!(Arc::ptr_eq(&device, ctx.device()));
+        assert!(Arc::ptr_eq(&fence.device, ctx.winsys()));
     }
 
     /// `set_ip_type` sets the target ring, mirroring the C

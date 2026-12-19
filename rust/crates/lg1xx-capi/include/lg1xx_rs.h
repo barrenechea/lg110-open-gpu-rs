@@ -12,9 +12,9 @@
  * Unit 17 opens the crate with the winsys device surface: the device handle,
  * the fd accessor, the device info query and the destroy, mirroring the C
  * lg1xx_winsys_create, lg1xx_winsys_fd, lg1xx_winsys_get_device_info and
- * lg1xx_winsys_destroy (lg1xx_winsys.c). The Rust winsys device is owned, so
- * the two C fd accessors (lg1xx_winsys_fd and lg1xx_winsys_get_fd) collapse to
- * one.
+ * lg1xx_winsys_destroy (lg1xx_winsys.c). The two C fd accessors
+ * (lg1xx_winsys_fd and lg1xx_winsys_get_fd) both return ws->fd and differ only
+ * in the NULL guard, which the one Rust entry keeps.
  *
  * Unit 18 adds the device VA and VM surface: the VMID reserve and release and
  * the VA alloc and reserve, mirroring the C lg1xx_winsys_reserve_vmid,
@@ -93,6 +93,12 @@
  * pointer to the C caller, which munmaps it, the C contract, so the CpuMap
  * Drop is prevented to avoid a double munmap. The bo accessors are const and
  * the mutators mut, joining the unit 23 convention.
+ *
+ * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
+ * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
+ * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
+ * from lives. Every function that borrows a device handle takes either kind.
+ * Call lg1xx_rs_device_destroy once per lg1xx_rs_device_new.
  */
 
 #ifndef LG1XX_RS_H
@@ -186,13 +192,14 @@ struct lg1xx_device_info {
 lg1xx_rs_device *lg1xx_rs_device_new(int fd);
 
 /* Return the device fd, mirroring the C lg1xx_winsys_fd (lg1xx_winsys.c:460).
- * Returns -1 for a NULL handle, the C ws ? ws->fd : -1. The Rust device is
- * owned, so this collapses the two C fd accessors into one. */
+ * Returns -1 for a NULL handle, the C ws ? ws->fd : -1. The C
+ * lg1xx_winsys_get_fd returns the same ws->fd without the NULL guard, so this
+ * one entry covers both. */
 int lg1xx_rs_device_fd(const lg1xx_rs_device *dev);
 
 /* Return the device info, mirroring the C lg1xx_winsys_get_device_info
- * (lg1xx_winsys.c:497). The pointer is owned by the device and valid for its
- * lifetime, the C returns &ws->info. */
+ * (lg1xx_winsys.c:497). The pointer is owned by the device and valid while the
+ * device handle it came from is valid, the C returns &ws->info. */
 const struct lg1xx_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev);
 
 /* Destroy the device, mirroring the C lg1xx_winsys_destroy (lg1xx_winsys.c:466).
@@ -295,8 +302,8 @@ uint32_t lg1xx_rs_bo_handle(const lg1xx_rs_bo *bo);
 uint64_t lg1xx_rs_bo_size(const lg1xx_rs_bo *bo);
 
 /* Return the device a buffer object lives on, mirroring the C lg1xx_bo_winsys
- * (lg1xx_winsys.c:642). The pointer refers to the device and is valid while the
- * BO holds its shared reference. */
+ * (lg1xx_winsys.c:642). The pointer is a borrowed device handle (see the top
+ * of this header). */
 const lg1xx_rs_device *lg1xx_rs_bo_winsys(const lg1xx_rs_bo *bo);
 
 /* Return a buffer object's GPU VA, mirroring the C lg1xx_bo_va
@@ -425,8 +432,8 @@ void lg1xx_rs_ctx_destroy(lg1xx_rs_ctx *ctx);
 uint32_t lg1xx_rs_ctx_id(const lg1xx_rs_ctx *ctx);
 
 /* Return the device a context lives on, mirroring the C lg1xx_ctx_winsys
- * (lg1xx_winsys.c:1213). The pointer refers to the device and is valid while
- * the context holds its shared reference. */
+ * (lg1xx_winsys.c:1213). The pointer is a borrowed device handle (see the top
+ * of this header). */
 const lg1xx_rs_device *lg1xx_rs_ctx_winsys(const lg1xx_rs_ctx *ctx);
 
 /* Register a buffer object into a context's shared bo-list set, mirroring the C

@@ -11,9 +11,9 @@
 //! info query (`lg1xx_rs_device_info`) and the destroy
 //! (`lg1xx_rs_device_destroy`), mirroring the C `lg1xx_winsys_create`,
 //! `lg1xx_winsys_fd`, `lg1xx_winsys_get_device_info` and
-//! `lg1xx_winsys_destroy` (`lg1xx_winsys.c`). The Rust winsys device is owned,
-//! so the two C fd accessors (`lg1xx_winsys_fd` and `lg1xx_winsys_get_fd`)
-//! collapse to one.
+//! `lg1xx_winsys_destroy` (`lg1xx_winsys.c`). The two C fd accessors
+//! (`lg1xx_winsys_fd` and `lg1xx_winsys_get_fd`) both return `ws->fd` and
+//! differ only in the NULL guard, which the one Rust entry keeps.
 //!
 //! Unit 18 adds the device VA and VM surface: the VMID reserve and release and
 //! the VA alloc and reserve, mirroring the C `lg1xx_winsys_reserve_vmid`,
@@ -94,6 +94,12 @@
 //! caller, which `munmap`s it, the C contract, so the `CpuMap` `Drop` is
 //! prevented to avoid a double `munmap`. The bo accessors are `const` and the
 //! mutators `mut`, joining the unit 23 convention.
+//!
+//! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
+//! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
+//! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
+//! it came from lives. Every entry that borrows a device handle takes either
+//! kind. Call `lg1xx_rs_device_destroy` once per `lg1xx_rs_device_new`.
 //!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
@@ -180,15 +186,15 @@ pub unsafe extern "C" fn lg1xx_rs_device_new(fd: c_int) -> *mut Device {
 /// Return the device fd over the C ABI.
 ///
 /// Mirrors the C `lg1xx_winsys_fd` (`lg1xx_winsys.c:460`), which returns
-/// `ws ? ws->fd : -1`. Returns -1 for a NULL handle. The Rust device is owned,
-/// so this collapses the two C fd accessors (`lg1xx_winsys_fd` and
-/// `lg1xx_winsys_get_fd`) into one.
+/// `ws ? ws->fd : -1`. Returns -1 for a NULL handle. The C `lg1xx_winsys_get_fd`
+/// returns the same `ws->fd` without the NULL guard, so this one entry covers
+/// both.
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by
-/// [`lg1xx_rs_device_new`] and not yet destroyed. The NULL arm returns -1
-/// without a deref. The non-NULL arm reads the fd through [`Device::fd`].
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns -1 without a deref. The non-NULL arm reads the fd through
+/// [`Device::fd`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_fd(dev: *const Device) -> c_int {
     if dev.is_null() {
@@ -203,15 +209,14 @@ pub unsafe extern "C" fn lg1xx_rs_device_fd(dev: *const Device) -> c_int {
 ///
 /// Mirrors the C `lg1xx_winsys_get_device_info` (`lg1xx_winsys.c:497`), which
 /// returns `&ws->info`. The returned pointer is owned by the device and valid
-/// for its lifetime, released with [`lg1xx_rs_device_destroy`].
+/// while the device handle it came from is valid (crate doc).
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed. The [`Device::device_info`] read borrows the info, and
-/// the pointer cast is sound because the Rust [`DeviceInfo`] and the C
-/// `struct lg1xx_device_info` are both `#[repr(C)]` over the same fields,
-/// pinned by the layout test below.
+/// `dev` must be a valid device handle (crate doc). The [`Device::device_info`]
+/// read borrows the info, and the pointer cast is sound because the Rust
+/// [`DeviceInfo`] and the C `struct lg1xx_device_info` are both `#[repr(C)]`
+/// over the same fields, pinned by the layout test below.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_info(dev: *const Device) -> *const DeviceInfo {
     // SAFETY: the caller guarantees dev is a valid device, so the deref is
@@ -258,10 +263,9 @@ pub unsafe extern "C" fn lg1xx_rs_device_destroy(dev: *mut Device) {
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed, the C assumes a valid `ws` and reads `ws->fd` with no
-/// NULL check. The [`Device::reserve_vmid`] call fires the VM ioctl over the
-/// device fd.
+/// `dev` must be a valid device handle (crate doc), the C assumes a valid `ws`
+/// and reads `ws->fd` with no NULL check. The [`Device::reserve_vmid`] call
+/// fires the VM ioctl over the device fd.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_reserve_vmid(dev: *const Device) -> c_int {
     // SAFETY: the caller guarantees dev is a valid device, so the deref is
@@ -282,10 +286,9 @@ pub unsafe extern "C" fn lg1xx_rs_device_reserve_vmid(dev: *const Device) -> c_i
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed, the C assumes a valid `ws` and reads `ws->fd` with no
-/// NULL check. The [`Device::unreserve_vmid`] call fires the VM ioctl over the
-/// device fd.
+/// `dev` must be a valid device handle (crate doc), the C assumes a valid `ws`
+/// and reads `ws->fd` with no NULL check. The [`Device::unreserve_vmid`] call
+/// fires the VM ioctl over the device fd.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_unreserve_vmid(dev: *const Device) {
     // SAFETY: the caller guarantees dev is a valid device, so the deref is
@@ -299,14 +302,14 @@ pub unsafe extern "C" fn lg1xx_rs_device_unreserve_vmid(dev: *const Device) {
 /// Mirrors the C `lg1xx_winsys_va_alloc` (`lg1xx_winsys.c:1731`), which guards
 /// `!ws || !ws->vamgr` and returns 0 (`:1736` to `:1737`), else allocates an
 /// aligned range from the interval VA manager. A NULL handle returns 0, the C
-/// `!ws` arm. The Rust device is owned and always carries a VA manager, so the
+/// `!ws` arm. The Rust device always carries a VA manager, so the
 /// `!ws->vamgr` arm collapses.
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns 0 without a deref. The non-NULL
-/// arm calls [`Device::va_alloc`], which allocates from the VA manager.
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns 0 without a deref. The non-NULL arm calls [`Device::va_alloc`],
+/// which allocates from the VA manager.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_va_alloc(dev: *const Device, size: u64) -> u64 {
     if dev.is_null() {
@@ -323,14 +326,14 @@ pub unsafe extern "C" fn lg1xx_rs_device_va_alloc(dev: *const Device, size: u64)
 /// Mirrors the C `lg1xx_winsys_va_reserve` (`lg1xx_winsys.c:1743`), which guards
 /// `!ws || !ws->vamgr` and returns 0 (`:1745` to `:1746`), else reserves the
 /// fixed range through the interval VA manager. A NULL handle returns 0, the C
-/// `!ws` arm. The Rust device is owned and always carries a VA manager, so the
+/// `!ws` arm. The Rust device always carries a VA manager, so the
 /// `!ws->vamgr` arm collapses.
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns 0 without a deref. The non-NULL
-/// arm calls [`Device::va_reserve`], which reserves the range.
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns 0 without a deref. The non-NULL arm calls [`Device::va_reserve`],
+/// which reserves the range.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_va_reserve(dev: *const Device, va: u64, size: u64) -> u64 {
     if dev.is_null() {
@@ -356,10 +359,10 @@ pub unsafe extern "C" fn lg1xx_rs_device_va_reserve(dev: *const Device, va: u64,
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns NULL without a deref. The non-NULL
-/// arm shares the device Arc and reads the recorded triple. The caller owns the
-/// returned fence handle and releases it with [`lg1xx_rs_fence_destroy`].
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns NULL without a deref. The non-NULL arm shares the device Arc and
+/// reads the recorded triple. The caller owns the returned fence handle and
+/// releases it with [`lg1xx_rs_fence_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_last_submit_fence(dev: *const Device) -> *mut Fence {
     if dev.is_null() {
@@ -390,10 +393,9 @@ pub unsafe extern "C" fn lg1xx_rs_device_last_submit_fence(dev: *const Device) -
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL
-/// arm mints, exports and destroys the syncobj through
-/// [`Device::export_signalled_sync_file`].
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns -1 without a deref. The non-NULL arm mints, exports and destroys the
+/// syncobj through [`Device::export_signalled_sync_file`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_export_signalled_sync_file(dev: *const Device) -> c_int {
     if dev.is_null() {
@@ -416,9 +418,9 @@ pub unsafe extern "C" fn lg1xx_rs_device_export_signalled_sync_file(dev: *const 
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL
-/// arm fires the ioctl through [`Device::syncobj_create`].
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns -1 without a deref. The non-NULL arm fires the ioctl through
+/// [`Device::syncobj_create`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_syncobj_create(dev: *const Device, flags: u32) -> c_int {
     if dev.is_null() {
@@ -439,9 +441,9 @@ pub unsafe extern "C" fn lg1xx_rs_device_syncobj_create(dev: *const Device, flag
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns without a deref. The non-NULL arm
-/// fires the ioctl through [`Device::syncobj_destroy`], which guards a zero handle.
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns without a deref. The non-NULL arm fires the ioctl through
+/// [`Device::syncobj_destroy`], which guards a zero handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_syncobj_destroy(dev: *const Device, handle: u32) {
     if dev.is_null() {
@@ -465,10 +467,10 @@ pub unsafe extern "C" fn lg1xx_rs_device_syncobj_destroy(dev: *const Device, han
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL arm
-/// fires the ioctl through [`Device::syncobj_import_sync_file`], which guards a
-/// negative fd. `sync_file_fd` is a descriptor the ioctl reads, not consumed.
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns -1 without a deref. The non-NULL arm fires the ioctl through
+/// [`Device::syncobj_import_sync_file`], which guards a negative fd.
+/// `sync_file_fd` is a descriptor the ioctl reads, not consumed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_syncobj_import_sync_file(
     dev: *const Device,
@@ -494,10 +496,9 @@ pub unsafe extern "C" fn lg1xx_rs_device_syncobj_import_sync_file(
 ///
 /// # Safety
 ///
-/// `dev` must be NULL or a valid device handle returned by [`lg1xx_rs_device_new`]
-/// and not yet destroyed. The NULL arm returns -1 without a deref. The non-NULL arm
-/// fires the ioctl through [`Device::syncobj_export_sync_file`], which guards a
-/// zero handle.
+/// `dev` must be NULL or a valid device handle (crate doc). The NULL arm
+/// returns -1 without a deref. The non-NULL arm fires the ioctl through
+/// [`Device::syncobj_export_sync_file`], which guards a zero handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_syncobj_export_sync_file(
     dev: *const Device,
@@ -522,12 +523,13 @@ pub unsafe extern "C" fn lg1xx_rs_device_syncobj_export_sync_file(
 ///
 /// # Safety
 ///
-/// `ptr` must be a valid handle created by the matching [`Arc::into_raw`] and
-/// not yet released.
+/// `ptr` must come from [`Arc::into_raw`] and its allocation must still hold a
+/// strong reference.
 unsafe fn arc_clone<T>(ptr: *mut T) -> Arc<T> {
-    // SAFETY: ptr is a valid Arc handle, from_raw reconstructs the Arc the
-    // create stored, clone adds a reference, and into_raw returns the original
-    // reference to the pointer so the caller's handle stays valid.
+    // SAFETY: ptr came from Arc::into_raw and its allocation holds a strong
+    // reference per the contract, so from_raw rebuilds an Arc, clone adds a
+    // reference, and into_raw gives the borrowed reference back so the caller's
+    // handle stays valid.
     unsafe {
         let held = Arc::from_raw(ptr);
         let cloned = Arc::clone(&held);
@@ -543,6 +545,15 @@ unsafe fn arc_clone<T>(ptr: *mut T) -> Arc<T> {
 /// destroy entry releases the handle with the matching [`Arc::from_raw`].
 fn arc_into_raw_mut<T>(arc: Arc<T>) -> *mut T {
     Arc::into_raw(arc).cast_mut()
+}
+
+/// Hand a shared device to the C side as a borrowed device handle (crate doc).
+fn borrowed_device_handle(device: &Arc<Device>) -> *const Device {
+    let handle = Arc::into_raw(Arc::clone(device));
+    // SAFETY: handle came from Arc::into_raw, and the clone above leaves the
+    // strong count at 2 or more, so this drops only the clone's reference.
+    unsafe { Arc::decrement_strong_count(handle) };
+    handle
 }
 
 /// The C `MAP_FAILED` sentinel, `(void *)-1`.
@@ -566,10 +577,9 @@ fn map_failed() -> *mut u8 {
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed, the C assumes a valid `ws` and reads `ws->fd` with no
-/// NULL check (`:575`). The caller owns the returned handle and releases it with
-/// [`lg1xx_rs_bo_destroy`].
+/// `dev` must be a valid device handle (crate doc), the C assumes a valid `ws`
+/// and reads `ws->fd` with no NULL check (`:575`). The caller owns the returned
+/// handle and releases it with [`lg1xx_rs_bo_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_create(
     dev: *const Device,
@@ -669,12 +679,11 @@ pub unsafe extern "C" fn lg1xx_rs_bo_reference(dst: *mut *mut Bo, src: *mut Bo) 
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed. The C stores `ws` at `:976` with no dereference, but the
-/// Rust [`Bo`] holds a non-null [`Arc<Device>`] (`bo.rs:120`) and `arc_clone`
-/// derefs the handle, so `dev` must be valid. `handle` must be an already-valid
-/// GEM handle. The caller owns the returned handle and releases it with
-/// [`lg1xx_rs_bo_destroy`].
+/// `dev` must be a valid device handle (crate doc). The C stores `ws` at `:976`
+/// with no dereference, but the Rust [`Bo`] holds a non-null [`Arc<Device>`]
+/// (`bo.rs:120`) and `arc_clone` derefs the handle, so `dev` must be valid.
+/// `handle` must be an already-valid GEM handle. The caller owns the returned
+/// handle and releases it with [`lg1xx_rs_bo_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_from_handle(dev: *const Device, handle: u32) -> *mut Bo {
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
@@ -716,11 +725,10 @@ pub unsafe extern "C" fn lg1xx_rs_bo_size(bo: *const Bo) -> u64 {
 /// Return the device a buffer object lives on over the C ABI.
 ///
 /// Mirrors the C `lg1xx_bo_winsys` (`lg1xx_winsys.c:642`), which returns
-/// `bo->ws` with no NULL check. The returned pointer refers to the device and
-/// stays valid while the [`Bo`] holds its shared reference. The C returns a
-/// mutable `struct lg1xx_winsys *`, the port returns a `const` handle consistent
-/// with the device accessor convention, sound because the [`Bo`] reaches the
-/// device through a shared reference.
+/// `bo->ws` with no NULL check. The returned pointer is a borrowed device
+/// handle (crate doc). The C returns a mutable `struct lg1xx_winsys *`, the
+/// port returns a `const` handle consistent with the device accessor
+/// convention.
 ///
 /// # Safety
 ///
@@ -729,8 +737,7 @@ pub unsafe extern "C" fn lg1xx_rs_bo_size(bo: *const Bo) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_winsys(bo: *const Bo) -> *const Device {
     // SAFETY: bo is a valid BO handle per the contract, so the deref is valid.
-    // The winsys() read borrows the device, matching the C bo->ws read.
-    ptr::from_ref(unsafe { (*bo).winsys() })
+    borrowed_device_handle(unsafe { (*bo).winsys() })
 }
 
 /// Return a buffer object's GPU VA over the C ABI.
@@ -1077,9 +1084,9 @@ pub unsafe extern "C" fn lg1xx_rs_bo_export_fd(bo: *const Bo) -> c_int {
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed. `fd` must be a valid dmabuf fd. The caller owns the
-/// returned handle and releases it with [`lg1xx_rs_bo_destroy`].
+/// `dev` must be a valid device handle (crate doc). `fd` must be a valid dmabuf
+/// fd. The caller owns the returned handle and releases it with
+/// [`lg1xx_rs_bo_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_import_fd(dev: *const Device, fd: c_int) -> *mut Bo {
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
@@ -1175,10 +1182,9 @@ pub unsafe extern "C" fn lg1xx_rs_bo_get_tiling(bo: *const Bo, tiling_info: *mut
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle returned by [`lg1xx_rs_device_new`] and
-/// not yet destroyed. The C assumes a valid `ws` and reads `ws->fd` with no
-/// NULL check (`:1096`). The caller owns the returned handle and releases it
-/// with [`lg1xx_rs_ctx_destroy`].
+/// `dev` must be a valid device handle (crate doc). The C assumes a valid `ws`
+/// and reads `ws->fd` with no NULL check (`:1096`). The caller owns the
+/// returned handle and releases it with [`lg1xx_rs_ctx_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_ctx_create(dev: *const Device, skip_fixed_va: bool) -> *mut Ctx {
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
@@ -1236,11 +1242,10 @@ pub unsafe extern "C" fn lg1xx_rs_ctx_id(ctx: *const Ctx) -> u32 {
 /// Return the device a context lives on over the C ABI.
 ///
 /// Mirrors the C `lg1xx_ctx_winsys` (`lg1xx_winsys.c:1213`), which returns
-/// `ctx->ws` with no NULL check. The returned pointer refers to the device and
-/// stays valid while the [`Ctx`] holds its shared reference. The C returns a
-/// mutable `struct lg1xx_winsys *`, the port returns a `const` handle
-/// consistent with the device accessor convention, sound because the [`Ctx`]
-/// reaches the device through a shared reference.
+/// `ctx->ws` with no NULL check. The returned pointer is a borrowed device
+/// handle (crate doc). The C returns a mutable `struct lg1xx_winsys *`, the
+/// port returns a `const` handle consistent with the device accessor
+/// convention.
 ///
 /// # Safety
 ///
@@ -1249,8 +1254,8 @@ pub unsafe extern "C" fn lg1xx_rs_ctx_id(ctx: *const Ctx) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_ctx_winsys(ctx: *const Ctx) -> *const Device {
     // SAFETY: ctx is a valid context handle per the contract, so the deref is
-    // valid. The winsys() read borrows the device, matching the C ctx->ws read.
-    ptr::from_ref(unsafe { (*ctx).winsys() })
+    // valid.
+    borrowed_device_handle(unsafe { (*ctx).winsys() })
 }
 
 /// Register a buffer object into a context's shared bo-list set over the C ABI.
@@ -1588,9 +1593,9 @@ pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj_fd(fence: *const Fence) -
 ///
 /// # Safety
 ///
-/// `dev` and `ctx` must be valid handles returned by [`lg1xx_rs_device_new`] and
-/// [`lg1xx_rs_ctx_create`] and not yet destroyed. The caller owns the returned
-/// handle and releases it with [`lg1xx_rs_cs_destroy`].
+/// `dev` must be a valid device handle (crate doc) and `ctx` a valid handle
+/// returned by [`lg1xx_rs_ctx_create`] and not yet destroyed. The caller owns
+/// the returned handle and releases it with [`lg1xx_rs_cs_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_cs_create(dev: *const Device, ctx: *const Ctx) -> *mut Cs {
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
@@ -2627,11 +2632,14 @@ mod tests {
     /// accessors mirror the C `lg1xx_bo_handle` (`:630`), `lg1xx_bo_size`
     /// (`:636`), `lg1xx_bo_winsys` (`:642`) and `lg1xx_bo_va` (`:809`). The
     /// winsys accessor returns the device the BO lives on, the C `bo->ws` read,
-    /// and it equals the device handle the BO was wrapped over.
+    /// and it equals the device handle the BO was wrapped over, with the device
+    /// count unchanged.
     ///
     /// Negative control: returning `null_mut()` from the from-handle entry fails
-    /// the non-NULL assert, and `Bo::from_handle` storing a wrong handle fails
-    /// the handle assert.
+    /// the non-NULL assert, `Bo::from_handle` storing a wrong handle fails the
+    /// handle assert, and dropping the decrement in `borrowed_device_handle`
+    /// fails the count assert. The last-submit-fence call hands the borrowed
+    /// handle to `arc_clone`, the use Miri would check.
     #[test]
     fn bo_from_handle_returns_a_handle_and_the_accessors_read_the_bo() {
         let _lock = lock_fds();
@@ -2654,6 +2662,9 @@ mod tests {
         // SAFETY: bo is the non-NULL handle the wrap returned.
         let va = unsafe { lg1xx_rs_bo_va(bo) };
         assert_eq!(va, 0, "the from-handle BO carries a zero VA");
+        // SAFETY: bo is the non-NULL handle the wrap returned, so the deref is
+        // valid.
+        let strong_count_before = Arc::strong_count(unsafe { (*bo).winsys() });
         // SAFETY: bo is the non-NULL handle the wrap returned, the winsys
         // accessor borrows the device the BO lives on.
         let winsys = unsafe { lg1xx_rs_bo_winsys(bo) };
@@ -2661,6 +2672,18 @@ mod tests {
             winsys.cast_mut(),
             dev,
             "the winsys accessor reads the device handle"
+        );
+        // SAFETY: winsys is a borrowed device handle and the BO it came from
+        // is alive, the driver's lg1xx_winsys_last_submit_fence(
+        // lg1xx_bo_winsys(bo)) pairing.
+        let fence = unsafe { lg1xx_rs_device_last_submit_fence(winsys) };
+        assert!(fence.is_null(), "no submit ran on the device");
+        // SAFETY: bo is the non-NULL handle the wrap returned, so the deref is
+        // valid.
+        let strong_count_after = Arc::strong_count(unsafe { (*bo).winsys() });
+        assert_eq!(
+            strong_count_after, strong_count_before,
+            "the borrowed handle leaves the device count unchanged"
         );
         // SAFETY: bo is the non-NULL handle the wrap returned, release it.
         unsafe { lg1xx_rs_bo_destroy(bo) };
@@ -3020,9 +3043,9 @@ mod tests {
     /// early return is unobservable through the capi surface, a NULL slot and a
     /// NULL src leave the slot NULL whether it fires or the fall-through runs,
     /// so the arm is weak and pins only that the path does not corrupt the slot,
-    /// the same weak note the winsys self-assign test carries (`fence.rs:650`),
+    /// the same weak note the winsys self-assign test carries (`fence.rs:648`),
     /// and the `src.is_null()` arm needs a non-NULL old, a `Ctx`, so the capi
-    /// cannot reach it here and the winsys test covers it (`fence.rs:642`). The
+    /// cannot reach it here and the winsys test covers it (`fence.rs:640`). The
     /// fence create, the reference move and the three operations on a live fence
     /// need a `Ctx`, which no `/dev/null` device can build through the capi, so
     /// they join the section 6.4 parity harness as a watch item.

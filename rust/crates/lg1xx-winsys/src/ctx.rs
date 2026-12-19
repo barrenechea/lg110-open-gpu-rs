@@ -168,16 +168,7 @@ impl Ctx {
     /// `lg1xx_fence_create` guards it at `:1353`, and the Rust reference carries
     /// the non-null guarantee.
     #[must_use]
-    pub fn winsys(&self) -> &Device {
-        &self.device
-    }
-
-    /// The device `Arc`, the shared handle the C `ws` field (`lg1xx_winsys.c:1056`)
-    /// holds. `winsys` above mirrors the C accessor `lg1xx_ctx_winsys` and hands
-    /// the borrowed device, while this hands the `Arc` so the fence create clones
-    /// the shared device at `lg1xx_winsys.c:1353`, the C `f->ws = ctx->ws` shared
-    /// pointer.
-    pub(crate) fn device(&self) -> &Arc<Device> {
+    pub fn winsys(&self) -> &Arc<Device> {
         &self.device
     }
 
@@ -598,14 +589,15 @@ mod tests {
     /// The `ctx_id` and winsys accessors return the context id and the device,
     /// mirroring the C `lg1xx_ctx_id` (`lg1xx_winsys.c:1206`) and
     /// `lg1xx_ctx_winsys` (`:1212`). Negative control: a wrong `ctx_id` fails the
-    /// first assert. The winsys assert is weak: it fails only if the context
-    /// stored a different device.
+    /// first assert, and a winsys accessor that hands a bare `&Device` fails to
+    /// compile the `Arc::ptr_eq` assert. At run time that assert is weak: it
+    /// fails only if the context stored a different device.
     #[test]
     fn ctx_accessors_return_the_id_and_the_device() {
         let device = Arc::new(null_device());
         let ctx = Ctx::null(&device, 7);
         assert_eq!(ctx.ctx_id(), 7);
-        assert_eq!(ctx.winsys().fd(), device.fd());
+        assert!(Arc::ptr_eq(ctx.winsys(), &device));
     }
 
     /// The Ctx Drop returns both fixed ring VA reservations, mirroring the C

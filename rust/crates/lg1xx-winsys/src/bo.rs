@@ -238,13 +238,13 @@ impl Bo {
     /// Mirror of the C `lg1xx_bo_winsys` (`lg1xx_winsys.c:642`): the device the
     /// BO lives on.
     #[must_use]
-    pub fn winsys(&self) -> &Device {
+    pub fn winsys(&self) -> &Arc<Device> {
         &self.device
     }
 
     /// Mirror of the C `lg1xx_bo_va` (`lg1xx_winsys.c:809`): the GPU VA if
     /// mapped, 0 if the BO is not VA-mapped. The C returns 0 for a `NULL` bo.
-    /// The Rust bo is owned, so the NULL arm lives in the caller's `Option<Bo>`.
+    /// A Rust `&self` cannot be `NULL`, so the NULL arm lives in the caller.
     #[must_use]
     pub fn va(&self) -> u64 {
         self.va
@@ -606,8 +606,8 @@ impl Bo {
         // when LG1XX_VA_FREE is on. The C discards the free result and the
         // manager free is idempotent on an unknown or already-freed VA, so it
         // is safe beside the ring's explicit free. The C guards `bo->ws &&
-        // bo->ws->vamgr` (:800), but the Rust device is always owned and the
-        // vamgr always set, so the guard collapses.
+        // bo->ws->vamgr` (:800), but the BO holds a live `Arc<Device>` whose
+        // vamgr is always set, so the guard collapses.
         if env_knob_on("LG1XX_VA_FREE") {
             self.device.with_vamgr(|m| m.free(va_address));
         }
@@ -1047,8 +1047,9 @@ mod tests {
     /// The handle wrap carries the handle and zeroes the size and the VA, and
     /// the winsys accessor returns the device the BO was wrapped on.
     /// Negative control: a non-zero size, a wrong handle or a non-zero va each
-    /// fails its assert. The winsys assert is weak: it fails only if
-    /// `from_handle` stored a different device.
+    /// fails its assert, and a winsys accessor that hands a bare `&Device`
+    /// fails to compile the `Arc::ptr_eq` assert. At run time that assert is
+    /// weak: it fails only if `from_handle` stored a different device.
     #[test]
     fn bo_from_handle_wraps_the_handle_and_the_accessors() {
         let device = Arc::new(null_device());
@@ -1056,7 +1057,7 @@ mod tests {
         assert_eq!(bo.handle(), 0x1234);
         assert_eq!(bo.size(), 0);
         assert_eq!(bo.va(), 0);
-        assert_eq!(bo.winsys().fd(), device.fd());
+        assert!(Arc::ptr_eq(bo.winsys(), &device));
     }
 
     /// When the kernel does not answer the GEM create, the create fails and the

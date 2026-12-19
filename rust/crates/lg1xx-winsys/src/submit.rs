@@ -250,7 +250,7 @@ pub(crate) fn submit_core(
     ib_flags: u32,
     sync: Option<&SubmitSync<'_>>,
 ) -> u64 {
-    let device = ctx.device();
+    let device = ctx.winsys();
     let info = device.device_info();
 
     // The C selects the ring by ip_type at lg1xx_winsys.c:1903 to :1909.
