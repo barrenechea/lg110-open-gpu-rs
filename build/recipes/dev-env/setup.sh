@@ -31,6 +31,8 @@ sysroot_pkgs=(libc6-dev "libstdc++-$gcc_major-dev" libdrm-dev libexpat1-dev zlib
   libxcb-sync-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-keysyms1-dev libelf-dev libcunit1-dev)
 toolchain_pkgs=("gcc-$gcc_major-loongarch64-linux-gnu" "g++-$gcc_major-loongarch64-linux-gnu"
   binutils-loongarch64-linux-gnu)
+mesa_rust_toolchain=1.85.0
+mesa_rust_target=loongarch64-unknown-linux-gnu
 mesa_options_file="$repo/build/recipes/dev-env/mesa-options.txt"
 mapfile -t mesa_options <"$mesa_options_file"
 python_tools=(meson==1.12.1 mako==1.4.3 markupsafe==3.0.4 pyyaml==6.0.4 packaging==26.4)
@@ -137,6 +139,8 @@ nm = '${cross_prefix}nm'
 strip = '${cross_prefix}strip'
 ld = '${cross_prefix}ld'
 pkg-config = 'pkg-config'
+rust = ['rustc', '+$mesa_rust_toolchain', '--target', '$mesa_rust_target']
+rust_ld = '${cross_prefix}gcc'
 
 [host_machine]
 system = 'linux'
@@ -155,6 +159,32 @@ CROSS
     log "cross file"
     mv "$cross.new" "$cross"
   fi
+}
+
+check_rust_prereqs() {
+  command -v rustup >/dev/null 2>&1 || {
+    echo "setup.sh needs rustup for the mesa rust build, see rust/README.md Prerequisites" >&2
+    exit 1
+  }
+  local toolchains targets
+  toolchains="$(rustup toolchain list 2>/dev/null || true)"
+  grep -qF "$mesa_rust_toolchain" <<<"$toolchains" || {
+    echo "rustup toolchain $mesa_rust_toolchain is required, run rustup toolchain install $mesa_rust_toolchain" >&2
+    exit 1
+  }
+  targets="$(rustup target list --installed --toolchain "$mesa_rust_toolchain" 2>/dev/null || true)"
+  grep -qx "$mesa_rust_target" <<<"$targets" || {
+    echo "rustup $mesa_rust_toolchain lacks $mesa_rust_target, run rustup target add $mesa_rust_target --toolchain $mesa_rust_toolchain" >&2
+    exit 1
+  }
+  rustc "+$mesa_rust_toolchain" --print sysroot >/dev/null 2>&1 || {
+    echo "rustc +$mesa_rust_toolchain failed: the rustc on PATH is not a rustup proxy, or that toolchain is broken" >&2
+    exit 1
+  }
+  command -v bindgen >/dev/null 2>&1 || {
+    echo "setup.sh needs bindgen for the mesa rust build, run cargo install bindgen-cli" >&2
+    exit 1
+  }
 }
 
 build_tblgen() {
@@ -209,7 +239,7 @@ mesa_stamp() {
 
 mesa_src_state() (
   cd "$mesa_src" || exit 1
-  { git diff-index -p HEAD; git ls-files -z --others --exclude=.complete --exclude=__pycache__ |
+  { git diff-index -p HEAD; git ls-files -z --others --exclude-standard --exclude=.complete |
     hash_files_with_modes; } |
     sha256sum | cut -d' ' -f1
 )
@@ -239,12 +269,37 @@ configure_build() {
   printf '%s %s\n' "$stamp" "$(sha256sum <"$build/meson-private/cmd_line.txt")" >"$build/.stamp"
 }
 
+mesa_crate_targets() {
+  python3 - "$mesa_build/meson-info/intro-targets.json" "$repo" <<'PY'
+import json, os, sys
+repo = os.path.realpath(sys.argv[2])
+crates = os.path.join(repo, 'rust', 'crates') + os.sep
+for target in json.load(open(sys.argv[1])):
+    sources = [os.path.realpath(source) for group in target['target_sources'] for source in group.get('sources', [])]
+    for source in sources:
+        if source.startswith(crates):
+            crate = '/'.join(os.path.relpath(source, repo).split('/')[:3])
+            print('\n'.join(f'{crate}\t{output}' for output in target['filename']))
+            break
+PY
+}
+
 build_mesa() {
   log "mesa cross build (options from ${mesa_options_file#"$repo"/})"
   local stamp
   stamp="$({ printf '%s\n' "${mesa_options[@]}" "${python_tools[@]}"; declare -f build_mesa configure_build; toolchain_stamp; } | sha256sum | cut -d' ' -f1)"
   configure_build "$mesa_build" "$mesa_src" "$stamp" "${mesa_options[@]}"
+  local crates="$1" targets
+  targets="$(mesa_crate_targets)"
+  [ "$(cut -f1 <<<"$targets" | sort -u)" = "$(awk '{print $2}' <<<"$crates" | cut -d/ -f1-3 | sort -u)" ] || {
+    echo "the meson targets in $mesa_build build other crates than setup.sh hashes from the driver meson.build" >&2
+    exit 1
+  }
+  if [ "$(cat "$mesa_build/.crates" 2>/dev/null)" != "$crates" ]; then
+    cut -f2 <<<"$targets" | xargs -d '\n' rm -f --
+  fi
   PATH="$venv/bin:$PATH" ninja -C "$mesa_build" -j "$jobs"
+  printf '%s\n' "$crates" >"$mesa_build/.crates"
 }
 
 build_libdrm() {
@@ -264,23 +319,33 @@ sys.exit(0 if results == wanted else f"symbols checks not all OK: {results}")
 PY
 }
 
+mesa_crate_files() (
+  cd "$repo" || exit 1
+  grep -oE "rust/crates/[A-Za-z0-9_-]+/" "$mesa_overlay/src/gallium/drivers/lg1xx/meson.build" | sort -u | xargs -r git ls-files -z --cached --others --exclude-standard -- |
+    while IFS= read -r -d '' file; do
+      if [ -e "$file" ]; then printf '%s\0' "$file"; fi
+    done
+)
+
 setup_digest() (
-  cd "$repo" && sha256sum build/recipes/dev-env/setup.sh "${mesa_options_file#"$repo"/}"
+  cd "$repo" || exit 1
+  { printf '%s\0' build/recipes/dev-env/setup.sh "${mesa_options_file#"$repo"/}"; mesa_crate_files; } | xargs -0 sha256sum
 )
 
 main() {
   local digest
-  digest="$(setup_digest)"
   mkdir -p "$env_dir" "$trees"
   rm -f "${env_dir:?}/.setup.sha256"
   install_host_packages
+  digest="$(setup_digest)"
   install_python_tools
+  check_rust_prereqs
   build_sysroot
   build_toolchain
   write_cross_file
   build_tblgen
   assemble_mesa
-  build_mesa
+  build_mesa "$(grep -F '  rust/crates/' <<<"$digest")"
   build_libdrm
   printf '%s\n' "$digest" >"$env_dir/.setup.sha256"
   log "done"

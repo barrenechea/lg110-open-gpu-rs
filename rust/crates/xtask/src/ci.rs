@@ -334,6 +334,38 @@ mod tests {
     }
 
     #[test]
+    fn setup_sh_pins_the_mesa_rust_toolchain() {
+        let setup = include_str!("../../../../build/recipes/dev-env/setup.sh");
+
+        for expected in [
+            format!("mesa_rust_toolchain={}", full_version(MESA_RUST_VERSION)),
+            format!("mesa_rust_target={}", Paths::LOONGARCH),
+        ] {
+            assert!(
+                setup.lines().any(|line| line == expected),
+                "setup.sh lacks {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn capi_uses_the_c_abi_in_meson() {
+        let meson = include_str!(
+            "../../../../src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/meson.build"
+        );
+        let open = "_liblg1xx_capi = static_library(";
+        let start = meson.find(open).expect("meson.build names the capi target");
+        let close = meson[start..]
+            .find("\n)")
+            .expect("the capi target block closes");
+        let capi_block = &meson[start..][..close + 2];
+        assert!(
+            capi_block.contains("rust_abi : 'c'"),
+            "the meson capi target must use rust_abi : 'c'"
+        );
+    }
+
+    #[test]
     fn profile_crates_rejects_a_build_script() {
         let actual = profile_error(&[package("a", Some("1.85"), &["lib", "custom-build"])]);
 

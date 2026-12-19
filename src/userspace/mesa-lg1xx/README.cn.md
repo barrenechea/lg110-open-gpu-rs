@@ -17,7 +17,7 @@ lg1xx 驱动以 overlay 形式叠加在上游 Mesa 上：包含它新增的文�
 
 ## 恢复方法
 
-`build/recipes/dev-env/setup.sh` 在 `assemble_mesa` 中组装源码树：从上游 Mesa 检出 `base-commit.txt`，把 `src/` 与 `include/` 中未被 git 忽略的文件覆盖上去，再打上 `plumbing.patch`。`truth/rules/verify-core.py` 的 G9 门检查结果。
+`build/recipes/dev-env/setup.sh` 在 `assemble_mesa` 中组装源码树：从上游 Mesa 检出 `base-commit.txt`，把 `src/` 与 `include/` 中未被 git 忽略的文件覆盖上去，再打上 `plumbing.patch`。源码树必须位于 `build/trees/<name>`，因为驱动的 `meson.build` 按相对路径构建 `rust/crates/` 中的 crate。它还需要 `setup.sh` 检查的 Rust 工具链。`truth/rules/verify-core.py` 的 G9 门检查结果。
 
 ## 注意
 

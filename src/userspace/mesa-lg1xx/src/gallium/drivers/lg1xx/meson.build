@@ -45,6 +45,58 @@ files_lg1xx_aco = files(
   'lg1xx_aco/instruction_selection/lg1xx_aco_isel.cpp',
 )
 
+dep_rustix = dependency('rustix', fallback: ['rustix-1-rs', 'dep_rustix'])
+
+# setup.sh assembles this tree at build/trees/<name>, so the repo root is seven levels up.
+_liblg1xx_uapi = static_library(
+  'lg1xx_uapi',
+  files('../../../../../../../rust/crates/lg1xx-uapi/src/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'rust',
+  rust_args : [rust_global_args, rust_2024_lint_args],
+  override_options : ['rust_std=2024'],
+)
+
+_liblg1xx_knobs = static_library(
+  'lg1xx_knobs',
+  files('../../../../../../../rust/crates/lg1xx-knobs/src/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'rust',
+  rust_args : [rust_global_args, rust_2024_lint_args],
+  override_options : ['rust_std=2024'],
+)
+
+_liblg1xx_log = static_library(
+  'lg1xx_log',
+  files('../../../../../../../rust/crates/lg1xx-log/src/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'rust',
+  rust_args : [rust_global_args, rust_2024_lint_args],
+  override_options : ['rust_std=2024'],
+)
+
+_liblg1xx_winsys = static_library(
+  'lg1xx_winsys',
+  files('../../../../../../../rust/crates/lg1xx-winsys/src/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'rust',
+  rust_args : [rust_global_args, rust_2024_lint_args],
+  override_options : ['rust_std=2024'],
+  link_with : [_liblg1xx_uapi, _liblg1xx_knobs, _liblg1xx_log],
+  dependencies : [dep_rustix],
+)
+
+_liblg1xx_capi = static_library(
+  'lg1xx_capi',
+  files('../../../../../../../rust/crates/lg1xx-capi/src/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'c',
+  rust_args : [rust_global_args, rust_2024_lint_args],
+  override_options : ['rust_std=2024'],
+  link_with : [_liblg1xx_winsys],
+  dependencies : [dep_rustix],
+)
+
 liblg1xx = static_library(
   'lg1xx',
   [files_lg1xx, files_lg1xx_aco],
@@ -62,7 +114,7 @@ liblg1xx = static_library(
   include_directories : [
     inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys,
   ],
-  link_with : [liblg1xxwinsys],
+  link_with : [liblg1xxwinsys, _liblg1xx_capi],
   dependencies : [idep_mesautil, idep_nir_headers],
 )
 

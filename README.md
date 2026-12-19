@@ -18,7 +18,7 @@ The repository is an export of an intermediate research state. Real GPU submissi
 | `truth/rules/` + `truth/knowledge/` | Reproducible gate scripts + knowledge documents (topics/findings) |
 | `bridge/ddx/` | DDX `xf86-video-loongson` (public MIT) + playbook scripts |
 | `bridge/libdrm-gsgpu/` | libdrm + gsgpu API (glue layer, includes patch `0001-add-gsgpu-API-for-libdrm-2.4.134.patch`) |
-| `rust/` | Rust port workspace: `lg1xx-compiler-core` (the semantic SSA IR of the compiler), `lg1xx-isa` (the LG110 ISA), `lg1xx-uapi` (gsgpu uAPI, checked against the kernel header) and `xtask` ([README](rust/README.md)) |
+| `rust/` | Rust port workspace. Its [README](rust/README.md) lists the crates. |
 | `build/recipes/` | Build recipes, the dev environment script and a command archive |
 | `firmware/` | Every data file of Loongson's `firmware-loongson-graphics` package, byte for byte: `lg100_cp.bin` (in service), `lg200_cp.bin`, license text (its `copyright` file), changelog |
 | `demos/` | Real-hardware verification tools: `GLSHIM.c` · `CORNER.c` · `SHOW.c` + evidence images ([manual](https://github.com/barrenechea/lg110-open-gpu/wiki/Demos)) |
@@ -27,10 +27,10 @@ The repository is an export of an intermediate research state. Real GPU submissi
 
 ## Build and verify
 
-`setup.sh` needs passwordless `sudo`: it runs `sudo -n` to install host packages and to extract the Debian sysroot and toolchain.
+`setup.sh` needs passwordless `sudo`: it runs `sudo -n` to install host packages and to extract the Debian sysroot and toolchain. It also needs the `mesa` profile toolchain, its target and `bindgen` from [`rust/README.md`](rust/README.md) Prerequisites, and network access.
 
 ```bash
-bash build/recipes/dev-env/setup.sh   # builds the C reference environment on Ubuntu 26.04
+bash build/recipes/dev-env/setup.sh   # builds the reference environment on Ubuntu 26.04
 bash docs/verify.sh                   # runs the gates
 ```
 

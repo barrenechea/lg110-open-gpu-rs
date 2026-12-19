@@ -17,7 +17,7 @@ The lg1xx driver as an overlay on upstream Mesa: the files it adds, plus `plumbi
 
 ## How to restore
 
-`build/recipes/dev-env/setup.sh` assembles the tree in `assemble_mesa`. It checks out `base-commit.txt` from upstream Mesa, copies the files of `src/` and `include/` that git does not ignore over it and applies `plumbing.patch`. Gate G9 in `truth/rules/verify-core.py` checks the result.
+`build/recipes/dev-env/setup.sh` assembles the tree in `assemble_mesa`. It checks out `base-commit.txt` from upstream Mesa, copies the files of `src/` and `include/` that git does not ignore over it and applies `plumbing.patch`. The tree must sit at `build/trees/<name>`, because the driver `meson.build` builds the crates in `rust/crates/` by relative path. It also needs the Rust toolchain `setup.sh` checks. Gate G9 in `truth/rules/verify-core.py` checks the result.
 
 ## Notes
 

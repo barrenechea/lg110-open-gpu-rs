@@ -339,7 +339,7 @@ try:
 except Exception as e:
     rec('G8-libdrm-patch-tree', 'FAIL', repr(e))
 
-MESA_SRC_NOT_COPIES = ('.complete', '__pycache__')
+MESA_SRC_NOT_COPIES = ('.complete',)
 try:
     built = glob.glob(os.path.join(P['cross'], 'src', 'gallium', 'targets', 'dri', 'libgallium-*.so'))
     cmd_line = configparser.ConfigParser(interpolation=None)
@@ -361,9 +361,8 @@ try:
                                              cwd=P['mesa'], check=True, capture_output=True).stdout.decode().split('\0')
                if rel and os.path.lexists(os.path.join(P['mesa'], rel))}
     setup_sh = open(os.path.join(ROOT, 'build', 'recipes', 'dev-env', 'setup.sh')).read()
-    excludes_as_setup = ' '.join(['git ls-files -z --others', *(f'--exclude={name}' for name in MESA_SRC_NOT_COPIES), '|']) in setup_sh
-    # --exclude-standard keeps the gitignored meson packagecache downloads out of
-    # the copied set, so the meson subproject fetches are not counted as leftover.
+    excludes_as_setup = ' '.join(['git ls-files -z --others --exclude-standard', *(f'--exclude={name}' for name in MESA_SRC_NOT_COPIES), '|']) in setup_sh
+    # Mesa's .gitignore files ignore the meson wrap downloads (subprojects/) and Python bytecode (*.pyc).
     copied = set(filter(None, subprocess.run(['git', '-C', P['mesa_src'], 'ls-files', '-z', '--others', '--exclude-standard',
                                               *(f'--exclude={name}' for name in MESA_SRC_NOT_COPIES)],
                                              check=True, capture_output=True).stdout.decode().split('\0')))

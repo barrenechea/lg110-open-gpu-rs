@@ -1,5 +1,5 @@
 diff --git a/meson.build b/meson.build
-index 59d30c8..3f57237 100644
+index 59d30c8..4c2c509 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -223,6 +223,7 @@ with_gallium_vc4 = gallium_drivers.contains('vc4')
@@ -18,6 +18,14 @@ index 59d30c8..3f57237 100644
    with_gallium_freedreno,
    with_gallium_lima,
    with_gallium_panfrost,
+@@ -929,6 +931,7 @@ endif
+ with_virtgpu_kumquat = get_option('virtgpu_kumquat') and with_gfxstream_vk
+ 
+ with_any_rust = [
++  with_gallium_lg1xx,
+   with_gallium_rusticl,
+   with_nouveau_vk,
+   with_panfrost_rust,
 diff --git a/meson.options b/meson.options
 index beb2837..99cc5f8 100644
 --- a/meson.options
@@ -138,3 +146,15 @@ index 55f10dc..1e14966 100644
               [with_gallium_tegra, ['tegra']],
               [with_gallium_crocus, ['crocus']],
               [with_gallium_iris, ['iris']],
+diff --git a/subprojects/packagefiles/rustix-1-rs/meson.build b/subprojects/packagefiles/rustix-1-rs/meson.build
+index 6e79908..373a951 100644
+--- a/subprojects/packagefiles/rustix-1-rs/meson.build
++++ b/subprojects/packagefiles/rustix-1-rs/meson.build
+@@ -31,6 +31,7 @@
+   '--cfg', 'feature="param"',
+   '--cfg', 'feature="pipe"',
+   '--cfg', 'feature="thread"',
++  '--cfg', 'feature="time"',
+   ]
+ elif host_machine.system() == 'darwin' or host_machine.system() == 'macos'
+   rustix_args += [
