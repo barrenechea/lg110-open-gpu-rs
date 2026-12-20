@@ -25,6 +25,10 @@ const NEG_WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_rs_device_va_alloc";
 const NEG_SCENARIO: &str = "va";
 const ANSWERED_SCENARIO: &str = "create_destroy";
 const FALLBACK_SCENARIO: &str = "info_all_fail";
+const ZERO_FIELDS_SCENARIO: &str = "info_zero_fields";
+const ZERO_VGPRS_SCENARIO: &str = "info_zero_vgprs";
+const POSITIVE_DEV_SCENARIO: &str = "info_positive_dev";
+const EQUAL_MAX_SCENARIO: &str = "info_equal_max";
 const NEG_FIRST_DIFFERENCE: &str = "va_0_alloc_1";
 
 const C_LANGUAGE_FLAGS: &[&str] = &["-std=c11", "-D_GNU_SOURCE"];
@@ -65,18 +69,32 @@ struct Scenario {
     expect_nonzero: &'static [&'static str],
 }
 
+const CREATE_DESTROY: Scenario = Scenario {
+    name: ANSWERED_SCENARIO,
+    fault: None,
+    ioctl_lines: 4,
+    creates_winsys: true,
+    observes_device_info: true,
+    observations: &[],
+    failed_lines: &[],
+    expect_zero: &[],
+    expect_nonzero: &["info_dev_info_valid"],
+};
+
+const CREATE_DUP_FAIL: Scenario = Scenario {
+    name: "create_dup_fail",
+    fault: None,
+    ioctl_lines: 0,
+    creates_winsys: false,
+    observes_device_info: false,
+    observations: &["create_null", "caller_open"],
+    failed_lines: &[],
+    expect_zero: &[],
+    expect_nonzero: &["create_null", "caller_open"],
+};
+
 const SCENARIOS: &[Scenario] = &[
-    Scenario {
-        name: "create_destroy",
-        fault: None,
-        ioctl_lines: 4,
-        creates_winsys: true,
-        observes_device_info: true,
-        observations: &[],
-        failed_lines: &[],
-        expect_zero: &[],
-        expect_nonzero: &[],
-    },
+    CREATE_DESTROY,
     Scenario {
         name: "create_bad_fd",
         fault: None,
@@ -277,6 +295,44 @@ const SCENARIOS: &[Scenario] = &[
         failed_lines: &[],
         expect_zero: &[],
         expect_nonzero: &[],
+    },
+    CREATE_DUP_FAIL,
+    Scenario {
+        name: "create_bad_align",
+        ioctl_lines: 4,
+        observations: &["create_null", "caller_open", "private_closed"],
+        expect_nonzero: &["create_null", "caller_open", "private_closed"],
+        ..CREATE_DUP_FAIL
+    },
+    Scenario {
+        name: "info_accel_zero",
+        expect_zero: &["info_accel_working"],
+        ..CREATE_DESTROY
+    },
+    Scenario {
+        name: POSITIVE_DEV_SCENARIO,
+        expect_zero: &["info_dev_info_valid", "info_device_id"],
+        expect_nonzero: &[],
+        ..CREATE_DESTROY
+    },
+    Scenario {
+        name: ZERO_FIELDS_SCENARIO,
+        expect_nonzero: &["info_dev_info_valid", "info_device_id"],
+        ..CREATE_DESTROY
+    },
+    Scenario {
+        name: EQUAL_MAX_SCENARIO,
+        observations: &["high_ceiling_matches", "va_0_reserve_8000"],
+        expect_nonzero: &[
+            "info_dev_info_valid",
+            "high_ceiling_matches",
+            "va_0_reserve_8000",
+        ],
+        ..CREATE_DESTROY
+    },
+    Scenario {
+        name: ZERO_VGPRS_SCENARIO,
+        ..CREATE_DESTROY
     },
 ];
 
@@ -708,11 +764,16 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     let mut observations = Vec::new();
     for line in record.lines() {
         if line.starts_with("ioctl ") {
-            if token(line, "ret=")? != "0" {
-                let errno = token(line, "errno=")?
-                    .parse::<i32>()
-                    .map_err(|err| format!("record line {line:?}: {err}"))?;
-                failed.push((ioctl_lines, errno));
+            let positive = scenario.name == POSITIVE_DEV_SCENARIO && ioctl_lines == 1;
+            match (token(line, "ret=")?, token(line, "errno=")?, positive) {
+                ("1", "0", true) | ("0", "0", false) => {}
+                ("-1", errno, false) => {
+                    let errno = errno
+                        .parse::<i32>()
+                        .map_err(|err| format!("record line {line:?}: {err}"))?;
+                    failed.push((ioctl_lines, errno));
+                }
+                _ => return Err(format!("unexpected ioctl result in {line:?}")),
             }
             ioctl_lines += 1;
         } else if let Some(observation) = line.strip_prefix("obs ") {
@@ -740,6 +801,13 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
         ));
     }
     let values = observation_values(record);
+    if scenario.name == EQUAL_MAX_SCENARIO {
+        let offset = observation(&values, "info_virtual_address_offset")?;
+        let max = observation(&values, "info_virtual_address_max")?;
+        if offset != max {
+            return Err(format!("VA max {max} differs from offset {offset}"));
+        }
+    }
     let fd_observations: Vec<&str> = if scenario.creates_winsys {
         [WS_CREATE_OBSERVATIONS, WS_DESTROY_OBSERVATIONS].concat()
     } else {
@@ -751,11 +819,7 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
         (fd_observations.as_slice(), false),
     ] {
         for &name in names {
-            let value = values
-                .iter()
-                .find(|(observed, _)| *observed == name)
-                .map(|(_, value)| *value)
-                .ok_or_else(|| format!("no {name} observation for its value expectation"))?;
+            let value = observation(&values, name)?;
             if (value == "0x0") != expect_zero {
                 let expected = if expect_zero { "0" } else { "non-zero" };
                 return Err(format!("{name} is {value}, expected {expected}"));
@@ -841,6 +905,14 @@ fn observation_values(record: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+fn observation<'a>(values: &[(&str, &'a str)], name: &str) -> Result<&'a str, String> {
+    values
+        .iter()
+        .find(|(observed, _)| *observed == name)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| format!("no {name} observation for its value expectation"))
+}
+
 /// Fails when a device-info field reads the same with every INFO answered as with every INFO failed.
 fn check_answers_differ_from_fallbacks(
     target: Target,
@@ -852,17 +924,8 @@ fn check_answers_differ_from_fallbacks(
         if !name.starts_with("info_") {
             continue;
         }
-        let fallback_value = fallback_values
-            .iter()
-            .find(|(fallback_name, _)| *fallback_name == name)
-            .map(|(_, fallback_value)| *fallback_value)
-            .ok_or_else(|| {
-                format!(
-                    "{} has no {name} observation on {}",
-                    fallback.path.display(),
-                    target.name()
-                )
-            })?;
+        let fallback_value = observation(&fallback_values, name)
+            .map_err(|err| format!("{} on {}: {err}", fallback.path.display(), target.name()))?;
         if value == fallback_value {
             return Err(format!(
                 "{name} on {}: the {ANSWERED_SCENARIO} answer {value} equals the \
@@ -901,10 +964,45 @@ fn run_target(
             .map(|(_, record)| record)
             .ok_or_else(|| format!("no {name} scenario on {}", target.name()))
     };
-    check_answers_differ_from_fallbacks(
-        target,
-        c_record(ANSWERED_SCENARIO)?,
-        c_record(FALLBACK_SCENARIO)?,
+    let fallback = c_record(FALLBACK_SCENARIO)?;
+    check_answers_differ_from_fallbacks(target, c_record(ANSWERED_SCENARIO)?, fallback)?;
+    let defaults = observation_values(&fallback.text);
+    let answered = observation_values(&c_record(ANSWERED_SCENARIO)?.text);
+    let check_fields =
+        |scenario, reference: &[(&str, &str)], names: &[&str]| -> Result<(), String> {
+            let values = observation_values(&c_record(scenario)?.text);
+            for &name in names {
+                let value = observation(&values, name)?;
+                let expected = observation(reference, name)?;
+                if value != expected {
+                    return Err(format!(
+                        "{scenario} on {}: {name} is {value}, expected {expected}",
+                        target.name()
+                    ));
+                }
+            }
+            Ok(())
+        };
+    check_fields(
+        ZERO_FIELDS_SCENARIO,
+        &defaults,
+        &[
+            "info_virtual_address_offset",
+            "info_virtual_address_alignment",
+            "info_wave_front_size",
+            "info_num_shader_visible_vgprs",
+            "info_high_va_offset",
+            "info_high_va_max",
+            "info_gfx_ib_start_alignment",
+            "info_gfx_ib_size_alignment",
+            "info_gfx_available_rings",
+        ],
+    )?;
+    check_fields(ZERO_VGPRS_SCENARIO, &answered, &["info_wave_front_size"])?;
+    check_fields(
+        ZERO_VGPRS_SCENARIO,
+        &defaults,
+        &["info_num_shader_visible_vgprs"],
     )?;
     let scenario = SCENARIOS
         .iter()

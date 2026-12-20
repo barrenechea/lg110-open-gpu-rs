@@ -1,8 +1,10 @@
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -93,6 +95,80 @@ scenario_create_bad_fd(void)
 }
 
 static void
+observe_create_failure(struct lg1xx_winsys *ws)
+{
+   int caller_open = fcntl(passed_fd, F_GETFD) != -1;
+
+   fake_kernel_observe("create_null", (unsigned long long)(ws == NULL));
+   fake_kernel_observe("caller_open", (unsigned long long)caller_open);
+}
+
+static void
+scenario_create_dup_fail(void)
+{
+   struct rlimit saved;
+   struct rlimit limited;
+   struct lg1xx_winsys *ws;
+
+   passed_fd = fake_kernel_open();
+   if (fcntl(STDIN_FILENO, F_GETFD) == -1) {
+      perror("check fd 0");
+      exit(2);
+   }
+   if (getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+      perror("get RLIMIT_NOFILE");
+      exit(2);
+   }
+   limited = saved;
+   limited.rlim_cur = 1;
+   if (setrlimit(RLIMIT_NOFILE, &limited) != 0) {
+      perror("lower RLIMIT_NOFILE");
+      exit(2);
+   }
+   ws = lg1xx_winsys_create(passed_fd);
+   if (setrlimit(RLIMIT_NOFILE, &saved) != 0) {
+      perror("restore RLIMIT_NOFILE");
+      exit(2);
+   }
+   observe_create_failure(ws);
+}
+
+static void
+scenario_create_bad_align(void)
+{
+   fake_kernel_set_info(INFO_BAD_ALIGN);
+   passed_fd = fake_kernel_open();
+   struct lg1xx_winsys *ws = lg1xx_winsys_create(passed_fd);
+   int fd = fake_kernel_info_fd();
+   int closed = fd >= 0 && fd != passed_fd && fcntl(fd, F_GETFD) == -1 &&
+                errno == EBADF;
+
+   observe_create_failure(ws);
+   fake_kernel_observe("private_closed", closed);
+}
+
+static void
+scenario_info_accel_zero(void)
+{
+   fake_kernel_set_info(INFO_ACCEL_ZERO);
+   scenario_create_destroy();
+}
+
+static void
+scenario_info_positive_dev(void)
+{
+   fake_kernel_set_info(INFO_POSITIVE_DEV);
+   scenario_create_destroy();
+}
+
+static void
+scenario_info_zero_fields(void)
+{
+   fake_kernel_set_info(INFO_ZERO_FIELDS);
+   scenario_create_destroy();
+}
+
+static void
 scenario_vmid(void)
 {
    struct lg1xx_winsys *ws = create_or_exit();
@@ -135,6 +211,28 @@ observe_va_reserve(struct lg1xx_winsys *ws, unsigned index, uint64_t va,
    snprintf(name, sizeof(name), "va_%u_reserve_%llx", index,
             (unsigned long long)size);
    fake_kernel_observe(name, lg1xx_winsys_va_reserve(ws, va, size));
+}
+
+static void
+scenario_info_zero_vgprs(void)
+{
+   fake_kernel_set_info(INFO_ZERO_VGPRS);
+   scenario_create_destroy();
+}
+
+static void
+scenario_info_equal_max(void)
+{
+   struct lg1xx_winsys *ws;
+
+   fake_kernel_set_info(INFO_EQUAL_MAX);
+   ws = create_or_exit();
+   observe_device_info(ws);
+   fake_kernel_observe("high_ceiling_matches",
+                       lg1xx_winsys_get_device_info(ws)->high_va_max ==
+                          VAMGR_HIGH_END(HIGH_VA_OFFSET_ANSWER));
+   observe_va_reserve(ws, 0, VA_MAX_ANSWER, VA_ALIGNMENT_ANSWER);
+   destroy_and_observe(ws);
 }
 
 static void
@@ -207,6 +305,13 @@ static const struct {
    { "va", scenario_va },
    { "va_unclamped", scenario_va_unclamped },
    { "null_guards", scenario_null_guards },
+   { "create_dup_fail", scenario_create_dup_fail },
+   { "create_bad_align", scenario_create_bad_align },
+   { "info_accel_zero", scenario_info_accel_zero },
+   { "info_positive_dev", scenario_info_positive_dev },
+   { "info_zero_fields", scenario_info_zero_fields },
+   { "info_equal_max", scenario_info_equal_max },
+   { "info_zero_vgprs", scenario_info_zero_vgprs },
 };
 
 int

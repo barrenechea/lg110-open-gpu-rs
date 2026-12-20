@@ -55,6 +55,8 @@ struct fault_rule {
 };
 
 static int fake_fd = -1;
+static enum info_variant info_variant = INFO_NORMAL;
+static int info_fd = -1;
 static dev_t fake_dev;
 static ino_t fake_ino;
 static int record_fd = -1;
@@ -241,6 +243,23 @@ answer_dev_info(struct drm_loonggpu_info_device *dev)
    dev->_pad1 = DEV32(_pad1);
    dev->high_va_offset = HIGH_VA_OFFSET_ANSWER;
    dev->high_va_max = HIGH_VA_MAX_ANSWER;
+
+   if (info_variant == INFO_BAD_ALIGN) {
+      dev->virtual_address_alignment = 3;
+   } else if (info_variant == INFO_EQUAL_MAX) {
+      dev->virtual_address_max = dev->virtual_address_offset;
+      dev->high_va_offset += VA_ALIGNMENT_ANSWER;
+      dev->high_va_max = 0;
+   } else if (info_variant == INFO_ZERO_VGPRS) {
+      dev->num_shader_visible_vgprs = 0;
+   } else if (info_variant == INFO_ZERO_FIELDS) {
+      dev->virtual_address_offset = 0;
+      dev->virtual_address_alignment = 0;
+      dev->wave_front_size = 0;
+      dev->num_shader_visible_vgprs = 0;
+      dev->high_va_offset = 0;
+      dev->high_va_max = 0;
+   }
 }
 
 static void
@@ -253,6 +272,12 @@ answer_hw_ip(struct drm_loonggpu_info_hw_ip *hw_ip)
    hw_ip->ib_size_alignment = HW32(ib_size_alignment);
    hw_ip->available_rings = HW32(available_rings);
    hw_ip->_pad = HW32(_pad);
+
+   if (info_variant == INFO_ZERO_FIELDS) {
+      hw_ip->ib_start_alignment = 0;
+      hw_ip->ib_size_alignment = 0;
+      hw_ip->available_rings = 0;
+   }
 }
 
 static void
@@ -274,15 +299,19 @@ fake_info(const char *fd_name, struct drm_loonggpu_info *info)
    } answer;
    size_t answer_size = 0;
    int err = 0;
+   int ret = 0;
 
    memset(&answer, 0, sizeof(answer));
    switch (info->query) {
    case LOONGGPU_INFO_ACCEL_WORKING:
-      answer.accel_working = ACCEL_WORKING_ANSWER;
+      answer.accel_working =
+         info_variant == INFO_ACCEL_ZERO ? 0 : ACCEL_WORKING_ANSWER;
       answer_size = sizeof(answer.accel_working);
       break;
    case LOONGGPU_INFO_DEV_INFO:
       answer_dev_info(&answer.dev);
+      if (info_variant == INFO_POSITIVE_DEV)
+         ret = 1;
       answer_size = sizeof(answer.dev);
       break;
    case LOONGGPU_INFO_HW_IP_INFO:
@@ -304,23 +333,23 @@ fake_info(const char *fd_name, struct drm_loonggpu_info *info)
    }
    if (fault_fires(DRM_IOCTL_LOONGGPU_INFO, info->query))
       err = fault.err;
-   if (!err)
+   if (err)
+      ret = -1;
+   else
       memcpy((void *)(uintptr_t)info->return_pointer, &answer,
              answer_size < info->return_size ? answer_size : info->return_size);
 
    line_add("ioctl INFO fd=%s query=0x%02x size=%u ret=%d errno=%d", fd_name,
-            info->query, info->return_size, err ? -1 : 0, err);
+            info->query, info->return_size, ret, err);
    if (info->query == LOONGGPU_INFO_HW_IP_INFO)
       line_add(" hw_ip_type=%u hw_ip_instance=%u", info->query_hw_ip.type,
                info->query_hw_ip.ip_instance);
    line_add("\n");
    line_write();
 
-   if (err) {
+   if (ret != 0)
       errno = err;
-      return -1;
-   }
-   return 0;
+   return ret;
 }
 
 static int
@@ -374,11 +403,26 @@ ioctl(int fd, unsigned long request, ...)
    if (!fault_parsed)
       parse_fault();
    fd_name = fd == fake_fd ? "orig" : "dup";
-   if (request == DRM_IOCTL_LOONGGPU_INFO)
+   if (request == DRM_IOCTL_LOONGGPU_INFO) {
+      if (info_fd < 0)
+         info_fd = fd;
       return fake_info(fd_name, arg);
+   }
    if (request == DRM_IOCTL_LOONGGPU_VM)
       return fake_vm(fd_name, arg);
    fail_unknown_request(request);
+}
+
+int
+fake_kernel_info_fd(void)
+{
+   return info_fd;
+}
+
+void
+fake_kernel_set_info(enum info_variant variant)
+{
+   info_variant = variant;
 }
 
 int

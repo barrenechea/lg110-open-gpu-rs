@@ -13,6 +13,18 @@
  * of lg1xx_vamgr_init. */
 #define VAMGR_HIGH_END(offset) (((offset) & ~0xffffffffull) + 0x100000000ull)
 
+enum info_variant {
+   INFO_NORMAL,
+   INFO_BAD_ALIGN,
+   INFO_ACCEL_ZERO,
+   INFO_POSITIVE_DEV,
+   INFO_ZERO_FIELDS,
+   INFO_ZERO_VGPRS,
+   INFO_EQUAL_MAX,
+};
+
+void fake_kernel_set_info(enum info_variant variant);
+int fake_kernel_info_fd(void);
 int fake_kernel_open(void);
 void fake_kernel_observe(const char *name, unsigned long long value);
 
