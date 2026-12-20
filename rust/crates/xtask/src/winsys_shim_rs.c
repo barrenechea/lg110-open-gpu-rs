@@ -128,6 +128,20 @@ lg1xx_bo_winsys(struct lg1xx_bo *bo)
 }
 
 uint64_t
+lg1xx_bo_va_map(struct lg1xx_bo *bo, uint64_t va_address,
+                uint64_t offset_in_bo, uint64_t map_size, uint32_t flags)
+{
+   return lg1xx_rs_bo_va_map((lg1xx_rs_bo *)bo, va_address, offset_in_bo,
+                            map_size, flags);
+}
+
+void
+lg1xx_bo_va_unmap(struct lg1xx_bo *bo, uint64_t va_address)
+{
+   lg1xx_rs_bo_va_unmap((lg1xx_rs_bo *)bo, va_address);
+}
+
+uint64_t
 lg1xx_bo_va(struct lg1xx_bo *bo)
 {
    return lg1xx_rs_bo_va((const lg1xx_rs_bo *)bo);

@@ -189,6 +189,8 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_CREATE;
    else if (len[0] == 4 && memcmp(field[0], "MMAP", 4) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_MMAP;
+   else if (len[0] == 2 && memcmp(field[0], "VA", 2) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_GEM_VA;
    else if (len[0] == 5 && memcmp(field[0], "CLOSE", 5) == 0)
       fault.request = DRM_IOCTL_GEM_CLOSE;
    else if (len[0] == 8 && memcmp(field[0], "METADATA", 8) == 0)
@@ -469,6 +471,21 @@ fake_kernel_fail_maps(unsigned count)
 }
 
 static int
+fake_va(const char *fd_name, const struct drm_loonggpu_gem_va *va)
+{
+   if (va->operation != LOONGGPU_VA_OP_MAP &&
+       va->operation != LOONGGPU_VA_OP_UNMAP)
+      fail("unexpected GEM_VA operation", "");
+
+   line_add("ioctl VA fd=%s handle=%u pad=%u op=%u flags=%u va=%llu "
+            "offset=%llu size=%llu", fd_name, va->handle, va->_pad,
+            va->operation, va->flags, va->va_address, va->offset_in_bo,
+            va->map_size);
+   return finish_ioctl(fault_fires(DRM_IOCTL_LOONGGPU_GEM_VA, va->operation)
+                          ? fault.err : 0);
+}
+
+static int
 fake_close(const char *fd_name, const struct drm_gem_close *arg)
 {
    fake_kernel_fail_maps(0);
@@ -570,6 +587,8 @@ ioctl(int fd, unsigned long request, ...)
       return fake_create(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)
       return fake_gem_mmap(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_GEM_VA)
+      return fake_va(fd_name, arg);
    if (request == DRM_IOCTL_GEM_CLOSE)
       return fake_close(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_METADATA)

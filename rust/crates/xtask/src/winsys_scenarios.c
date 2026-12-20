@@ -35,6 +35,18 @@ observe_fd_is_dup(int passed_fd, int ws_fd)
 static int passed_fd = -1;
 
 static struct lg1xx_winsys *
+create_with_fd(int fd)
+{
+   struct lg1xx_winsys *ws = lg1xx_winsys_create(fd);
+
+   if (!ws) {
+      fprintf(stderr, "create returned NULL for fd %d\n", fd);
+      exit(2);
+   }
+   return ws;
+}
+
+static struct lg1xx_winsys *
 create_or_exit(void)
 {
    struct lg1xx_winsys *ws;
@@ -42,11 +54,7 @@ create_or_exit(void)
    int flags;
 
    passed_fd = fake_kernel_open();
-   ws = lg1xx_winsys_create(passed_fd);
-   if (!ws) {
-      fprintf(stderr, "create returned NULL\n");
-      exit(2);
-   }
+   ws = create_with_fd(passed_fd);
    ws_fd = lg1xx_winsys_fd(ws);
    observe_fd_is_dup(passed_fd, ws_fd);
    fake_kernel_observe("ws_get_fd_same",
@@ -599,6 +607,203 @@ scenario_map_fresh_fail(void)
    destroy_and_observe(ws);
 }
 
+static void
+require_va(const char *name, uint64_t actual, uint64_t expected)
+{
+   if (actual != expected) {
+      fprintf(stderr, "%s expected 0x%llx, got 0x%llx\n", name,
+              (unsigned long long)expected, (unsigned long long)actual);
+      exit(2);
+   }
+}
+
+static void
+observe_va(const char *name, uint64_t actual, uint64_t expected)
+{
+   require_va(name, actual, expected);
+   fake_kernel_observe(name, actual);
+}
+
+static void
+scenario_gem_va(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = create_map_bo(ws, 0x500040000ull);
+   const uint64_t base = HIGH_VA_OFFSET_ANSWER + VA_ALIGNMENT_ANSWER;
+   const uint64_t other = base + 0x20000;
+   const uint64_t offset = 0x100008000ull;
+   const uint64_t length = 0x200010000ull;
+   const uint32_t flags = 0x80000005u;
+
+   observe_va("va_mapped", lg1xx_bo_va_map(bo, base, offset, length, flags), base);
+   observe_va("va_stored", lg1xx_bo_va(bo), base);
+   observe_va("va_failed", lg1xx_bo_va_map(bo, other, offset, length, flags), 0);
+   observe_va("va_preserved", lg1xx_bo_va(bo), base);
+   lg1xx_bo_va_unmap(bo, 0);
+   observe_va("va_after_zero", lg1xx_bo_va(bo), base);
+   lg1xx_bo_va_unmap(bo, other);
+   observe_va("va_after_other", lg1xx_bo_va(bo), base);
+   lg1xx_bo_va_unmap(bo, base);
+   observe_va("va_cleared", lg1xx_bo_va(bo), 0);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+set_va_option(const char *name, const char *value)
+{
+   if (value && setenv(name, value, 1) != 0) {
+      perror(name);
+      exit(2);
+   }
+}
+
+static struct lg1xx_bo *
+map_va_bo(struct lg1xx_winsys *ws)
+{
+   struct lg1xx_bo *bo = create_map_bo(ws, MAP_SIZE_A);
+   uint64_t va = lg1xx_winsys_va_alloc(ws, MAP_SIZE_A);
+
+   observe_va("allocated", va, HIGH_VA_OFFSET_ANSWER);
+   observe_va("mapped", lg1xx_bo_va_map(bo, va, 0, MAP_SIZE_A, 3), va);
+   return bo;
+}
+
+static void
+run_va_unmap(const char *free_va, const char *trace)
+{
+   set_va_option("LG1XX_VA_FREE", free_va);
+   set_va_option("LG1XX_VA_UNMAP_TRACE", trace);
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = map_va_bo(ws);
+   const uint64_t va = HIGH_VA_OFFSET_ANSWER;
+
+   lg1xx_bo_va_unmap(bo, va);
+   observe_va("after_unmap", lg1xx_bo_va(bo), 0);
+   uint64_t reserved = lg1xx_winsys_va_reserve(ws, va, MAP_SIZE_A);
+   if (reserved)
+      require_va("reserved_again", reserved, va);
+   fake_kernel_observe("reserved_again", reserved);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_va_keep(void)
+{
+   run_va_unmap("0", NULL);
+}
+
+static void
+scenario_va_keep_fail(void)
+{
+   run_va_unmap(NULL, NULL);
+}
+
+static void
+scenario_va_keep_trace(void)
+{
+   run_va_unmap(NULL, "01");
+}
+
+static void
+scenario_va_free(void)
+{
+   run_va_unmap("01", "01");
+}
+
+static void
+scenario_va_free_fail(void)
+{
+   run_va_unmap("01", "0");
+}
+
+static void
+scenario_va_free_other(void)
+{
+   set_va_option("LG1XX_VA_FREE", "01");
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = map_va_bo(ws);
+   const uint64_t a = HIGH_VA_OFFSET_ANSWER;
+   uint64_t b = lg1xx_winsys_va_alloc(ws, MAP_SIZE_A);
+
+   require_va("second allocation", b, a + MAP_SIZE_A);
+   lg1xx_bo_va_unmap(bo, b);
+   observe_va("after_other", lg1xx_bo_va(bo), a);
+   observe_va("busy_a", lg1xx_winsys_va_reserve(ws, a, MAP_SIZE_A), 0);
+   observe_va("free_b", lg1xx_winsys_va_reserve(ws, b, MAP_SIZE_A), b);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_va_drop(void)
+{
+   set_va_option("LG1XX_VA_FREE", "01");
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = map_va_bo(ws);
+   const uint64_t va = HIGH_VA_OFFSET_ANSWER;
+
+   require_map_id(lg1xx_bo_map(bo), 1);
+   lg1xx_bo_destroy(bo);
+   observe_va("reserved_again", lg1xx_winsys_va_reserve(ws, va, MAP_SIZE_A), va);
+   destroy_and_observe(ws);
+}
+
+static void
+run_va_managers(bool shared)
+{
+   const uint64_t base = HIGH_VA_OFFSET_ANSWER;
+   const uint64_t size = VA_ALIGNMENT_ANSWER;
+   const uint64_t step = shared ? size : 0;
+   struct lg1xx_winsys *first = create_or_exit();
+   struct lg1xx_winsys *second = create_with_fd(passed_fd);
+   int extra_fd = dup(passed_fd);
+
+   if (extra_fd < 0) {
+      perror("dup passed fd");
+      exit(2);
+   }
+   struct lg1xx_winsys *third = create_with_fd(extra_fd);
+   observe_va("first_va", lg1xx_winsys_va_alloc(first, size), base);
+   observe_va("second_va", lg1xx_winsys_va_alloc(second, size), base + step);
+   observe_va("dup_va", lg1xx_winsys_va_alloc(third, size), base);
+   lg1xx_winsys_destroy(third);
+   if (close(extra_fd) != 0) {
+      perror("close duplicate");
+      exit(2);
+   }
+   lg1xx_winsys_destroy(second);
+   struct lg1xx_winsys *next = create_with_fd(passed_fd);
+   observe_va("surviving_va", lg1xx_winsys_va_alloc(next, size), base + 2 * step);
+   lg1xx_winsys_destroy(next);
+   destroy_and_observe(first);
+
+   struct lg1xx_winsys *fresh = create_with_fd(passed_fd);
+   require_va("fresh manager", lg1xx_winsys_va_alloc(fresh, size), base);
+   lg1xx_winsys_destroy(fresh);
+}
+
+static void
+scenario_va_default(void)
+{
+   run_va_managers(false);
+}
+
+static void
+scenario_va_private(void)
+{
+   set_va_option("LG1XX_VA_MGR_SHARED", "0");
+   run_va_managers(false);
+}
+
+static void
+scenario_va_shared(void)
+{
+   set_va_option("LG1XX_VA_MGR_SHARED", "01");
+   run_va_managers(true);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -637,6 +842,18 @@ static const struct {
    { "map_retry", scenario_map_retry },
    { "map_ioctl_retry", scenario_map_ioctl_retry },
    { "map_fresh_fail", scenario_map_fresh_fail },
+   { "gem_va", scenario_gem_va },
+   { "va_keep", scenario_va_keep },
+   { "va_keep_fail", scenario_va_keep_fail },
+   { "va_keep_trace", scenario_va_keep_trace },
+   { "va_free", scenario_va_free },
+   { "va_free_fail", scenario_va_free_fail },
+   { "va_free_trace", scenario_va_free },
+   { "va_free_other", scenario_va_free_other },
+   { "va_drop", scenario_va_drop },
+   { "va_default", scenario_va_default },
+   { "va_private", scenario_va_private },
+   { "va_shared", scenario_va_shared },
 };
 
 int

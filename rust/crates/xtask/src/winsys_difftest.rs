@@ -219,6 +219,42 @@ const fn map_scenario(
     }
 }
 
+const VA_KEEP_TRACE: &str = "va_keep_trace";
+const VA_FREE_TRACE: &str = "va_free_trace";
+const VA_DROP: &str = "va_drop";
+
+const VA_KEEP: Scenario = Scenario {
+    name: "va_keep",
+    ioctl_lines: 8,
+    observes_device_info: false,
+    observations: &["allocated", "mapped", "after_unmap", "reserved_again"],
+    expect_zero: &["after_unmap", "reserved_again"],
+    expect_nonzero: &["allocated", "mapped"],
+    ..CREATE_DESTROY
+};
+
+const VA_FREE: Scenario = Scenario {
+    name: "va_free",
+    expect_zero: &["after_unmap"],
+    expect_nonzero: &["allocated", "mapped", "reserved_again"],
+    ..VA_KEEP
+};
+
+const fn failed_unmap(name: &'static str, base: &Scenario) -> Scenario {
+    Scenario {
+        name,
+        fault: Some("VA:0x2:1:5"),
+        failed_lines: &[(6, 5)],
+        ..*base
+    }
+}
+
+const VA_DEFAULT: Scenario = map_scenario(
+    "va_default",
+    20,
+    &["first_va", "second_va", "dup_va", "surviving_va"],
+);
+
 const SCENARIOS: &[Scenario] = &[
     CREATE_DESTROY,
     Scenario {
@@ -514,6 +550,55 @@ const SCENARIOS: &[Scenario] = &[
             &["fresh_ioctl_failed", "fresh_map_failed"],
         )
     },
+    Scenario {
+        name: "gem_va",
+        fault: Some("VA:0x1:2:5"),
+        ioctl_lines: 10,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: &[
+            "va_mapped",
+            "va_stored",
+            "va_failed",
+            "va_preserved",
+            "va_after_zero",
+            "va_after_other",
+            "va_cleared",
+        ],
+        failed_lines: &[(6, 5)],
+        expect_zero: &["va_failed", "va_cleared"],
+        expect_nonzero: &[
+            "va_mapped",
+            "va_stored",
+            "va_preserved",
+            "va_after_zero",
+            "va_after_other",
+        ],
+    },
+    VA_KEEP,
+    failed_unmap("va_keep_fail", &VA_KEEP),
+    failed_unmap(VA_KEEP_TRACE, &VA_KEEP),
+    VA_FREE,
+    failed_unmap("va_free_fail", &VA_FREE),
+    failed_unmap(VA_FREE_TRACE, &VA_FREE),
+    Scenario {
+        name: "va_free_other",
+        ioctl_lines: 9,
+        observations: &["allocated", "mapped", "after_other", "busy_a", "free_b"],
+        expect_zero: &["busy_a"],
+        expect_nonzero: &["allocated", "mapped", "after_other", "free_b"],
+        ..VA_FREE
+    },
+    map_scenario(VA_DROP, 9, &["allocated", "mapped", "reserved_again"]),
+    VA_DEFAULT,
+    Scenario {
+        name: "va_private",
+        ..VA_DEFAULT
+    },
+    Scenario {
+        name: "va_shared",
+        ..VA_DEFAULT
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -563,6 +648,8 @@ struct Binaries {
 struct Record {
     path: PathBuf,
     text: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -880,10 +967,28 @@ fn run_scenario(
             binary.display()
         )
     };
-    capture_stdout(command).map_err(|err| format!("{}: {err}", context()))?;
+    eprintln!("== {command:?}");
+    let output = command
+        .output()
+        .map_err(|err| format!("{}: {command:?} did not start: {err}", context()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}: exited with {}, stdout {:?}, stderr {:?}",
+            context(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("{}: no record at {}: {err}", context(), path.display()))?;
-    Ok(Record { path, text })
+    Ok(Record {
+        path,
+        text,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 /// Returns the first line where two records differ, or `None` when they match.
@@ -983,12 +1088,13 @@ fn check_bo_inputs(
 #[derive(Debug, PartialEq)]
 enum MapEvent<'a> {
     Map(&'a str),
+    VaUnmap,
     Unmap(&'a str),
     Close,
 }
 
 fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
-    use MapEvent::{Close, Map, Unmap};
+    use MapEvent::{Close, Map, Unmap, VaUnmap};
     const FAIL: MapEvent<'static> = Map("0");
 
     match name {
@@ -1022,6 +1128,7 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         ],
         MAP_IOCTL_RETRY => &[Map("1"), Unmap("1"), Close],
         MAP_FRESH_FAIL => &[FAIL, Map("1"), Unmap("1"), Close],
+        VA_DROP => &[Map("1"), VaUnmap, Unmap("1"), Close],
         _ => &[],
     }
 }
@@ -1037,6 +1144,11 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
         if line.starts_with("ioctl ") {
             if !expected_maps.is_empty() && line.starts_with("ioctl CLOSE ") {
                 maps.push(MapEvent::Close);
+            } else if scenario.name == VA_DROP
+                && line.starts_with("ioctl VA ")
+                && token(line, "op=")? == "2"
+            {
+                maps.push(MapEvent::VaUnmap);
             }
             let positive = scenario.name == POSITIVE_DEV_SCENARIO && ioctl_lines == 1;
             match (token(line, "ret=")?, token(line, "errno=")?, positive) {
@@ -1120,7 +1232,27 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     Ok(())
 }
 
-/// Reach-checks the C record of one scenario and fails on the first line where the Rust record differs.
+fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
+    const DEV_INFO: &[u8] = b"[lg1xx] DEV_INFO VA:";
+    const TRACE: &[u8] = b"[lg1xx-reject] va-unmap-failed:";
+    if scenario.creates_winsys && !c.stdout.windows(DEV_INFO.len()).any(|s| s == DEV_INFO) {
+        return Err("missing DEV_INFO VA on C stdout".to_owned());
+    }
+    let expected = usize::from(matches!(scenario.name, VA_FREE_TRACE | VA_KEEP_TRACE));
+    let count = c
+        .stderr
+        .windows(TRACE.len())
+        .filter(|&s| s == TRACE)
+        .count();
+    if count != expected {
+        return Err(format!(
+            "{count} va-unmap-failed traces on C stderr, expected {expected}"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the C scenario's reach and compares the records and both output streams.
 fn compare_records(
     target: Target,
     scenario: &Scenario,
@@ -1146,6 +1278,23 @@ fn compare_records(
         )
         .into());
     }
+    for (stream, left, right) in [
+        ("stdout", &c.stdout, &rust.stdout),
+        ("stderr", &c.stderr, &rust.stderr),
+    ] {
+        if left != right {
+            return Err(format!(
+                "{} on {}: {stream} differs: C {:?}, Rust {:?}",
+                scenario.name,
+                target.name(),
+                String::from_utf8_lossy(left),
+                String::from_utf8_lossy(right)
+            )
+            .into());
+        }
+    }
+    check_output(c, scenario)
+        .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
     eprintln!("  {} on {}: records match", scenario.name, target.name());
     Ok(())
 }
@@ -1635,6 +1784,8 @@ mod tests {
         let record = |text: &str| Record {
             path: PathBuf::from("test.rec"),
             text: text.to_owned(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
         };
         let answered = record("obs info_family 0x5001\nobs info_device_id 0x5002\n");
         let fallback = record("obs info_family 0x0\nobs info_device_id 0x5002\n");
