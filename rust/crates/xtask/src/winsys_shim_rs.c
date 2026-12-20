@@ -78,3 +78,90 @@ lg1xx_winsys_va_reserve(struct lg1xx_winsys *ws, uint64_t va, uint64_t size)
 {
    return lg1xx_rs_device_va_reserve((const lg1xx_rs_device *)ws, va, size);
 }
+
+struct lg1xx_bo *
+lg1xx_bo_create(struct lg1xx_winsys *ws, uint64_t size, uint64_t alignment,
+                uint64_t domains, uint64_t flags)
+{
+   return (struct lg1xx_bo *)lg1xx_rs_bo_create(
+      (const lg1xx_rs_device *)ws, size, alignment, domains, flags);
+}
+
+struct lg1xx_bo *
+lg1xx_bo_from_handle(struct lg1xx_winsys *ws, uint32_t handle)
+{
+   return (struct lg1xx_bo *)lg1xx_rs_bo_from_handle(
+      (const lg1xx_rs_device *)ws, handle);
+}
+
+void
+lg1xx_bo_destroy(struct lg1xx_bo *bo)
+{
+   lg1xx_rs_bo_destroy((lg1xx_rs_bo *)bo);
+}
+
+void
+lg1xx_bo_reference(struct lg1xx_bo **dst, struct lg1xx_bo *src)
+{
+   lg1xx_rs_bo *slot = (lg1xx_rs_bo *)*dst;
+
+   lg1xx_rs_bo_reference(&slot, (lg1xx_rs_bo *)src);
+   *dst = (struct lg1xx_bo *)slot;
+}
+
+uint32_t
+lg1xx_bo_handle(struct lg1xx_bo *bo)
+{
+   return lg1xx_rs_bo_handle((const lg1xx_rs_bo *)bo);
+}
+
+uint64_t
+lg1xx_bo_size(struct lg1xx_bo *bo)
+{
+   return lg1xx_rs_bo_size((const lg1xx_rs_bo *)bo);
+}
+
+struct lg1xx_winsys *
+lg1xx_bo_winsys(struct lg1xx_bo *bo)
+{
+   return (struct lg1xx_winsys *)lg1xx_rs_bo_winsys((const lg1xx_rs_bo *)bo);
+}
+
+uint64_t
+lg1xx_bo_va(struct lg1xx_bo *bo)
+{
+   return lg1xx_rs_bo_va((const lg1xx_rs_bo *)bo);
+}
+
+int
+lg1xx_bo_set_metadata_full(struct lg1xx_bo *bo, uint64_t flags,
+                           uint64_t tiling_info, uint32_t size_metadata,
+                           const uint32_t *umd_metadata)
+{
+   return lg1xx_rs_bo_set_metadata_full((const lg1xx_rs_bo *)bo, flags,
+                                        tiling_info, size_metadata, umd_metadata);
+}
+
+int
+lg1xx_bo_set_metadata(struct lg1xx_bo *bo, uint64_t tiling_info)
+{
+   return lg1xx_rs_bo_set_metadata((const lg1xx_rs_bo *)bo, tiling_info);
+}
+
+int
+lg1xx_bo_get_tiling(struct lg1xx_bo *bo, uint64_t *tiling_info)
+{
+   return lg1xx_rs_bo_get_tiling((const lg1xx_rs_bo *)bo, tiling_info);
+}
+
+int
+lg1xx_bo_wait_idle(struct lg1xx_bo *bo, uint64_t timeout_ns)
+{
+   return lg1xx_rs_bo_wait_idle((const lg1xx_rs_bo *)bo, timeout_ns);
+}
+
+uint64_t
+lg1xx_read_wait_deadline_ns(void)
+{
+   return lg1xx_rs_read_wait_deadline_ns();
+}

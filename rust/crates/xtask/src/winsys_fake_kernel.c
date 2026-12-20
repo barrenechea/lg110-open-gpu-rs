@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "drm-uapi/loonggpu_drm.h"
@@ -63,7 +64,9 @@ static int record_fd = -1;
 static unsigned long fake_calls;
 static bool fault_parsed;
 static struct fault_rule fault;
-static char line_buf[512];
+static unsigned close_count;
+static uint32_t last_close;
+static char line_buf[1024];
 static size_t line_len;
 
 static _Noreturn void
@@ -166,6 +169,14 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_INFO;
    else if (len[0] == 2 && memcmp(field[0], "VM", 2) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_VM;
+   else if (len[0] == 6 && memcmp(field[0], "CREATE", 6) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_GEM_CREATE;
+   else if (len[0] == 5 && memcmp(field[0], "CLOSE", 5) == 0)
+      fault.request = DRM_IOCTL_GEM_CLOSE;
+   else if (len[0] == 8 && memcmp(field[0], "METADATA", 8) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_GEM_METADATA;
+   else if (len[0] == 4 && memcmp(field[0], "WAIT", 4) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE;
    else
       fail("malformed " FAULT_ENV " rule: ", rule);
    if (!parse_selector(field[1], len[1]) ||
@@ -353,6 +364,18 @@ fake_info(const char *fd_name, struct drm_loonggpu_info *info)
 }
 
 static int
+finish_ioctl(int err)
+{
+   line_add(" ret=%d errno=%d\n", err ? -1 : 0, err);
+   line_write();
+   if (err) {
+      errno = err;
+      return -1;
+   }
+   return 0;
+}
+
+static int
 fake_vm(const char *fd_name, union drm_loonggpu_vm *vm)
 {
    int err = 0;
@@ -363,15 +386,76 @@ fake_vm(const char *fd_name, union drm_loonggpu_vm *vm)
    if (fault_fires(DRM_IOCTL_LOONGGPU_VM, vm->in.op))
       err = fault.err;
 
-   line_add("ioctl VM fd=%s op=0x%02x flags=0x%02x ret=%d errno=%d\n", fd_name,
-            vm->in.op, vm->in.flags, err ? -1 : 0, err);
-   line_write();
+   line_add("ioctl VM fd=%s op=0x%02x flags=0x%02x", fd_name, vm->in.op,
+            vm->in.flags);
+   return finish_ioctl(err);
+}
 
-   if (err) {
-      errno = err;
-      return -1;
+static int
+fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
+{
+   static uint32_t next_handle = FIRST_BO_HANDLE;
+   int err = fault_fires(DRM_IOCTL_LOONGGPU_GEM_CREATE, 0) ? fault.err : 0;
+
+   line_add("ioctl CREATE fd=%s size=%llu alignment=%llu domains=%llu "
+            "domain_flags=%llu", fd_name, create->in.bo_size,
+            create->in.alignment, create->in.domains, create->in.domain_flags);
+   if (!err) {
+      create->out.handle = next_handle++;
+      line_add(" handle=%u", create->out.handle);
    }
-   return 0;
+   return finish_ioctl(err);
+}
+
+static int
+fake_close(const char *fd_name, const struct drm_gem_close *arg)
+{
+   close_count++;
+   last_close = arg->handle;
+   line_add("ioctl CLOSE fd=%s handle=%u pad=%u", fd_name, arg->handle,
+            arg->pad);
+   return finish_ioctl(fault_fires(DRM_IOCTL_GEM_CLOSE, 0) ? fault.err : 0);
+}
+
+static int
+fake_metadata(const char *fd_name, struct drm_loonggpu_gem_metadata *meta)
+{
+   int err = 0;
+
+   if (meta->op != LOONGGPU_GEM_METADATA_OP_SET_METADATA &&
+       meta->op != LOONGGPU_GEM_METADATA_OP_GET_METADATA)
+      err = EINVAL;
+   if (fault_fires(DRM_IOCTL_LOONGGPU_GEM_METADATA, meta->op))
+      err = fault.err;
+
+   line_add("ioctl METADATA fd=%s handle=%u op=%u flags=%llu tiling=%llu "
+            "data_size_bytes=%u data=", fd_name, meta->handle, meta->op,
+            meta->data.flags, meta->data.tiling_info, meta->data.data_size_bytes);
+   size_t words = sizeof(meta->data.data) / sizeof(meta->data.data[0]);
+   for (size_t i = 0; i < words; i++)
+      line_add("%08x", meta->data.data[i]);
+   if (!err && meta->op == LOONGGPU_GEM_METADATA_OP_GET_METADATA) {
+      meta->data.tiling_info = TILING_ANSWER;
+      line_add(" returned_tiling=%llu", meta->data.tiling_info);
+   }
+   return finish_ioctl(err);
+}
+
+static int
+fake_wait(const char *fd_name, union drm_loonggpu_gem_wait_idle *wait)
+{
+   static bool waited;
+   int err = fault_fires(DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE, 0) ? fault.err : 0;
+
+   line_add("ioctl WAIT fd=%s handle=%u flags=%u timeout=%llu", fd_name,
+            wait->in.handle, wait->in.flags, wait->in.timeout);
+   if (!err) {
+      wait->out.status = waited;
+      wait->out.domain = LOONGGPU_GEM_DOMAIN_GTT;
+      waited = true;
+      line_add(" status=%u domain=%u", wait->out.status, wait->out.domain);
+   }
+   return finish_ioctl(err);
 }
 
 static _Noreturn void
@@ -410,7 +494,37 @@ ioctl(int fd, unsigned long request, ...)
    }
    if (request == DRM_IOCTL_LOONGGPU_VM)
       return fake_vm(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
+      return fake_create(fd_name, arg);
+   if (request == DRM_IOCTL_GEM_CLOSE)
+      return fake_close(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_GEM_METADATA)
+      return fake_metadata(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE)
+      return fake_wait(fd_name, arg);
    fail_unknown_request(request);
+}
+
+int
+clock_gettime(clockid_t clock, struct timespec *ts)
+{
+   if (fake_fd < 0 || clock != CLOCK_MONOTONIC)
+      return (int)syscall(SYS_clock_gettime, clock, ts);
+   ts->tv_sec = FAKE_NOW_NS / 1000000000;
+   ts->tv_nsec = FAKE_NOW_NS % 1000000000;
+   return 0;
+}
+
+unsigned
+fake_kernel_close_count(void)
+{
+   return close_count;
+}
+
+uint32_t
+fake_kernel_last_close(void)
+{
+   return last_close;
 }
 
 int

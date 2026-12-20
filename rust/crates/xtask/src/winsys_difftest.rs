@@ -93,6 +93,111 @@ const CREATE_DUP_FAIL: Scenario = Scenario {
     expect_nonzero: &["create_null", "caller_open"],
 };
 
+const BO_LIFETIME: Scenario = Scenario {
+    name: "bo_lifetime",
+    fault: None,
+    ioctl_lines: 9,
+    creates_winsys: true,
+    observes_device_info: false,
+    observations: &[
+        "a_handle",
+        "a_size",
+        "a_owner",
+        "a_va",
+        "b_handle",
+        "retained_handle",
+        "retained_b_handle",
+        "slot_empty",
+        "wrapped_handle",
+        "wrapped_size",
+        "wrapped_va",
+        "wrapped_owner",
+    ],
+    failed_lines: &[],
+    expect_zero: &["a_va", "wrapped_size", "wrapped_va"],
+    expect_nonzero: &[
+        "a_handle",
+        "a_size",
+        "a_owner",
+        "b_handle",
+        "retained_handle",
+        "retained_b_handle",
+        "slot_empty",
+        "wrapped_handle",
+        "wrapped_owner",
+    ],
+};
+
+const BO_CLOSE_FAIL: Scenario = Scenario {
+    name: "bo_close_fail",
+    fault: Some("CLOSE:*:1:5"),
+    failed_lines: &[(6, 5)],
+    ..BO_LIFETIME
+};
+
+const BO_METADATA: Scenario = Scenario {
+    name: "bo_metadata",
+    fault: None,
+    ioctl_lines: 11,
+    creates_winsys: true,
+    observes_device_info: false,
+    observations: &[
+        "set_simple",
+        "set_empty",
+        "set_empty_null",
+        "set_partial",
+        "set_full",
+        "set_large",
+        "set_null",
+        "get_rc",
+        "get_value",
+        "get_null",
+        "get_zero",
+        "get_zero_value",
+    ],
+    failed_lines: &[],
+    expect_zero: &[
+        "set_simple",
+        "set_empty",
+        "set_empty_null",
+        "set_partial",
+        "set_full",
+        "get_rc",
+    ],
+    expect_nonzero: &[
+        "set_large",
+        "set_null",
+        "get_value",
+        "get_null",
+        "get_zero",
+        "get_zero_value",
+    ],
+};
+
+const BO_WAIT: Scenario = Scenario {
+    name: "bo_wait",
+    fault: None,
+    ioctl_lines: 7,
+    creates_winsys: true,
+    observes_device_info: false,
+    observations: &[
+        "read_default",
+        "read_override",
+        "wait_default",
+        "wait_explicit",
+    ],
+    failed_lines: &[],
+    expect_zero: &["wait_default"],
+    expect_nonzero: &["read_default", "read_override", "wait_explicit"],
+};
+
+const BO_WAIT_FAIL: Scenario = Scenario {
+    name: "bo_wait_fail",
+    fault: Some("WAIT:*:2:5"),
+    failed_lines: &[(5, 5)],
+    ..BO_WAIT
+};
+
 const SCENARIOS: &[Scenario] = &[
     CREATE_DESTROY,
     Scenario {
@@ -334,6 +439,30 @@ const SCENARIOS: &[Scenario] = &[
         name: ZERO_VGPRS_SCENARIO,
         ..CREATE_DESTROY
     },
+    BO_LIFETIME,
+    BO_CLOSE_FAIL,
+    Scenario {
+        name: "bo_create_fail",
+        fault: Some("CREATE:*:1:12"),
+        ioctl_lines: 5,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: &["create_failed"],
+        failed_lines: &[(4, 12)],
+        expect_zero: &[],
+        expect_nonzero: &["create_failed"],
+    },
+    BO_METADATA,
+    Scenario {
+        name: "bo_metadata_fail",
+        fault: Some("METADATA:*:0:5"),
+        failed_lines: &[(4, 5), (5, 5), (6, 5), (7, 5), (8, 5), (9, 5)],
+        expect_zero: &[],
+        expect_nonzero: BO_METADATA.observations,
+        ..BO_METADATA
+    },
+    BO_WAIT,
+    BO_WAIT_FAIL,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -757,6 +886,48 @@ fn expected_observations(scenario: &Scenario) -> Vec<String> {
         .collect()
 }
 
+fn check_bo_inputs(
+    record: &str,
+    scenario: &Scenario,
+    values: &[(&str, &str)],
+) -> Result<(), String> {
+    let observed = |name| {
+        let value = observation(values, name)?;
+        value
+            .strip_prefix("0x")
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .ok_or_else(|| format!("invalid hex value {value} for {name}"))
+    };
+    let mut calls = record
+        .lines()
+        .filter(|line| line.starts_with("ioctl "))
+        .skip(CREATE_DESTROY.ioctl_lines);
+    let mut check = |call: &str, key: &str, expected: u64| {
+        let line = calls.next().ok_or_else(|| format!("missing {call}"))?;
+        if !line.starts_with(call) || token(line, key)?.parse::<u64>() != Ok(expected) {
+            return Err(format!("expected {call}{key}{expected}, got {line:?}"));
+        }
+        Ok(())
+    };
+    if scenario.name == BO_LIFETIME.name || scenario.name == BO_CLOSE_FAIL.name {
+        check("ioctl CREATE ", "alignment=", 16_384)?;
+        check("ioctl CREATE ", "alignment=", 1 << 32)?;
+        let a = observed("a_handle")?;
+        let b = observed("b_handle")?;
+        let wrapped = observed("wrapped_handle")?;
+        if a == b || a == wrapped || b == wrapped {
+            return Err(format!("duplicate BO handles among {a}, {b}, {wrapped}"));
+        }
+        for handle in [a, b, wrapped] {
+            check("ioctl CLOSE ", "handle=", handle)?;
+        }
+    } else if scenario.name == BO_WAIT.name || scenario.name == BO_WAIT_FAIL.name {
+        check("ioctl WAIT ", "timeout=", observed("read_default")?)?;
+        check("ioctl WAIT ", "timeout=", 0x1_0000_0055)?;
+    }
+    Ok(())
+}
+
 /// Fails unless a record matches its scenario's reach and value expectations.
 fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     let mut ioctl_lines = 0;
@@ -801,6 +972,7 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
         ));
     }
     let values = observation_values(record);
+    check_bo_inputs(record, scenario, &values)?;
     if scenario.name == EQUAL_MAX_SCENARIO {
         let offset = observation(&values, "info_virtual_address_offset")?;
         let max = observation(&values, "info_virtual_address_max")?;

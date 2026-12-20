@@ -1,6 +1,11 @@
 #ifndef WINSYS_FAKE_KERNEL_H
 #define WINSYS_FAKE_KERNEL_H
 
+#include <stdint.h>
+
+#define FIRST_BO_HANDLE 0x81230501u
+#define TILING_ANSWER 0x12345678abcdefffULL
+#define FAKE_NOW_NS 42000000123ULL
 #define VA_OFFSET_ANSWER 0x200000ull
 #define VA_MAX_ANSWER 0x3f8000000ull
 #define HIGH_VA_OFFSET_ANSWER 0x300000000ull
@@ -25,6 +30,8 @@ enum info_variant {
 
 void fake_kernel_set_info(enum info_variant variant);
 int fake_kernel_info_fd(void);
+unsigned fake_kernel_close_count(void);
+uint32_t fake_kernel_last_close(void);
 int fake_kernel_open(void);
 void fake_kernel_observe(const char *name, unsigned long long value);
 

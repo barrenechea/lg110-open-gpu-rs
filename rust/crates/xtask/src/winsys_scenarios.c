@@ -13,6 +13,7 @@
 
 #define HIGH_RESERVE_VA (VA_MAX_ANSWER - 0x8000000ull)
 #define HIGH_RESERVE_SIZE 0x30000ull
+#define WRAPPED_HANDLE 0xa4560723u
 
 static void
 observe_fd_is_dup(int passed_fd, int ws_fd)
@@ -285,6 +286,177 @@ scenario_null_guards(void)
                        lg1xx_winsys_va_reserve(NULL, HIGH_RESERVE_VA, 0x4000));
 }
 
+static struct lg1xx_bo *
+create_bo_a(struct lg1xx_winsys *ws)
+{
+   return lg1xx_bo_create(ws, 0x100004000ull, 0, 0x100000002ull, 0x200000004ull);
+}
+
+static struct lg1xx_bo *
+wrap_or_exit(struct lg1xx_winsys *ws, uint32_t handle)
+{
+   struct lg1xx_bo *bo = lg1xx_bo_from_handle(ws, handle);
+
+   if (!bo) {
+      fprintf(stderr, "failed to wrap handle %u\n", handle);
+      exit(2);
+   }
+   return bo;
+}
+
+static void
+scenario_bo_lifetime(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *a = create_bo_a(ws);
+   struct lg1xx_bo *b = lg1xx_bo_create(ws, 0x40000, 0x100000000ull, 4, 8);
+   struct lg1xx_bo *slot = NULL;
+
+   if (!a || !b) {
+      fprintf(stderr, "BO creation failed\n");
+      exit(2);
+   }
+   uint32_t a_handle = lg1xx_bo_handle(a);
+   uint32_t b_handle = lg1xx_bo_handle(b);
+   fake_kernel_observe("a_handle", a_handle);
+   fake_kernel_observe("a_size", lg1xx_bo_size(a));
+   fake_kernel_observe("a_owner", lg1xx_bo_winsys(a) == ws);
+   fake_kernel_observe("a_va", lg1xx_bo_va(a));
+   fake_kernel_observe("b_handle", b_handle);
+   if (a_handle != FIRST_BO_HANDLE || b_handle != FIRST_BO_HANDLE + 1) {
+      fprintf(stderr, "unexpected BO handles %u and %u\n", a_handle, b_handle);
+      exit(2);
+   }
+
+   lg1xx_bo_reference(&slot, a);
+   if (slot != a) {
+      fprintf(stderr, "slot did not retain A\n");
+      exit(2);
+   }
+   lg1xx_bo_destroy(a);
+   if (fake_kernel_close_count() != 0) {
+      fprintf(stderr, "premature close before replacement\n");
+      exit(2);
+   }
+   struct lg1xx_bo *retained = slot;
+   lg1xx_bo_reference(&slot, slot);
+   if (fake_kernel_close_count() != 0 || slot != retained) {
+      fprintf(stderr, "self-assignment lost the last reference\n");
+      exit(2);
+   }
+   fake_kernel_observe("retained_handle", lg1xx_bo_handle(slot));
+   lg1xx_bo_reference(&slot, b);
+   if (slot != b || fake_kernel_close_count() != 1 ||
+       fake_kernel_last_close() != a_handle) {
+      fprintf(stderr, "replacement must retain B and close A\n");
+      exit(2);
+   }
+   lg1xx_bo_destroy(b);
+   if (fake_kernel_close_count() != 1) {
+      fprintf(stderr, "premature close before clearing slot\n");
+      exit(2);
+   }
+   fake_kernel_observe("retained_b_handle", lg1xx_bo_handle(slot));
+   lg1xx_bo_reference(&slot, NULL);
+   fake_kernel_observe("slot_empty", slot == NULL);
+
+   struct lg1xx_bo *wrapped = wrap_or_exit(ws, WRAPPED_HANDLE);
+   fake_kernel_observe("wrapped_handle", lg1xx_bo_handle(wrapped));
+   fake_kernel_observe("wrapped_size", lg1xx_bo_size(wrapped));
+   fake_kernel_observe("wrapped_va", lg1xx_bo_va(wrapped));
+   fake_kernel_observe("wrapped_owner", lg1xx_bo_winsys(wrapped) == ws);
+   lg1xx_bo_destroy(wrapped);
+   lg1xx_bo_destroy(wrap_or_exit(ws, 0));
+   lg1xx_bo_destroy(NULL);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_bo_create_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = create_bo_a(ws);
+
+   fake_kernel_observe("create_failed", bo == NULL);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+observe_rc(const char *name, int rc)
+{
+   fake_kernel_observe(name, (unsigned long long)rc);
+}
+
+static void
+scenario_bo_metadata(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = wrap_or_exit(ws, WRAPPED_HANDLE);
+   struct lg1xx_bo *zero = wrap_or_exit(ws, 0);
+   uint32_t data[65];
+   uint64_t tiling = 0xfeed;
+
+   for (size_t i = 0; i < sizeof(data); i++)
+      ((unsigned char *)data)[i] = (unsigned char)(1 + i % 255);
+   observe_rc("set_simple", lg1xx_bo_set_metadata(bo, 0x100000011ull));
+   observe_rc("set_empty",
+              lg1xx_bo_set_metadata_full(bo, 0, 0x200000022ull, 0, data));
+   observe_rc("set_empty_null", lg1xx_bo_set_metadata_full(
+      bo, 0xa000000aaull, 0x300000033ull, 0, NULL));
+   observe_rc("set_partial", lg1xx_bo_set_metadata_full(
+      bo, 0x400000044ull, 0x500000055ull, 7, data));
+   observe_rc("set_full", lg1xx_bo_set_metadata_full(
+      bo, 0x600000066ull, 0x700000077ull, 256, data));
+   observe_rc("set_large", lg1xx_bo_set_metadata_full(
+      bo, 0x800000088ull, 0x900000099ull, 257, data));
+   observe_rc("set_null", lg1xx_bo_set_metadata_full(NULL, 0, 1, 7, data));
+
+   int rc = lg1xx_bo_get_tiling(bo, &tiling);
+   observe_rc("get_rc", rc);
+   fake_kernel_observe("get_value", tiling);
+   if (tiling != (rc ? 0xfeed : TILING_ANSWER)) {
+      fprintf(stderr, "unexpected tiling after GET\n");
+      exit(2);
+   }
+   observe_rc("get_null", lg1xx_bo_get_tiling(bo, NULL));
+   tiling = 0xcc77;
+   observe_rc("get_zero", lg1xx_bo_get_tiling(zero, &tiling));
+   fake_kernel_observe("get_zero_value", tiling);
+   if (tiling != 0xcc77) {
+      fprintf(stderr, "zero handle GET changed tiling\n");
+      exit(2);
+   }
+   lg1xx_bo_destroy(zero);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_bo_wait(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = wrap_or_exit(ws, WRAPPED_HANDLE);
+   uint64_t read_default = lg1xx_read_wait_deadline_ns();
+
+   fake_kernel_observe("read_default", read_default);
+   if (setenv("LG1XX_READ_WAIT_MS", "0x11", 1) != 0) {
+      perror("set LG1XX_READ_WAIT_MS");
+      exit(2);
+   }
+   uint64_t read_override = lg1xx_read_wait_deadline_ns();
+   fake_kernel_observe("read_override", read_override);
+   if (read_default != FAKE_NOW_NS + 3000000000ull ||
+       read_override != FAKE_NOW_NS + 17000000ull) {
+      fprintf(stderr, "unexpected read deadline\n");
+      exit(2);
+   }
+   observe_rc("wait_default", lg1xx_bo_wait_idle(bo, 0));
+   observe_rc("wait_explicit", lg1xx_bo_wait_idle(bo, 0x100000055ull));
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -312,6 +484,13 @@ static const struct {
    { "info_zero_fields", scenario_info_zero_fields },
    { "info_equal_max", scenario_info_equal_max },
    { "info_zero_vgprs", scenario_info_zero_vgprs },
+   { "bo_lifetime", scenario_bo_lifetime },
+   { "bo_close_fail", scenario_bo_lifetime },
+   { "bo_create_fail", scenario_bo_create_fail },
+   { "bo_metadata", scenario_bo_metadata },
+   { "bo_metadata_fail", scenario_bo_metadata },
+   { "bo_wait", scenario_bo_wait },
+   { "bo_wait_fail", scenario_bo_wait },
 };
 
 int
