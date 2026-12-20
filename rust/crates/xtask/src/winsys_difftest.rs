@@ -1,0 +1,1265 @@
+use std::env;
+use std::error::Error;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+use crate::{HOST_CC, HOST_NM, Paths, capture_stdout, cargo, parity};
+
+pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
+const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
+const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
+const DIFFTEST_DIR: &str = "target/winsys-difftest";
+const CROSS_CARGO_SUBDIR: &str = "cargo";
+const HOST_CARGO_SUBDIR: &str = "cargo-host";
+const RECORD_ENV: &str = "WINSYS_DIFFTEST_RECORD";
+const FAULT_ENV: &str = "WINSYS_DIFFTEST_FAULT";
+const RUSTIX_USE_LIBC: &str = "--cfg rustix_use_libc";
+const CAPI_TARGET: &str = "lg1xx_capi";
+const RUST_SIDE_SYMBOL: &str = "lg1xx_rs_device_new";
+const C_SIDE_SYMBOL: &str = "lg1xx_vamgr_init";
+const NEG_WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_rs_device_va_alloc";
+const NEG_SCENARIO: &str = "va";
+const ANSWERED_SCENARIO: &str = "create_destroy";
+const FALLBACK_SCENARIO: &str = "info_all_fail";
+const NEG_FIRST_DIFFERENCE: &str = "va_0_alloc_1";
+
+const C_LANGUAGE_FLAGS: &[&str] = &["-std=c11", "-D_GNU_SOURCE"];
+const WINSYS_MESA_DEFINES: &[&str] = &["-DHAVE_LINUX_FUTEX_H"];
+const REFERENCE_FLAGS: &[&str] = &["-O2", "-g"];
+const HARNESS_FLAGS: &[&str] = &["-O2", "-g", "-Wall", "-Wextra", "-Werror"];
+
+const FAKE_KERNEL_H: &str = include_str!("winsys_fake_kernel.h");
+const DEVICE_INFO_FIELDS_H: &str = include_str!("winsys_device_info_fields.h");
+const FAKE_KERNEL_C: &str = include_str!("winsys_fake_kernel.c");
+const UTIL_STUB_C: &str = include_str!("winsys_util_stub.c");
+const SCENARIOS_C: &str = include_str!("winsys_scenarios.c");
+const SHIM_C: &str = include_str!("winsys_shim_rs.c");
+const NEG_WRAP_C: &str = include_str!("winsys_neg_wrap.c");
+
+const C_BINARY: &str = "winsys-c";
+const RUST_BINARY: &str = "winsys-rs";
+const RUST_NEG_BINARY: &str = "winsys-rs-neg";
+
+const DEVICE_INFO_FIELD_PREFIX: &str = "DEVICE_INFO_FIELD(";
+
+const WS_CREATE_OBSERVATIONS: &[&str] = &["ws_fd_dup", "ws_get_fd_same", "ws_fd_cloexec"];
+const WS_DESTROY_OBSERVATIONS: &[&str] = &["ws_fd_closed", "ws_passed_fd_open"];
+
+const VMID_OBSERVATIONS: &[&str] = &["vmid_0_reserve", "vmid_1_reserve"];
+const ONE_RESERVE_OBSERVATIONS: &[&str] = &["vmid_0_reserve"];
+
+#[derive(Debug)]
+struct Scenario {
+    name: &'static str,
+    fault: Option<&'static str>,
+    ioctl_lines: usize,
+    creates_winsys: bool,
+    observes_device_info: bool,
+    observations: &'static [&'static str],
+    failed_lines: &'static [(usize, i32)],
+    expect_zero: &'static [&'static str],
+    expect_nonzero: &'static [&'static str],
+}
+
+const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "create_destroy",
+        fault: None,
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "create_bad_fd",
+        fault: None,
+        ioctl_lines: 0,
+        creates_winsys: false,
+        observes_device_info: false,
+        observations: &["create_bad_fd_null"],
+        failed_lines: &[],
+        expect_zero: &[],
+        expect_nonzero: &["create_bad_fd_null"],
+    },
+    Scenario {
+        name: "info_all_fail",
+        fault: Some("INFO:*:0:22"),
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(0, 22), (1, 22), (2, 22), (3, 22)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "info_accel_fail",
+        fault: Some("INFO:0x00:1:5"),
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(0, 5)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "info_dev_fail",
+        fault: Some("INFO:0x16:1:5"),
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(1, 5)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "info_hwip_fail",
+        fault: Some("INFO:0x02:1:5"),
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(2, 5)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "info_vram_fail",
+        fault: Some("INFO:0x14:1:5"),
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(3, 5)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "info_eintr",
+        fault: Some("INFO:*:1:4"),
+        ioctl_lines: 5,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(0, 4)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "info_eagain",
+        fault: Some("INFO:*:2:11"),
+        ioctl_lines: 5,
+        creates_winsys: true,
+        observes_device_info: true,
+        observations: &[],
+        failed_lines: &[(1, 11)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "vmid",
+        fault: None,
+        ioctl_lines: 8,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: VMID_OBSERVATIONS,
+        failed_lines: &[],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "vmid_fail",
+        fault: Some("VM:0x01:1:16"),
+        ioctl_lines: 5,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: ONE_RESERVE_OBSERVATIONS,
+        failed_lines: &[(4, 16)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "vmid_eintr",
+        fault: Some("VM:0x01:1:4"),
+        ioctl_lines: 6,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: ONE_RESERVE_OBSERVATIONS,
+        failed_lines: &[(4, 4)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "unreserve_fail",
+        fault: Some("VM:0x02:1:5"),
+        ioctl_lines: 8,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: VMID_OBSERVATIONS,
+        failed_lines: &[(6, 5)],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+    Scenario {
+        name: "va",
+        fault: None,
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: &[
+            "va_0_alloc_1",
+            "va_1_alloc_4000",
+            "va_2_alloc_100000",
+            "va_3_alloc_c0000000",
+            "va_4_reserve_30000",
+            "va_5_reserve_30000",
+            "va_6_reserve_4000",
+            "va_7_reserve_4000",
+            "va_8_alloc_4000",
+            "va_9_reserve_8000",
+            "va_10_alloc_0",
+            "va_11_alloc_f8000000",
+            "va_12_reserve_4000",
+            "va_13_reserve_4000",
+            "va_14_alloc_100000001",
+            "va_15_reserve_100000001",
+            "va_16_reserve_8000",
+        ],
+        failed_lines: &[],
+        expect_zero: &[
+            "va_5_reserve_30000",
+            "va_6_reserve_4000",
+            "va_7_reserve_4000",
+            "va_9_reserve_8000",
+            "va_10_alloc_0",
+            "va_11_alloc_f8000000",
+            "va_12_reserve_4000",
+            "va_14_alloc_100000001",
+            "va_15_reserve_100000001",
+        ],
+        expect_nonzero: &[
+            "va_1_alloc_4000",
+            "va_2_alloc_100000",
+            "va_3_alloc_c0000000",
+            "va_4_reserve_30000",
+            "va_8_alloc_4000",
+            "va_13_reserve_4000",
+            "va_16_reserve_8000",
+        ],
+    },
+    Scenario {
+        name: "va_unclamped",
+        fault: Some("INFO:0x16:1:5"),
+        ioctl_lines: 4,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: &["va_0_reserve_4000", "va_1_reserve_4000", "va_2_alloc_4000"],
+        failed_lines: &[(1, 5)],
+        expect_zero: &["va_1_reserve_4000"],
+        expect_nonzero: &["va_0_reserve_4000", "va_2_alloc_4000"],
+    },
+    Scenario {
+        name: "null_guards",
+        fault: None,
+        ioctl_lines: 0,
+        creates_winsys: false,
+        observes_device_info: false,
+        observations: &["null_fd", "null_va_alloc", "null_va_reserve"],
+        failed_lines: &[],
+        expect_zero: &[],
+        expect_nonzero: &[],
+    },
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Host,
+    LoongArch,
+}
+
+impl Target {
+    fn name(self) -> &'static str {
+        match self {
+            Target::Host => "host",
+            Target::LoongArch => "loongarch64",
+        }
+    }
+
+    fn cc(self, paths: &Paths) -> PathBuf {
+        match self {
+            Target::Host => PathBuf::from(HOST_CC),
+            Target::LoongArch => paths.cross_gcc(),
+        }
+    }
+
+    fn nm(self, paths: &Paths) -> PathBuf {
+        match self {
+            Target::Host => PathBuf::from(HOST_NM),
+            Target::LoongArch => paths.cross_tool(Paths::CROSS_NM),
+        }
+    }
+
+    fn run_command(self, binary: &Path, paths: &Paths) -> Command {
+        match self {
+            Target::Host => Command::new(binary),
+            Target::LoongArch => paths.qemu_command(binary),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Binaries {
+    c: PathBuf,
+    rust: PathBuf,
+    rust_neg: PathBuf,
+}
+
+#[derive(Debug)]
+struct Record {
+    path: PathBuf,
+    text: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct Difference<'a> {
+    line: usize,
+    left: Option<&'a str>,
+    right: Option<&'a str>,
+}
+
+/// Runs cargo with stdout and stderr captured, echoing its stderr once.
+fn run_cargo(mut command: Command) -> Result<Output, Box<dyn Error>> {
+    eprintln!("== {command:?}");
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("{command:?} did not start: {err}"))?;
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(format!("{command:?} exited with {}", output.status).into())
+    }
+}
+
+/// Builds the capi staticlib for one target and returns it with its native libs.
+fn build_capi(paths: &Paths, target: Target) -> Result<(PathBuf, Vec<String>), Box<dyn Error>> {
+    let mut args = vec![
+        "rustc",
+        "-p",
+        "lg1xx-capi",
+        "--lib",
+        "--crate-type",
+        "staticlib",
+        "--locked",
+    ];
+    let cargo_dir;
+    let mut command = match target {
+        Target::Host => {
+            cargo_dir = difftest_cargo_dir(paths, HOST_CARGO_SUBDIR)?;
+            args.extend(["--target-dir", &cargo_dir]);
+            args.extend(CAPI_MESSAGE_ARGS);
+            cargo(&paths.workspace, None, &args)
+        }
+        Target::LoongArch => {
+            cargo_dir = difftest_cargo_dir(paths, CROSS_CARGO_SUBDIR)?;
+            args.extend(["--target", Paths::LOONGARCH, "--target-dir", &cargo_dir]);
+            args.extend(CAPI_MESSAGE_ARGS);
+            paths.cross_cargo(&args)
+        }
+    };
+    command
+        .env("RUSTFLAGS", RUSTIX_USE_LIBC)
+        .env("CARGO_TERM_COLOR", "never")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    let described = format!("{command:?}");
+    let output = run_cargo(command)?;
+    let archive = pick_capi_archive(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|err| format!("{described}: {err}"))?;
+    let libs = parse_native_static_libs(&String::from_utf8_lossy(&output.stderr))
+        .ok_or_else(|| format!("{described} printed no native-static-libs note"))?;
+    Ok((archive, libs))
+}
+
+/// Returns the absolute cargo target dir of one harness capi build.
+fn difftest_cargo_dir(paths: &Paths, subdir: &str) -> Result<String, String> {
+    let dir = paths.workspace.join(DIFFTEST_DIR).join(subdir);
+    dir.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{} is not UTF-8", dir.display()))
+}
+
+const CAPI_MESSAGE_ARGS: [&str; 4] = [
+    "--message-format=json-render-diagnostics",
+    "--",
+    "--print",
+    "native-static-libs",
+];
+
+/// Picks the capi staticlib path from cargo's JSON messages.
+fn pick_capi_archive(stdout: &str) -> Result<PathBuf, String> {
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if message["reason"] != "compiler-artifact" || message["target"]["name"] != CAPI_TARGET {
+            continue;
+        }
+        let archive = message["filenames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|filename| Path::new(filename).extension() == Some(OsStr::new("a")));
+        if let Some(archive) = archive {
+            return Ok(PathBuf::from(archive));
+        }
+    }
+    Err(format!(
+        "cargo reported no compiler-artifact .a for {CAPI_TARGET}"
+    ))
+}
+
+/// Parses the libraries of rustc's native-static-libs note.
+fn parse_native_static_libs(stderr: &str) -> Option<Vec<String>> {
+    stderr
+        .lines()
+        .find_map(|line| line.split_once("native-static-libs: "))
+        .map(|(_, libs)| libs.split_whitespace().map(str::to_owned).collect())
+}
+
+/// Returns the include dirs the C winsys and the harness compile against.
+fn include_dirs(paths: &Paths) -> Vec<PathBuf> {
+    let overlay = paths.repo.join(OVERLAY_DIR);
+    let mesa_src = paths.repo.join(parity::MESA_SRC);
+    let mesa_build = paths.repo.join(parity::MESA_BUILD);
+    vec![
+        overlay.join("include"),
+        mesa_src.join("include/drm-uapi"),
+        overlay.join(WINSYS_DIR),
+        mesa_src.join("include"),
+        mesa_src.join("src"),
+        mesa_src.join("src/util"),
+        mesa_build.join("src"),
+        mesa_build.join("src/util"),
+        mesa_build.join("src/c11"),
+        mesa_build.join("include"),
+    ]
+}
+
+/// Compiles one C source into an object.
+fn compile<S: AsRef<OsStr>>(
+    cc: &Path,
+    flags: &[S],
+    includes: &[PathBuf],
+    source: &Path,
+    object: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let mut command = Command::new(cc);
+    command
+        .args(C_LANGUAGE_FLAGS)
+        .args(parity::MESA_C_DEFINES)
+        .args(WINSYS_MESA_DEFINES)
+        .args(flags);
+    for include in includes {
+        command.arg("-I").arg(include);
+    }
+    command.arg("-c").arg(source).arg("-o").arg(object);
+    capture_stdout(command).map(drop)
+}
+
+/// Links the scenarios against the Rust capi, with the negative wrap when given.
+fn link_rust(
+    cc: &Path,
+    binary: PathBuf,
+    harness: &[PathBuf],
+    neg_wrap: Option<&Path>,
+    capi: &(PathBuf, Vec<String>),
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mut command = Command::new(cc);
+    command.args(harness);
+    if let Some(neg_wrap) = neg_wrap {
+        command.arg(neg_wrap).arg(NEG_WRAP_FLAG);
+    }
+    command.arg(&capi.0).args(&capi.1).arg("-o").arg(&binary);
+    capture_stdout(command)?;
+    Ok(binary)
+}
+
+/// Builds the C, Rust and negative Rust scenario binaries for one target.
+fn build_binaries(
+    paths: &Paths,
+    target: Target,
+    work: &Path,
+    sources: &Path,
+) -> Result<Binaries, Box<dyn Error>> {
+    let objects = work.join(target.name()).join("obj");
+    let bin = work.join(target.name()).join("bin");
+    std::fs::create_dir_all(&objects)?;
+    std::fs::create_dir_all(&bin)?;
+    let cc = target.cc(paths);
+    let includes = include_dirs(paths);
+    let mut shim_includes = includes.clone();
+    shim_includes.push(paths.workspace.join(CAPI_INCLUDE_DIR));
+    let winsys_dir = paths.repo.join(OVERLAY_DIR).join(WINSYS_DIR);
+
+    let object = |name: &str| objects.join(format!("{name}.o"));
+    let mut harness_flags: Vec<String> =
+        HARNESS_FLAGS.iter().map(|&flag| flag.to_owned()).collect();
+    harness_flags.push(format!("-DRECORD_ENV=\"{RECORD_ENV}\""));
+    harness_flags.push(format!("-DFAULT_ENV=\"{FAULT_ENV}\""));
+    let harness_units = [
+        ("winsys_fake_kernel", &includes),
+        ("winsys_util_stub", &includes),
+        ("winsys_scenarios", &includes),
+        ("winsys_shim_rs", &shim_includes),
+        ("winsys_neg_wrap", &shim_includes),
+    ];
+    for (unit, unit_includes) in harness_units {
+        compile(
+            &cc,
+            &harness_flags,
+            unit_includes,
+            &sources.join(format!("{unit}.c")),
+            &object(unit),
+        )?;
+    }
+    for unit in ["lg1xx_winsys", "lg1xx_vamgr"] {
+        compile(
+            &cc,
+            REFERENCE_FLAGS,
+            &includes,
+            &winsys_dir.join(format!("{unit}.c")),
+            &object(unit),
+        )?;
+    }
+
+    let c = bin.join(C_BINARY);
+    let mut command = Command::new(&cc);
+    command
+        .args([
+            object("winsys_scenarios"),
+            object("winsys_fake_kernel"),
+            object("winsys_util_stub"),
+            object("lg1xx_winsys"),
+            object("lg1xx_vamgr"),
+        ])
+        .arg("-o")
+        .arg(&c);
+    capture_stdout(command)?;
+
+    let capi = build_capi(paths, target)?;
+    let harness = [
+        object("winsys_scenarios"),
+        object("winsys_fake_kernel"),
+        object("winsys_shim_rs"),
+    ];
+    let rust = link_rust(&cc, bin.join(RUST_BINARY), &harness, None, &capi)?;
+    let neg_wrap = object("winsys_neg_wrap");
+    let rust_neg = link_rust(
+        &cc,
+        bin.join(RUST_NEG_BINARY),
+        &harness,
+        Some(&neg_wrap),
+        &capi,
+    )?;
+    Ok(Binaries { c, rust, rust_neg })
+}
+
+/// Fails unless a binary defines `defines` and does not define `lacks`.
+fn check_side(
+    paths: &Paths,
+    target: Target,
+    binary: &Path,
+    defines: &str,
+    lacks: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut command = Command::new(target.nm(paths));
+    command.arg("--defined-only").arg(binary);
+    let stdout = capture_stdout(command)?;
+    let listing = String::from_utf8_lossy(&stdout);
+    let symbols: Vec<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .collect();
+    if !symbols.contains(&defines) {
+        return Err(format!(
+            "{}: {} does not define {defines}",
+            target.name(),
+            binary.display()
+        )
+        .into());
+    }
+    if symbols.contains(&lacks) {
+        return Err(format!("{}: {} defines {lacks}", target.name(), binary.display()).into());
+    }
+    Ok(())
+}
+
+/// Runs one scenario as a fresh process and returns its record.
+fn run_scenario(
+    paths: &Paths,
+    target: Target,
+    work: &Path,
+    binary: &Path,
+    scenario: &Scenario,
+) -> Result<Record, Box<dyn Error>> {
+    let binary_name = binary
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", binary.display()))?;
+    let dir = work.join(target.name()).join(binary_name);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.rec", scenario.name));
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let mut command = target.run_command(binary, paths);
+    command
+        .arg(scenario.name)
+        .env_clear()
+        .env(RECORD_ENV, &path);
+    if let Some(fault) = scenario.fault {
+        command.env(FAULT_ENV, fault);
+    }
+    if let Some(search_path) = env::var_os("PATH") {
+        command.env("PATH", search_path);
+    }
+    let context = || {
+        format!(
+            "scenario {} on {} with {}",
+            scenario.name,
+            target.name(),
+            binary.display()
+        )
+    };
+    capture_stdout(command).map_err(|err| format!("{}: {err}", context()))?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("{}: no record at {}: {err}", context(), path.display()))?;
+    Ok(Record { path, text })
+}
+
+/// Returns the first line where two records differ, or `None` when they match.
+fn first_difference<'a>(left: &'a str, right: &'a str) -> Option<Difference<'a>> {
+    let mut left_lines = left.lines();
+    let mut right_lines = right.lines();
+    let mut line = 0;
+    loop {
+        match (left_lines.next(), right_lines.next()) {
+            (None, None) => return None,
+            (left, right) if left == right => line += 1,
+            (left, right) => return Some(Difference { line, left, right }),
+        }
+    }
+}
+
+/// Reads the value of one `key=` token of a record line.
+fn token<'a>(line: &'a str, key: &str) -> Result<&'a str, String> {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(key))
+        .ok_or_else(|| format!("record line {line:?} has no {key}"))
+}
+
+/// Returns the `info_<field>` observation names of the embedded device-info field list.
+fn device_info_observations() -> Vec<String> {
+    DEVICE_INFO_FIELDS_H
+        .lines()
+        .filter_map(|line| line.strip_prefix(DEVICE_INFO_FIELD_PREFIX))
+        .filter_map(|rest| rest.strip_suffix(')'))
+        .map(|field| format!("info_{field}"))
+        .collect()
+}
+
+/// Returns a scenario's full expected observation names.
+fn expected_observations(scenario: &Scenario) -> Vec<String> {
+    let (create, destroy) = if scenario.creates_winsys {
+        (WS_CREATE_OBSERVATIONS, WS_DESTROY_OBSERVATIONS)
+    } else {
+        (&[][..], &[][..])
+    };
+    let device_info = if scenario.observes_device_info {
+        device_info_observations()
+    } else {
+        Vec::new()
+    };
+    create
+        .iter()
+        .map(|&name| name.to_owned())
+        .chain(device_info)
+        .chain(scenario.observations.iter().map(|&name| name.to_owned()))
+        .chain(destroy.iter().map(|&name| name.to_owned()))
+        .collect()
+}
+
+/// Fails unless a record matches its scenario's reach and value expectations.
+fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
+    let mut ioctl_lines = 0;
+    let mut failed = Vec::new();
+    let mut observations = Vec::new();
+    for line in record.lines() {
+        if line.starts_with("ioctl ") {
+            if token(line, "ret=")? != "0" {
+                let errno = token(line, "errno=")?
+                    .parse::<i32>()
+                    .map_err(|err| format!("record line {line:?}: {err}"))?;
+                failed.push((ioctl_lines, errno));
+            }
+            ioctl_lines += 1;
+        } else if let Some(observation) = line.strip_prefix("obs ") {
+            observations.push(observation.split_whitespace().next().unwrap_or_default());
+        } else {
+            return Err(format!("unknown record line {line:?}"));
+        }
+    }
+    if ioctl_lines != scenario.ioctl_lines {
+        return Err(format!(
+            "{ioctl_lines} ioctl lines, expected {}",
+            scenario.ioctl_lines
+        ));
+    }
+    let expected = expected_observations(scenario);
+    if observations != expected {
+        return Err(format!(
+            "observation names {observations:?}, expected {expected:?}"
+        ));
+    }
+    if failed != scenario.failed_lines {
+        return Err(format!(
+            "failed ioctl lines {failed:?}, expected {:?}",
+            scenario.failed_lines
+        ));
+    }
+    let values = observation_values(record);
+    let fd_observations: Vec<&str> = if scenario.creates_winsys {
+        [WS_CREATE_OBSERVATIONS, WS_DESTROY_OBSERVATIONS].concat()
+    } else {
+        Vec::new()
+    };
+    for (names, expect_zero) in [
+        (scenario.expect_zero, true),
+        (scenario.expect_nonzero, false),
+        (fd_observations.as_slice(), false),
+    ] {
+        for &name in names {
+            let value = values
+                .iter()
+                .find(|(observed, _)| *observed == name)
+                .map(|(_, value)| *value)
+                .ok_or_else(|| format!("no {name} observation for its value expectation"))?;
+            if (value == "0x0") != expect_zero {
+                let expected = if expect_zero { "0" } else { "non-zero" };
+                return Err(format!("{name} is {value}, expected {expected}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reach-checks the C record of one scenario and fails on the first line where the Rust record differs.
+fn compare_records(
+    target: Target,
+    scenario: &Scenario,
+    c: &Record,
+    rust: &Record,
+) -> Result<(), Box<dyn Error>> {
+    check_reach(&c.text, scenario).map_err(|err| {
+        format!(
+            "{} on {}: {} fails the reach check: {err}",
+            scenario.name,
+            target.name(),
+            c.path.display()
+        )
+    })?;
+    if let Some(difference) = first_difference(&c.text, &rust.text) {
+        return Err(format!(
+            "{} on {}: the records differ at line {}: C {:?}, Rust {:?}",
+            scenario.name,
+            target.name(),
+            difference.line + 1,
+            difference.left,
+            difference.right
+        )
+        .into());
+    }
+    eprintln!("  {} on {}: records match", scenario.name, target.name());
+    Ok(())
+}
+
+/// True when a record line is the observation `name`.
+fn is_observation(line: Option<&str>, name: &str) -> bool {
+    line.and_then(|line| line.strip_prefix("obs "))
+        .and_then(|rest| rest.split_whitespace().next())
+        == Some(name)
+}
+
+/// Fails unless the negative record differs from the C record first at the expected observation.
+fn check_negative(target: Target, c: &Record, neg: &Record) -> Result<(), Box<dyn Error>> {
+    match first_difference(&c.text, &neg.text) {
+        Some(difference)
+            if is_observation(difference.left, NEG_FIRST_DIFFERENCE)
+                && is_observation(difference.right, NEG_FIRST_DIFFERENCE) =>
+        {
+            eprintln!(
+                "  negative control on {}: differs at {NEG_FIRST_DIFFERENCE} as designed",
+                target.name()
+            );
+            Ok(())
+        }
+        Some(difference) => Err(format!(
+            "negative control on {}: first difference at line {} (C {:?}, neg {:?}), \
+             not at the {NEG_FIRST_DIFFERENCE} observation",
+            target.name(),
+            difference.line + 1,
+            difference.left,
+            difference.right
+        )
+        .into()),
+        None => Err(format!(
+            "negative control on {}: the {RUST_NEG_BINARY} record matches the C record",
+            target.name()
+        )
+        .into()),
+    }
+}
+
+/// Returns the observation names and values of a record.
+fn observation_values(record: &str) -> Vec<(&str, &str)> {
+    record
+        .lines()
+        .filter_map(|line| line.strip_prefix("obs "))
+        .filter_map(|rest| rest.split_once(' '))
+        .collect()
+}
+
+/// Fails when a device-info field reads the same with every INFO answered as with every INFO failed.
+fn check_answers_differ_from_fallbacks(
+    target: Target,
+    answered: &Record,
+    fallback: &Record,
+) -> Result<(), Box<dyn Error>> {
+    let fallback_values = observation_values(&fallback.text);
+    for (name, value) in observation_values(&answered.text) {
+        if !name.starts_with("info_") {
+            continue;
+        }
+        let fallback_value = fallback_values
+            .iter()
+            .find(|(fallback_name, _)| *fallback_name == name)
+            .map(|(_, fallback_value)| *fallback_value)
+            .ok_or_else(|| {
+                format!(
+                    "{} has no {name} observation on {}",
+                    fallback.path.display(),
+                    target.name()
+                )
+            })?;
+        if value == fallback_value {
+            return Err(format!(
+                "{name} on {}: the {ANSWERED_SCENARIO} answer {value} equals the \
+                 {FALLBACK_SCENARIO} fallback or default {fallback_value}",
+                target.name()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Builds, runs and compares every scenario on one target, then the negative control.
+fn run_target(
+    paths: &Paths,
+    target: Target,
+    work: &Path,
+    sources: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let binaries = build_binaries(paths, target, work, sources)?;
+    check_side(paths, target, &binaries.c, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL)?;
+    for rust in [&binaries.rust, &binaries.rust_neg] {
+        check_side(paths, target, rust, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL)?;
+    }
+    let mut c_records = Vec::new();
+    for scenario in SCENARIOS {
+        let c = run_scenario(paths, target, work, &binaries.c, scenario)?;
+        let rust = run_scenario(paths, target, work, &binaries.rust, scenario)?;
+        compare_records(target, scenario, &c, &rust)?;
+        c_records.push((scenario.name, c));
+    }
+    let c_record = |name: &str| {
+        c_records
+            .iter()
+            .find(|(scenario, _)| *scenario == name)
+            .map(|(_, record)| record)
+            .ok_or_else(|| format!("no {name} scenario on {}", target.name()))
+    };
+    check_answers_differ_from_fallbacks(
+        target,
+        c_record(ANSWERED_SCENARIO)?,
+        c_record(FALLBACK_SCENARIO)?,
+    )?;
+    let scenario = SCENARIOS
+        .iter()
+        .find(|scenario| scenario.name == NEG_SCENARIO)
+        .ok_or_else(|| format!("no {NEG_SCENARIO} scenario for the negative control"))?;
+    let c = c_record(NEG_SCENARIO)?;
+    let neg = run_scenario(paths, target, work, &binaries.rust_neg, scenario)?;
+    check_negative(target, c, &neg)
+}
+
+/// Writes the harness sources and runs every target in the work dir.
+fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
+    let sources = work.join("src");
+    std::fs::create_dir_all(&sources)?;
+    for (name, text) in [
+        ("winsys_fake_kernel.h", FAKE_KERNEL_H),
+        ("winsys_device_info_fields.h", DEVICE_INFO_FIELDS_H),
+        ("winsys_fake_kernel.c", FAKE_KERNEL_C),
+        ("winsys_util_stub.c", UTIL_STUB_C),
+        ("winsys_scenarios.c", SCENARIOS_C),
+        ("winsys_shim_rs.c", SHIM_C),
+        ("winsys_neg_wrap.c", NEG_WRAP_C),
+    ] {
+        std::fs::write(sources.join(name), text)?;
+    }
+    for target in [Target::Host, Target::LoongArch] {
+        run_target(paths, target, work, &sources)?;
+    }
+    Ok(())
+}
+
+/// Runs the winsys differential harness on the host and on `LoongArch`.
+pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    let work = paths
+        .workspace
+        .join(DIFFTEST_DIR)
+        .join(format!("work-{}", std::process::id()));
+    match run_in(paths, &work) {
+        Ok(()) => {
+            drop(std::fs::remove_dir_all(&work));
+            eprintln!(
+                "winsys-difftest: {} scenarios match on host and loongarch64",
+                SCENARIOS.len()
+            );
+            Ok(())
+        }
+        Err(err) => Err(format!("{err}. The work dir is kept at {}", work.display()).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECORD: &str = "ioctl INFO fd=dup query=0x00 size=4 ret=0 errno=0\n\
+                          obs va_0_alloc_1 0x300000000\n";
+
+    fn scenario(
+        ioctl_lines: usize,
+        observations: &'static [&'static str],
+        failed_lines: &'static [(usize, i32)],
+    ) -> Scenario {
+        Scenario {
+            name: "test",
+            fault: None,
+            ioctl_lines,
+            creates_winsys: false,
+            observes_device_info: false,
+            observations,
+            failed_lines,
+            expect_zero: &[],
+            expect_nonzero: &[],
+        }
+    }
+
+    #[test]
+    fn first_difference_passes_equal_records() {
+        assert_eq!(first_difference(RECORD, RECORD), None);
+    }
+
+    #[test]
+    fn first_difference_finds_a_one_byte_flip() {
+        let flipped = RECORD.replace("0x300000000", "0x300000001");
+
+        let actual = first_difference(RECORD, &flipped);
+
+        assert_eq!(
+            actual,
+            Some(Difference {
+                line: 1,
+                left: Some("obs va_0_alloc_1 0x300000000"),
+                right: Some("obs va_0_alloc_1 0x300000001"),
+            })
+        );
+    }
+
+    #[test]
+    fn first_difference_finds_a_missing_line() {
+        let shorter = "ioctl INFO fd=dup query=0x00 size=4 ret=0 errno=0\n";
+
+        let actual = first_difference(RECORD, shorter);
+
+        assert_eq!(
+            actual,
+            Some(Difference {
+                line: 1,
+                left: Some("obs va_0_alloc_1 0x300000000"),
+                right: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_native_static_libs_reads_the_note() {
+        let stderr = "   Compiling lg1xx-capi v0.1.0\n\
+                      note: native-static-libs: -lgcc_s -lutil -lc\n\
+                      \x20   Finished `dev` profile\n";
+
+        let actual = parse_native_static_libs(stderr);
+
+        assert_eq!(
+            actual,
+            Some(vec![
+                "-lgcc_s".to_owned(),
+                "-lutil".to_owned(),
+                "-lc".to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_native_static_libs_reports_a_missing_note() {
+        assert_eq!(
+            parse_native_static_libs("   Finished `dev` profile\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_capi_archive_takes_the_capi_staticlib() {
+        let stdout = concat!(
+            r#"{"reason":"compiler-artifact","target":{"name":"rustix"},"filenames":["/t/librustix.rlib"]}"#,
+            "\n",
+            r#"{"reason":"build-finished","success":true}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"name":"lg1xx_capi"},"filenames":["/t/liblg1xx_capi.rlib","/t/liblg1xx_capi.a"]}"#,
+            "\n",
+        );
+
+        let actual = pick_capi_archive(stdout);
+
+        assert_eq!(actual, Ok(PathBuf::from("/t/liblg1xx_capi.a")));
+    }
+
+    #[test]
+    fn pick_capi_archive_rejects_another_crate_or_no_archive() {
+        let other_crate = r#"{"reason":"compiler-artifact","target":{"name":"rustix"},"filenames":["/t/librustix.a"]}"#;
+        let no_archive = r#"{"reason":"compiler-artifact","target":{"name":"lg1xx_capi"},"filenames":["/t/liblg1xx_capi.rlib"]}"#;
+
+        assert!(pick_capi_archive(other_crate).is_err());
+        assert!(pick_capi_archive(no_archive).is_err());
+    }
+
+    fn define_literal<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+        source.lines().find_map(|line| {
+            line.strip_prefix("#define ")?
+                .strip_prefix(name)?
+                .strip_prefix(' ')
+                .map(str::trim)
+        })
+    }
+
+    #[test]
+    fn scenario_names_match_the_c_table() {
+        let (_, rest) = SCENARIOS_C.split_once("scenarios[] = {").unwrap();
+        let (table, _) = rest.split_once("};").unwrap();
+        let c_names: Vec<&str> = table
+            .trim()
+            .trim_end_matches(',')
+            .trim_end()
+            .split_terminator('}')
+            .map(|row| {
+                let entry = row.trim().trim_start_matches(',').trim_start();
+                let fields = entry.strip_prefix('{').unwrap().trim_start();
+                fields.strip_prefix('"').unwrap().split_once('"').unwrap().0
+            })
+            .collect();
+        let rust_names: Vec<&str> = SCENARIOS.iter().map(|scenario| scenario.name).collect();
+
+        assert_eq!(c_names, rust_names);
+    }
+
+    #[test]
+    fn high_va_offset_fallback_matches_the_c_va_base() {
+        let paths = Paths::locate().unwrap();
+        let winsys = std::fs::read_to_string(
+            paths
+                .repo
+                .join(OVERLAY_DIR)
+                .join(WINSYS_DIR)
+                .join("lg1xx_winsys.c"),
+        )
+        .unwrap();
+
+        let c_base = define_literal(&winsys, "LG1XX_VA_BASE");
+        let fallback = define_literal(FAKE_KERNEL_H, "HIGH_VA_OFFSET_FALLBACK");
+
+        assert!(c_base.is_some());
+        assert_eq!(c_base, fallback);
+    }
+
+    #[test]
+    fn high_va_max_fallback_is_the_vamgr_high_end_formula() {
+        let paths = Paths::locate().unwrap();
+        let winsys = std::fs::read_to_string(
+            paths
+                .repo
+                .join(OVERLAY_DIR)
+                .join(WINSYS_DIR)
+                .join("lg1xx_winsys.c"),
+        )
+        .unwrap();
+
+        let c_fallback = winsys
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("info->high_va_max = "))
+            .find(|formula| formula.contains("info->high_va_offset"))
+            .and_then(|formula| formula.strip_suffix(';'))
+            .map(|formula| format!("({})", formula.replace("info->high_va_offset", "(offset)")));
+        let fake_formula = define_literal(FAKE_KERNEL_H, "VAMGR_HIGH_END(offset)");
+
+        assert!(c_fallback.is_some());
+        assert_eq!(c_fallback.as_deref(), fake_formula);
+    }
+
+    #[test]
+    fn device_info_observations_parses_the_27_fields() {
+        let actual = device_info_observations();
+
+        assert_eq!(actual.len(), 27);
+        assert!(actual.iter().all(|name| name.starts_with("info_")
+            && name.len() > "info_".len()
+            && !name.contains([' ', ',', ')'])));
+    }
+
+    #[test]
+    fn check_reach_accepts_the_expected_record() {
+        let expected = scenario(1, &["va_0_alloc_1"], &[]);
+
+        assert_eq!(check_reach(RECORD, &expected), Ok(()));
+    }
+
+    #[test]
+    fn check_reach_names_a_wrong_count() {
+        let expected = scenario(4, &["va_0_alloc_1"], &[]);
+
+        let actual = check_reach(RECORD, &expected);
+
+        assert_eq!(actual, Err("1 ioctl lines, expected 4".to_owned()));
+    }
+
+    #[test]
+    fn check_reach_names_a_wrong_observation() {
+        let expected = scenario(1, &["va_0_alloc_4000"], &[]);
+
+        let actual = check_reach(RECORD, &expected);
+
+        assert_eq!(
+            actual,
+            Err("observation names [\"va_0_alloc_1\"], expected [\"va_0_alloc_4000\"]".to_owned())
+        );
+    }
+
+    #[test]
+    fn check_reach_names_a_wrong_failed_line() {
+        let failed = RECORD.replace("ret=0 errno=0", "ret=-1 errno=5");
+        let expected = scenario(1, &["va_0_alloc_1"], &[(0, 22)]);
+
+        let actual = check_reach(&failed, &expected);
+
+        assert_eq!(
+            actual,
+            Err("failed ioctl lines [(0, 5)], expected [(0, 22)]".to_owned())
+        );
+    }
+
+    #[test]
+    fn check_reach_names_a_non_zero_value_expected_zero() {
+        let expected = Scenario {
+            expect_zero: &["va_0_alloc_1"],
+            ..scenario(1, &["va_0_alloc_1"], &[])
+        };
+
+        let actual = check_reach(RECORD, &expected);
+
+        assert_eq!(
+            actual,
+            Err("va_0_alloc_1 is 0x300000000, expected 0".to_owned())
+        );
+    }
+
+    #[test]
+    fn check_reach_names_a_zero_value_expected_non_zero() {
+        let zero = RECORD.replace("0x300000000", "0x0");
+        let expected = Scenario {
+            expect_nonzero: &["va_0_alloc_1"],
+            ..scenario(1, &["va_0_alloc_1"], &[])
+        };
+
+        let actual = check_reach(&zero, &expected);
+
+        assert_eq!(
+            actual,
+            Err("va_0_alloc_1 is 0x0, expected non-zero".to_owned())
+        );
+    }
+
+    #[test]
+    fn check_reach_names_a_zero_fd_observation() {
+        let record = format!(
+            "obs ws_fd_dup 0x0\nobs ws_get_fd_same 0x1\nobs ws_fd_cloexec 0x1\n\
+             {RECORD}obs ws_fd_closed 0x1\nobs ws_passed_fd_open 0x1\n"
+        );
+        let expected = Scenario {
+            creates_winsys: true,
+            ..scenario(1, &["va_0_alloc_1"], &[])
+        };
+
+        let actual = check_reach(&record, &expected);
+
+        assert_eq!(
+            actual,
+            Err("ws_fd_dup is 0x0, expected non-zero".to_owned())
+        );
+    }
+
+    #[test]
+    fn answers_differ_from_fallbacks_names_an_equal_field() {
+        let record = |text: &str| Record {
+            path: PathBuf::from("test.rec"),
+            text: text.to_owned(),
+        };
+        let answered = record("obs info_family 0x5001\nobs info_device_id 0x5002\n");
+        let fallback = record("obs info_family 0x0\nobs info_device_id 0x5002\n");
+
+        let actual = check_answers_differ_from_fallbacks(Target::Host, &answered, &fallback)
+            .map_err(|err| err.to_string());
+
+        assert_eq!(
+            actual,
+            Err(format!(
+                "info_device_id on {}: the {ANSWERED_SCENARIO} answer 0x5002 equals the \
+                 {FALLBACK_SCENARIO} fallback or default 0x5002",
+                Target::Host.name()
+            ))
+        );
+    }
+}

@@ -146,9 +146,8 @@ typedef struct lg1xx_rs_submit lg1xx_rs_submit;
  * the C, the uint32_t fields as uint32_t, the uint64_t fields as uint64_t and
  * the two bool flags as bool, so the layout matches the Rust DeviceInfo the
  * lg1xx-winsys crate returns. A layout check in the lg1xx-capi tests pins the
- * two together, the shared-header check RUST_PORT.md and the code rules ask
- * for. */
-struct lg1xx_device_info {
+ * two together. */
+struct lg1xx_rs_device_info {
    /* From LOONGGPU_INFO_DEV_INFO */
    uint32_t device_id;
    uint32_t family;
@@ -200,7 +199,7 @@ int lg1xx_rs_device_fd(const lg1xx_rs_device *dev);
 /* Return the device info, mirroring the C lg1xx_winsys_get_device_info
  * (lg1xx_winsys.c:497). The pointer is owned by the device and valid while the
  * device handle it came from is valid, the C returns &ws->info. */
-const struct lg1xx_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev);
+const struct lg1xx_rs_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev);
 
 /* Destroy the device, mirroring the C lg1xx_winsys_destroy (lg1xx_winsys.c:466).
  * A NULL handle is a no-op, the C if (!ws) return. Releases the Arc reference

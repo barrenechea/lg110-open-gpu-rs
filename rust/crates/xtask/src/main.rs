@@ -13,6 +13,7 @@ mod parity;
 mod srd_difftest;
 mod tile_difftest;
 mod uapi_layout;
+mod winsys_difftest;
 
 use std::env;
 use std::error::Error;
@@ -20,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const HOST_CC: &str = "cc";
+const HOST_NM: &str = "nm";
 
 #[derive(Debug)]
 struct Paths {
@@ -33,6 +35,9 @@ impl Paths {
     const SYSROOT: &'static str = "sysroot";
     const CROSS_PREFIX: &'static str = "loongarch64-linux-gnu-";
     const CROSS_GCC: &'static str = "gcc";
+    const CROSS_GXX: &'static str = "g++";
+    const QEMU: &'static str = "qemu-loongarch64";
+    const CROSS_NM: &'static str = "nm";
     const LOONGARCH: &'static str = "loongarch64-unknown-linux-gnu";
 
     fn locate() -> Result<Self, Box<dyn Error>> {
@@ -48,15 +53,27 @@ impl Paths {
         })
     }
 
-    fn cross_gcc(&self) -> PathBuf {
+    /// The dev env `LoongArch` cross tool wrapper for `name`, such as `gcc` or `nm`.
+    fn cross_tool(&self, name: &str) -> PathBuf {
         self.repo
             .join(Self::DEV_ENV)
             .join(Self::DEV_ENV_BIN)
-            .join(format!("{}{}", Self::CROSS_PREFIX, Self::CROSS_GCC))
+            .join(format!("{}{name}", Self::CROSS_PREFIX))
+    }
+
+    fn cross_gcc(&self) -> PathBuf {
+        self.cross_tool(Self::CROSS_GCC)
     }
 
     fn sysroot(&self) -> PathBuf {
         self.repo.join(Self::DEV_ENV).join(Self::SYSROOT)
+    }
+
+    /// Builds a command that runs a `LoongArch` binary under `QEMU` against the dev env sysroot.
+    fn qemu_command(&self, bin: &Path) -> Command {
+        let mut command = Command::new(Self::QEMU);
+        command.arg("-L").arg(self.sysroot()).arg(bin);
+        command
     }
 
     /// Builds a cargo command for the `LoongArch` target.
@@ -64,7 +81,7 @@ impl Paths {
         let mut command = cargo(&self.workspace, None, args);
         command
             .env(target_env(Self::LOONGARCH, "LINKER"), self.cross_gcc())
-            .env(target_env(Self::LOONGARCH, "RUNNER"), "qemu-loongarch64")
+            .env(target_env(Self::LOONGARCH, "RUNNER"), Self::QEMU)
             .env("QEMU_LD_PREFIX", self.sysroot());
         command
     }
@@ -112,6 +129,7 @@ fn main() -> ExitCode {
         Some("detile-difftest") => detile_difftest::run(&paths),
         Some("cb-surface-difftest") => cb_surface_difftest::run(&paths),
         Some("apply-difftest") => apply_difftest::run(&paths),
+        Some("winsys-difftest") => winsys_difftest::run(&paths),
         Some("parity-corpus") => parity::run(&paths),
         Some("corpus-capture") => parity::capture(&paths),
         Some("uapi-layout") => uapi_layout::run(&paths),
@@ -123,9 +141,9 @@ fn main() -> ExitCode {
         Some("gen-nir") => gen_nir::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
         _ => Err(
             "usage: cargo xtask <ci | encoder-difftest | srd-difftest | tile-difftest | \
-             detile-difftest | cb-surface-difftest | apply-difftest | parity-corpus | \
-             corpus-capture | uapi-layout | gen-isa [--check] | gen-knobs [--check] | \
-             gen-nir [--check]> \
+             detile-difftest | cb-surface-difftest | apply-difftest | winsys-difftest | \
+             parity-corpus | corpus-capture | uapi-layout | gen-isa [--check] | \
+             gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts is internal to uapi-layout)"
                 .into(),
         ),
@@ -143,6 +161,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::{Paths, target_env};
     use crate::parity::{MESA_BUILD, MESA_SRC};
+    use crate::winsys_difftest::OVERLAY_DIR;
 
     const SETUP_SH: &str = include_str!("../../../../build/recipes/dev-env/setup.sh");
     const RUST_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
@@ -161,6 +180,7 @@ mod tests {
                 Paths::CROSS_PREFIX
             ),
             "trees=\"$repo/build/trees\"".to_string(),
+            format!("mesa_overlay=\"$repo/{OVERLAY_DIR}\""),
             format!(
                 "mesa_src=\"$trees/{}\"",
                 MESA_SRC.strip_prefix("build/trees/").unwrap()
@@ -172,11 +192,13 @@ mod tests {
         ];
 
         let lines: Vec<&str> = SETUP_SH.lines().map(str::trim).collect();
-        let wraps_gcc = lines
-            .iter()
-            .filter_map(|line| line.strip_prefix("for tool in "))
-            .filter_map(|tools| tools.strip_suffix("; do"))
-            .any(|tools| tools.split(' ').any(|tool| tool == Paths::CROSS_GCC));
+        let wraps = |wanted: &str| {
+            lines
+                .iter()
+                .filter_map(|line| line.strip_prefix("for tool in "))
+                .filter_map(|tools| tools.strip_suffix("; do"))
+                .any(|tools| tools.split(' ').any(|tool| tool == wanted))
+        };
 
         for expected in &expected_lines {
             assert!(
@@ -184,7 +206,9 @@ mod tests {
                 "setup.sh lacks {expected}"
             );
         }
-        assert!(wraps_gcc, "setup.sh does not wrap {}", Paths::CROSS_GCC);
+        for tool in [Paths::CROSS_GCC, Paths::CROSS_GXX, Paths::CROSS_NM] {
+            assert!(wraps(tool), "setup.sh does not wrap {tool}");
+        }
         assert!(
             lines
                 .iter()

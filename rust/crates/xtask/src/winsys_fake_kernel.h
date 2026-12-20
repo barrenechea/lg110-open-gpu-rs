@@ -1,0 +1,19 @@
+#ifndef WINSYS_FAKE_KERNEL_H
+#define WINSYS_FAKE_KERNEL_H
+
+#define VA_OFFSET_ANSWER 0x200000ull
+#define VA_MAX_ANSWER 0x3f8000000ull
+#define HIGH_VA_OFFSET_ANSWER 0x300000000ull
+#define HIGH_VA_MAX_ANSWER 0x3ffff0000ull
+#define VA_ALIGNMENT_ANSWER 32768ull
+
+/* LG1XX_VA_BASE in lg1xx_winsys.c. */
+#define HIGH_VA_OFFSET_FALLBACK 0x100000000ull
+/* The high_va_max fallback of lg1xx_query_dev_info and the high window end
+ * of lg1xx_vamgr_init. */
+#define VAMGR_HIGH_END(offset) (((offset) & ~0xffffffffull) + 0x100000000ull)
+
+int fake_kernel_open(void);
+void fake_kernel_observe(const char *name, unsigned long long value);
+
+#endif

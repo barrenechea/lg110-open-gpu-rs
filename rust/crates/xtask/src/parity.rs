@@ -72,6 +72,11 @@ const FIXTURES: &[Fixture] = &[
 /// The dev env Mesa source and build trees, relative to the repo root.
 pub(crate) const MESA_SRC: &str = "build/trees/mesa-lg1xx-src";
 pub(crate) const MESA_BUILD: &str = "build/trees/mesa-lg1xx-build";
+pub(crate) const MESA_C_DEFINES: &[&str] = &[
+    "-DHAVE_ENDIAN_H",
+    "-DHAVE_PTHREAD",
+    "-DHAVE_STRUCT_TIMESPEC",
+];
 /// The driver source dir under the Mesa source tree.
 const DRV_DIR: &str = "src/gallium/drivers/lg1xx";
 /// The ACO translation units compiled with the C++ cross compiler, the C++
@@ -111,15 +116,11 @@ fn build_parity_tool(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
     std::fs::write(&src, PARITY_TOOL_SRC)?;
 
     let drv = paths.repo.join(MESA_SRC).join(DRV_DIR);
-    let cxx = cross_tool(paths, "g++");
-    let cc = cross_tool(paths, "gcc");
+    let cxx = paths.cross_tool(Paths::CROSS_GXX);
+    let cc = paths.cross_gcc();
     let incs = include_args(&paths.repo);
-    let defs = [
-        "-DLG1XX_HAVE_NIR",
-        "-DHAVE_ENDIAN_H",
-        "-DHAVE_PTHREAD",
-        "-DHAVE_STRUCT_TIMESPEC",
-    ];
+    let mut defs = vec!["-DLG1XX_HAVE_NIR"];
+    defs.extend(MESA_C_DEFINES);
 
     let mut objects: Vec<PathBuf> = Vec::new();
     for unit in ACO_UNITS {
@@ -147,15 +148,6 @@ fn build_parity_tool(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
     let bin = dir.join("parity-tool");
     link(&cxx, &objects, &paths.repo.join(MESA_BUILD), &bin)?;
     Ok(bin)
-}
-
-/// The dev env cross compiler for `name`, `g++` or `gcc`.
-fn cross_tool(paths: &Paths, name: &str) -> PathBuf {
-    paths
-        .repo
-        .join(Paths::DEV_ENV)
-        .join(Paths::DEV_ENV_BIN)
-        .join(format!("{}{name}", Paths::CROSS_PREFIX))
 }
 
 /// The `-I` flags for the Mesa source and build trees and the driver dir, the
@@ -240,7 +232,7 @@ pub(crate) fn capture(paths: &Paths) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(&corpus)?;
     let tool = build_parity_tool(paths)?;
 
-    let mut command = qemu_command(&tool, paths);
+    let mut command = paths.qemu_command(&tool);
     command.arg("capture").arg(&corpus);
     run_command(command)?;
 
@@ -354,7 +346,7 @@ fn check_corpus_fresh(paths: &Paths, tool: &Path) -> Result<(), Box<dyn Error>> 
     let corpus = paths.workspace.join(CORPUS_DIR);
     let scratch = paths.workspace.join(PARITY_TOOL_DIR).join("freshness");
     std::fs::create_dir_all(&scratch)?;
-    let mut command = qemu_command(tool, paths);
+    let mut command = paths.qemu_command(tool);
     command.arg("capture").arg(&scratch);
     run_command(command)?;
     for fixture in FIXTURES {
@@ -385,7 +377,7 @@ fn run_replay(
     formats: &str,
     knobs: &[(&str, &str)],
 ) -> Result<String, Box<dyn Error>> {
-    let mut command = qemu_command(bin, paths);
+    let mut command = paths.qemu_command(bin);
     command.arg(blob);
     if !formats.is_empty() {
         command.arg(formats);
@@ -438,14 +430,6 @@ fn rust_link_flags(paths: &Paths) -> String {
         flags.push(format!("-l{lib}"));
     }
     flags.join(" ")
-}
-
-/// Builds a command that runs a `LoongArch` binary under `QEMU` against the
-/// dev env sysroot, the form the slice 13z-ii probe used.
-fn qemu_command(bin: &Path, paths: &Paths) -> Command {
-    let mut command = Command::new("qemu-loongarch64");
-    command.arg("-L").arg(paths.sysroot()).arg(bin);
-    command
 }
 
 /// Renders the `attr_src_formats` array as the comma-separated lowercase hex

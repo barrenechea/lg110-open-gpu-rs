@@ -215,7 +215,7 @@ pub unsafe extern "C" fn lg1xx_rs_device_fd(dev: *const Device) -> c_int {
 ///
 /// `dev` must be a valid device handle (crate doc). The [`Device::device_info`]
 /// read borrows the info, and the pointer cast is sound because the Rust
-/// [`DeviceInfo`] and the C `struct lg1xx_device_info` are both `#[repr(C)]`
+/// [`DeviceInfo`] and the C `struct lg1xx_rs_device_info` are both `#[repr(C)]`
 /// over the same fields, pinned by the layout test below.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_info(dev: *const Device) -> *const DeviceInfo {
@@ -2186,7 +2186,7 @@ mod tests {
         ]
     }
 
-    /// Build the C probe source that asserts the `lg1xx_device_info` layout
+    /// Build the C probe source that asserts the `lg1xx_rs_device_info` layout
     /// against the Rust [`DeviceInfo`]: the struct size and alignment, every
     /// field offset and every field type, as `_Static_assert` lines the host C
     /// compiler checks. Each line is one probe, joined with newlines.
@@ -2195,13 +2195,13 @@ mod tests {
             String::from("#include \"lg1xx_rs.h\""),
             String::from("#include <stddef.h>"),
             format!(
-                "_Static_assert(sizeof(struct lg1xx_device_info) == {}, \
-                 \"sizeof lg1xx_device_info\");",
+                "_Static_assert(sizeof(struct lg1xx_rs_device_info) == {}, \
+                 \"sizeof lg1xx_rs_device_info\");",
                 size_of::<DeviceInfo>()
             ),
             format!(
-                "_Static_assert(_Alignof(struct lg1xx_device_info) == {}, \
-                 \"alignof lg1xx_device_info\");",
+                "_Static_assert(_Alignof(struct lg1xx_rs_device_info) == {}, \
+                 \"alignof lg1xx_rs_device_info\");",
                 align_of::<DeviceInfo>()
             ),
         ];
@@ -2210,7 +2210,7 @@ mod tests {
             ($field:ident) => {{
                 let name = stringify!($field);
                 probes.extend(field_probe_lines(
-                    "struct lg1xx_device_info",
+                    "struct lg1xx_rs_device_info",
                     name,
                     offset_of!(DeviceInfo, $field),
                     c_type_of(&info.$field),
@@ -2334,7 +2334,7 @@ mod tests {
         src
     }
 
-    /// The `lg1xx_device_info` header struct matches the Rust [`DeviceInfo`]
+    /// The `lg1xx_rs_device_info` header struct matches the Rust [`DeviceInfo`]
     /// layout: size, alignment, every field offset and every field type, checked
     /// by compiling the header with the host C compiler against `_Static_assert`
     /// probes built from the Rust type.
@@ -2360,7 +2360,7 @@ mod tests {
             .expect("run the host C compiler on the layout probe");
         assert!(
             status.success(),
-            "the lg1xx_device_info layout matches the Rust DeviceInfo"
+            "the lg1xx_rs_device_info layout matches the Rust DeviceInfo"
         );
     }
 

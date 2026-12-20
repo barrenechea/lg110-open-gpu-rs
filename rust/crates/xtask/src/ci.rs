@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     Paths, apply_difftest, cargo, cb_surface_difftest, detile_difftest, difftest, gen_isa,
-    gen_knobs, parity, run_command, srd_difftest, tile_difftest, uapi_layout,
+    gen_knobs, parity, run_command, srd_difftest, tile_difftest, uapi_layout, winsys_difftest,
 };
 
 const PROFILE_EDITION: &str = "2024";
@@ -126,6 +126,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     detile_difftest::run(paths)?;
     cb_surface_difftest::run(paths)?;
     apply_difftest::run(paths)?;
+    winsys_difftest::run(paths)?;
     parity::run(paths)
 }
 

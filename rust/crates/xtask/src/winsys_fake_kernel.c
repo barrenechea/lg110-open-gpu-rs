@@ -1,0 +1,403 @@
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "drm-uapi/loonggpu_drm.h"
+#include "winsys_fake_kernel.h"
+
+#define MAX_FAKE_CALLS 10000ul
+
+_Static_assert(HIGH_VA_MAX_ANSWER != VAMGR_HIGH_END(HIGH_VA_OFFSET_ANSWER),
+               "the high_va_max fallback of lg1xx_query_dev_info is this "
+               "formula, so an equal answer hides a dropped copy");
+
+#define ACCEL_WORKING_ANSWER 0x9000ull
+#define DEV_INFO_U32_BASE 0x5000ull
+#define HW_IP_U32_BASE 0x6000ull
+#define DEV_INFO_U64_BASE 0x500000000ull
+#define HW_IP_U64_BASE 0x600000000ull
+#define VRAM_GTT_U64_BASE 0x700000000ull
+
+#define DEV32(field)                                                          \
+   ((uint32_t)(DEV_INFO_U32_BASE +                                            \
+               offsetof(struct drm_loonggpu_info_device, field)))
+#define DEV64(field)                                                          \
+   ((uint64_t)(DEV_INFO_U64_BASE +                                            \
+               offsetof(struct drm_loonggpu_info_device, field)))
+#define HW32(field)                                                           \
+   ((uint32_t)(HW_IP_U32_BASE + offsetof(struct drm_loonggpu_info_hw_ip, field)))
+#define HW64(field)                                                           \
+   ((uint64_t)(HW_IP_U64_BASE + offsetof(struct drm_loonggpu_info_hw_ip, field)))
+#define VRAM64(field)                                                         \
+   ((uint64_t)(VRAM_GTT_U64_BASE +                                            \
+               offsetof(struct drm_loonggpu_info_vram_gtt, field)))
+
+struct fault_rule {
+   bool active;
+   unsigned long request;
+   bool any_selector;
+   unsigned long long selector;
+   unsigned long nth;
+   int err;
+   unsigned long seen;
+};
+
+static int fake_fd = -1;
+static dev_t fake_dev;
+static ino_t fake_ino;
+static int record_fd = -1;
+static unsigned long fake_calls;
+static bool fault_parsed;
+static struct fault_rule fault;
+static char line_buf[512];
+static size_t line_len;
+
+static _Noreturn void
+fail(const char *why, const char *detail)
+{
+   fprintf(stderr, "winsys-fake: %s%s\n", why, detail);
+   exit(2);
+}
+
+static void __attribute__((format(printf, 1, 2)))
+line_add(const char *fmt, ...)
+{
+   size_t room = sizeof(line_buf) - line_len;
+   va_list ap;
+   int n;
+
+   va_start(ap, fmt);
+   n = vsnprintf(line_buf + line_len, room, fmt, ap);
+   va_end(ap);
+   if (n < 0 || (size_t)n >= room)
+      fail("record line too long", "");
+   line_len += (size_t)n;
+}
+
+static void
+line_write(void)
+{
+   if (record_fd < 0) {
+      const char *path = getenv(RECORD_ENV);
+
+      if (!path || !path[0])
+         fail(RECORD_ENV " is not set", "");
+      record_fd = open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+      if (record_fd < 0)
+         fail("cannot open the record file ", path);
+   }
+   if (write(record_fd, line_buf, line_len) != (ssize_t)line_len)
+      fail("short write to the record file", "");
+   line_len = 0;
+}
+
+static bool
+parse_decimal(const char *text, size_t len, unsigned long *out)
+{
+   unsigned long value = 0;
+
+   if (len == 0)
+      return false;
+   for (size_t i = 0; i < len; i++) {
+      if (!isdigit((unsigned char)text[i]))
+         return false;
+      value = value * 10 + (unsigned long)(text[i] - '0');
+      if (value > INT_MAX)
+         return false;
+   }
+   *out = value;
+   return true;
+}
+
+static bool
+parse_selector(const char *text, size_t len)
+{
+   if (len == 1 && text[0] == '*') {
+      fault.any_selector = true;
+      return true;
+   }
+   if (len < 3 || len > 18 || text[0] != '0' || text[1] != 'x')
+      return false;
+   for (size_t i = 2; i < len; i++) {
+      if (!isxdigit((unsigned char)text[i]))
+         return false;
+   }
+   fault.selector = strtoull(text + 2, NULL, 16);
+   return true;
+}
+
+static void
+parse_fault(void)
+{
+   const char *rule = getenv(FAULT_ENV);
+   const char *field[4];
+   size_t len[4];
+   const char *cursor = rule;
+   unsigned long err;
+
+   fault_parsed = true;
+   if (!rule)
+      return;
+   for (int i = 0; i < 4; i++) {
+      const char *end = strchr(cursor, ':');
+
+      if ((i < 3) != (end != NULL))
+         fail("malformed " FAULT_ENV " rule: ", rule);
+      field[i] = cursor;
+      len[i] = end ? (size_t)(end - cursor) : strlen(cursor);
+      if (end)
+         cursor = end + 1;
+   }
+   if (len[0] == 4 && memcmp(field[0], "INFO", 4) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_INFO;
+   else if (len[0] == 2 && memcmp(field[0], "VM", 2) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_VM;
+   else
+      fail("malformed " FAULT_ENV " rule: ", rule);
+   if (!parse_selector(field[1], len[1]) ||
+       !parse_decimal(field[2], len[2], &fault.nth) ||
+       !parse_decimal(field[3], len[3], &err) || err == 0)
+      fail("malformed " FAULT_ENV " rule: ", rule);
+   fault.err = (int)err;
+   fault.active = true;
+}
+
+static bool
+fault_fires(unsigned long request, unsigned long long selector)
+{
+   if (!fault.active || fault.request != request)
+      return false;
+   if (!fault.any_selector && fault.selector != selector)
+      return false;
+   fault.seen++;
+   return fault.nth == 0 || fault.seen == fault.nth;
+}
+
+static void
+answer_dev_info(struct drm_loonggpu_info_device *dev)
+{
+   dev->device_id = DEV32(device_id);
+   dev->chip_rev = DEV32(chip_rev);
+   dev->external_rev = DEV32(external_rev);
+   dev->pci_rev = DEV32(pci_rev);
+   dev->family = DEV32(family);
+   dev->num_shader_engines = DEV32(num_shader_engines);
+   dev->num_shader_arrays_per_engine = DEV32(num_shader_arrays_per_engine);
+   dev->gpu_counter_freq = DEV32(gpu_counter_freq);
+   dev->max_engine_clock = DEV64(max_engine_clock);
+   dev->max_memory_clock = DEV64(max_memory_clock);
+   dev->cu_active_number = DEV32(cu_active_number);
+   dev->cu_ao_mask = DEV32(cu_ao_mask);
+   for (unsigned i = 0; i < 4; i++) {
+      for (unsigned j = 0; j < 4; j++) {
+         dev->cu_bitmap[i][j] =
+            (uint32_t)(DEV32(cu_bitmap) + sizeof(uint32_t) * (i * 4 + j));
+         dev->cu_ao_bitmap[i][j] =
+            (uint32_t)(DEV32(cu_ao_bitmap) + sizeof(uint32_t) * (i * 4 + j));
+      }
+   }
+   dev->enabled_rb_pipes_mask = DEV32(enabled_rb_pipes_mask);
+   dev->num_rb_pipes = DEV32(num_rb_pipes);
+   dev->num_hw_gfx_contexts = DEV32(num_hw_gfx_contexts);
+   dev->_pad = DEV32(_pad);
+   dev->ids_flags = DEV64(ids_flags);
+   dev->virtual_address_offset = VA_OFFSET_ANSWER;
+   dev->virtual_address_max = VA_MAX_ANSWER;
+   dev->virtual_address_alignment = VA_ALIGNMENT_ANSWER;
+   dev->pte_fragment_size = DEV32(pte_fragment_size);
+   dev->gart_page_size = DEV32(gart_page_size);
+   dev->ce_ram_size = DEV32(ce_ram_size);
+   dev->vram_type = DEV32(vram_type);
+   dev->vram_bit_width = DEV32(vram_bit_width);
+   dev->vce_harvest_config = DEV32(vce_harvest_config);
+   dev->gc_double_offchip_lds_buf = DEV32(gc_double_offchip_lds_buf);
+   dev->prim_buf_gpu_addr = DEV64(prim_buf_gpu_addr);
+   dev->pos_buf_gpu_addr = DEV64(pos_buf_gpu_addr);
+   dev->cntl_sb_buf_gpu_addr = DEV64(cntl_sb_buf_gpu_addr);
+   dev->param_buf_gpu_addr = DEV64(param_buf_gpu_addr);
+   dev->prim_buf_size = DEV32(prim_buf_size);
+   dev->pos_buf_size = DEV32(pos_buf_size);
+   dev->cntl_sb_buf_size = DEV32(cntl_sb_buf_size);
+   dev->param_buf_size = DEV32(param_buf_size);
+   dev->wave_front_size = DEV32(wave_front_size);
+   dev->num_shader_visible_vgprs = DEV32(num_shader_visible_vgprs);
+   dev->num_cu_per_sh = DEV32(num_cu_per_sh);
+   dev->num_tcc_blocks = DEV32(num_tcc_blocks);
+   dev->gs_vgt_table_depth = DEV32(gs_vgt_table_depth);
+   dev->gs_prim_buffer_depth = DEV32(gs_prim_buffer_depth);
+   dev->max_gs_waves_per_vgt = DEV32(max_gs_waves_per_vgt);
+   dev->_pad1 = DEV32(_pad1);
+   dev->high_va_offset = HIGH_VA_OFFSET_ANSWER;
+   dev->high_va_max = HIGH_VA_MAX_ANSWER;
+}
+
+static void
+answer_hw_ip(struct drm_loonggpu_info_hw_ip *hw_ip)
+{
+   hw_ip->hw_ip_version_major = HW32(hw_ip_version_major);
+   hw_ip->hw_ip_version_minor = HW32(hw_ip_version_minor);
+   hw_ip->capabilities_flags = HW64(capabilities_flags);
+   hw_ip->ib_start_alignment = HW32(ib_start_alignment);
+   hw_ip->ib_size_alignment = HW32(ib_size_alignment);
+   hw_ip->available_rings = HW32(available_rings);
+   hw_ip->_pad = HW32(_pad);
+}
+
+static void
+answer_vram_gtt(struct drm_loonggpu_info_vram_gtt *vram_gtt)
+{
+   vram_gtt->vram_size = VRAM64(vram_size);
+   vram_gtt->vram_cpu_accessible_size = VRAM64(vram_cpu_accessible_size);
+   vram_gtt->gtt_size = VRAM64(gtt_size);
+}
+
+static int
+fake_info(const char *fd_name, struct drm_loonggpu_info *info)
+{
+   union {
+      uint32_t accel_working;
+      struct drm_loonggpu_info_device dev;
+      struct drm_loonggpu_info_hw_ip hw_ip;
+      struct drm_loonggpu_info_vram_gtt vram_gtt;
+   } answer;
+   size_t answer_size = 0;
+   int err = 0;
+
+   memset(&answer, 0, sizeof(answer));
+   switch (info->query) {
+   case LOONGGPU_INFO_ACCEL_WORKING:
+      answer.accel_working = ACCEL_WORKING_ANSWER;
+      answer_size = sizeof(answer.accel_working);
+      break;
+   case LOONGGPU_INFO_DEV_INFO:
+      answer_dev_info(&answer.dev);
+      answer_size = sizeof(answer.dev);
+      break;
+   case LOONGGPU_INFO_HW_IP_INFO:
+      if (info->query_hw_ip.type == LOONGGPU_HW_IP_GFX &&
+          info->query_hw_ip.ip_instance == 0) {
+         answer_hw_ip(&answer.hw_ip);
+         answer_size = sizeof(answer.hw_ip);
+      } else {
+         err = EINVAL;
+      }
+      break;
+   case LOONGGPU_INFO_VRAM_GTT:
+      answer_vram_gtt(&answer.vram_gtt);
+      answer_size = sizeof(answer.vram_gtt);
+      break;
+   default:
+      err = EINVAL;
+      break;
+   }
+   if (fault_fires(DRM_IOCTL_LOONGGPU_INFO, info->query))
+      err = fault.err;
+   if (!err)
+      memcpy((void *)(uintptr_t)info->return_pointer, &answer,
+             answer_size < info->return_size ? answer_size : info->return_size);
+
+   line_add("ioctl INFO fd=%s query=0x%02x size=%u ret=%d errno=%d", fd_name,
+            info->query, info->return_size, err ? -1 : 0, err);
+   if (info->query == LOONGGPU_INFO_HW_IP_INFO)
+      line_add(" hw_ip_type=%u hw_ip_instance=%u", info->query_hw_ip.type,
+               info->query_hw_ip.ip_instance);
+   line_add("\n");
+   line_write();
+
+   if (err) {
+      errno = err;
+      return -1;
+   }
+   return 0;
+}
+
+static int
+fake_vm(const char *fd_name, union drm_loonggpu_vm *vm)
+{
+   int err = 0;
+
+   if (vm->in.op != LOONGGPU_VM_OP_RESERVE_VMID &&
+       vm->in.op != LOONGGPU_VM_OP_UNRESERVE_VMID)
+      err = EINVAL;
+   if (fault_fires(DRM_IOCTL_LOONGGPU_VM, vm->in.op))
+      err = fault.err;
+
+   line_add("ioctl VM fd=%s op=0x%02x flags=0x%02x ret=%d errno=%d\n", fd_name,
+            vm->in.op, vm->in.flags, err ? -1 : 0, err);
+   line_write();
+
+   if (err) {
+      errno = err;
+      return -1;
+   }
+   return 0;
+}
+
+static _Noreturn void
+fail_unknown_request(unsigned long request)
+{
+   char detail[32];
+
+   snprintf(detail, sizeof(detail), "0x%lx", request);
+   fail("no decoder for ioctl request ", detail);
+}
+
+int
+ioctl(int fd, unsigned long request, ...)
+{
+   struct stat st;
+   const char *fd_name;
+   va_list ap;
+   void *arg;
+
+   va_start(ap, request);
+   arg = va_arg(ap, void *);
+   va_end(ap);
+
+   if (fake_fd < 0 || fstat(fd, &st) != 0 || st.st_dev != fake_dev ||
+       st.st_ino != fake_ino)
+      return (int)syscall(SYS_ioctl, fd, request, arg);
+   if (++fake_calls > MAX_FAKE_CALLS)
+      fail("too many ioctl calls on the fake kernel", "");
+   if (!fault_parsed)
+      parse_fault();
+   fd_name = fd == fake_fd ? "orig" : "dup";
+   if (request == DRM_IOCTL_LOONGGPU_INFO)
+      return fake_info(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_VM)
+      return fake_vm(fd_name, arg);
+   fail_unknown_request(request);
+}
+
+int
+fake_kernel_open(void)
+{
+   struct stat st;
+   int fd = memfd_create("winsys-fake", MFD_CLOEXEC);
+
+   if (fd < 0 || fstat(fd, &st) != 0)
+      fail("cannot create the fake kernel memfd", "");
+   fake_fd = fd;
+   fake_dev = st.st_dev;
+   fake_ino = st.st_ino;
+   return fd;
+}
+
+void
+fake_kernel_observe(const char *name, unsigned long long value)
+{
+   line_add("obs %s 0x%llx\n", name, value);
+   line_write();
+}
