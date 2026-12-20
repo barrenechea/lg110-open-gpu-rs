@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -559,19 +560,9 @@ fake_fd_name(int fd)
    return fd == fake_fd ? "orig" : "dup";
 }
 
-int
-ioctl(int fd, unsigned long request, ...)
+static int
+fake_ioctl(int fd, const char *fd_name, unsigned long request, void *arg)
 {
-   const char *fd_name = fake_fd_name(fd);
-   va_list ap;
-   void *arg;
-
-   va_start(ap, request);
-   arg = va_arg(ap, void *);
-   va_end(ap);
-
-   if (!fd_name)
-      return (int)syscall(SYS_ioctl, fd, request, arg);
    if (++fake_calls > MAX_FAKE_CALLS)
       fail("too many ioctl calls on the fake kernel", "");
    if (!fault_parsed)
@@ -596,6 +587,29 @@ ioctl(int fd, unsigned long request, ...)
    if (request == DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE)
       return fake_wait(fd_name, arg);
    fail_unknown_request(request);
+}
+
+int
+ioctl(int fd, unsigned long request, ...)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   const char *fd_name = fake_fd_name(fd);
+   va_list ap;
+
+   va_start(ap, request);
+   void *arg = va_arg(ap, void *);
+   va_end(ap);
+
+   if (!fd_name)
+      return (int)syscall(SYS_ioctl, fd, request, arg);
+   if (pthread_mutex_lock(&lock))
+      fail("cannot lock fake ioctl", "");
+   int ret = fake_ioctl(fd, fd_name, request, arg);
+   int saved = errno;
+   if (pthread_mutex_unlock(&lock))
+      fail("cannot unlock fake ioctl", "");
+   errno = saved;
+   return ret;
 }
 
 void *__real_mmap64(void *, size_t, int, int, int, off64_t);

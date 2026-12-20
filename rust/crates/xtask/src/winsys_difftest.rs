@@ -35,13 +35,18 @@ const NEG_FIRST_DIFFERENCE: &str = "va_0_alloc_1";
 const C_LANGUAGE_FLAGS: &[&str] = &["-std=c11", "-D_GNU_SOURCE"];
 const WINSYS_MESA_DEFINES: &[&str] = &["-DHAVE_LINUX_FUTEX_H"];
 const REFERENCE_FLAGS: &[&str] = &["-O2", "-g"];
-const HARNESS_FLAGS: &[&str] = &["-O2", "-g", "-Wall", "-Wextra", "-Werror"];
+const HARNESS_FLAGS: &[&str] = &["-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"];
+const TSAN_FLAGS: &[&str] = &["-O1", "-g", "-fsanitize=thread", "-pthread"];
+const WORKERS: usize = 8;
+const ROUNDS: usize = 32;
+const DEV_INFO: &[u8] = b"[lg1xx] DEV_INFO VA:";
 
 const FAKE_KERNEL_H: &str = include_str!("winsys_fake_kernel.h");
 const DEVICE_INFO_FIELDS_H: &str = include_str!("winsys_device_info_fields.h");
 const FAKE_KERNEL_C: &str = include_str!("winsys_fake_kernel.c");
 const UTIL_STUB_C: &str = include_str!("winsys_util_stub.c");
 const SCENARIOS_C: &str = include_str!("winsys_scenarios.c");
+const VA_THREADS_C: &str = include_str!("winsys_va_threads.c");
 const SHIM_C: &str = include_str!("winsys_shim_rs.c");
 const NEG_WRAP_C: &str = include_str!("winsys_neg_wrap.c");
 
@@ -809,13 +814,79 @@ fn link_rust(
     capi: &(PathBuf, Vec<String>),
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mut command = Command::new(cc);
-    command.arg(MAP_WRAP_FLAG).args(harness);
+    command.arg("-pthread").arg(MAP_WRAP_FLAG).args(harness);
     if let Some(neg_wrap) = neg_wrap {
         command.arg(neg_wrap).arg(NEG_WRAP_FLAG);
     }
     command.arg(&capi.0).args(&capi.1).arg("-o").arg(&binary);
     capture_stdout(command)?;
     Ok(binary)
+}
+
+fn build_va_threads(
+    paths: &Paths,
+    work: &Path,
+    sources: &Path,
+    mut flags: Vec<String>,
+    capi: &(PathBuf, Vec<String>),
+) -> Result<(), Box<dyn Error>> {
+    let host = work.join(Target::Host.name());
+    let objects = host.join("obj");
+    let bin = host.join("bin");
+    let cc = Target::Host.cc(paths);
+    let includes = include_dirs(paths);
+    let winsys = paths.repo.join(OVERLAY_DIR).join(WINSYS_DIR);
+    flags.extend([format!("-DWORKERS={WORKERS}"), format!("-DROUNDS={ROUNDS}")]);
+    let main = objects.join("winsys_va_threads.o");
+    compile(
+        &cc,
+        &flags,
+        &includes,
+        &sources.join("winsys_va_threads.c"),
+        &main,
+    )?;
+    let harness = [
+        main,
+        objects.join("winsys_fake_kernel.o"),
+        objects.join("winsys_shim_rs.o"),
+    ];
+    let rust = link_rust(&cc, bin.join("winsys-va-rs"), &harness, None, capi)?;
+    check_side(paths, Target::Host, &rust, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL)?;
+
+    let c = bin.join("winsys-va-tsan");
+    let mut command = Command::new(&cc);
+    command.args(TSAN_FLAGS).arg(MAP_WRAP_FLAG);
+    flags.extend(TSAN_FLAGS.iter().copied().map(str::to_owned));
+    for unit in [
+        "winsys_va_threads",
+        "winsys_fake_kernel",
+        "winsys_util_stub",
+    ] {
+        let object = objects.join(format!("{unit}-tsan.o"));
+        compile(
+            &cc,
+            &flags,
+            &includes,
+            &sources.join(format!("{unit}.c")),
+            &object,
+        )?;
+        command.arg(object);
+    }
+    for unit in ["lg1xx_winsys", "lg1xx_vamgr"] {
+        let object = objects.join(format!("{unit}-tsan.o"));
+        compile(
+            &cc,
+            TSAN_FLAGS,
+            &includes,
+            &winsys.join(format!("{unit}.c")),
+            &object,
+        )?;
+        command.arg(object);
+    }
+    command.arg("-o").arg(&c);
+    capture_stdout(command)?;
+    check_side(paths, Target::Host, &c, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL)?;
+    check_va_threads(paths, work, &c, &rust)
 }
 
 /// Builds the C, Rust and negative Rust scenario binaries for one target.
@@ -869,6 +940,7 @@ fn build_binaries(
     let c = bin.join(C_BINARY);
     let mut command = Command::new(&cc);
     command
+        .arg("-pthread")
         .arg(MAP_WRAP_FLAG)
         .args([
             object("winsys_scenarios"),
@@ -882,6 +954,9 @@ fn build_binaries(
     capture_stdout(command)?;
 
     let capi = build_capi(paths, target)?;
+    if matches!(target, Target::Host) {
+        build_va_threads(paths, work, sources, harness_flags, &capi)?;
+    }
     let harness = [
         object("winsys_scenarios"),
         object("winsys_fake_kernel"),
@@ -929,6 +1004,32 @@ fn check_side(
     Ok(())
 }
 
+fn record_command(
+    paths: &Paths,
+    target: Target,
+    work: &Path,
+    binary: &Path,
+    name: &str,
+) -> Result<(Command, PathBuf), Box<dyn Error>> {
+    let binary_name = binary
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", binary.display()))?;
+    let dir = work.join(target.name()).join(binary_name);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{name}.rec"));
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    let mut command = target.run_command(binary, paths);
+    command.arg(name).env_clear().env(RECORD_ENV, &path);
+    if let Some(search_path) = env::var_os("PATH") {
+        command.env("PATH", search_path);
+    }
+    Ok((command, path))
+}
+
 /// Runs one scenario as a fresh process and returns its record.
 fn run_scenario(
     paths: &Paths,
@@ -937,27 +1038,9 @@ fn run_scenario(
     binary: &Path,
     scenario: &Scenario,
 ) -> Result<Record, Box<dyn Error>> {
-    let binary_name = binary
-        .file_name()
-        .ok_or_else(|| format!("{} has no file name", binary.display()))?;
-    let dir = work.join(target.name()).join(binary_name);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.rec", scenario.name));
-    if let Err(err) = std::fs::remove_file(&path)
-        && err.kind() != ErrorKind::NotFound
-    {
-        return Err(err.into());
-    }
-    let mut command = target.run_command(binary, paths);
-    command
-        .arg(scenario.name)
-        .env_clear()
-        .env(RECORD_ENV, &path);
+    let (mut command, path) = record_command(paths, target, work, binary, scenario.name)?;
     if let Some(fault) = scenario.fault {
         command.env(FAULT_ENV, fault);
-    }
-    if let Some(search_path) = env::var_os("PATH") {
-        command.env("PATH", search_path);
     }
     let context = || {
         format!(
@@ -989,6 +1072,138 @@ fn run_scenario(
         stdout: output.stdout,
         stderr: output.stderr,
     })
+}
+
+fn ordered_va_record(text: &str) -> Result<String, String> {
+    let mut lines: Vec<_> = text.lines().collect();
+    let mut start = 0;
+    let mut group = |count: usize, kind: &str, op: Option<&str>| {
+        let end = start + count;
+        let rows = lines
+            .get_mut(start..end)
+            .ok_or_else(|| format!("missing {kind} group at line {}", start + 1))?;
+        for &line in rows.iter() {
+            if !line.starts_with(kind)
+                || token(line, "ret=")? != "0"
+                || token(line, "errno=")? != "0"
+            {
+                return Err(format!("expected successful {kind}call, got {line:?}"));
+            }
+            if let Some(expected) = op
+                && token(line, "op=")? != expected
+            {
+                return Err(format!("expected VA op={expected}, got {line:?}"));
+            }
+        }
+        if op.is_some() {
+            rows.sort_unstable();
+        }
+        start = end;
+        Ok(())
+    };
+    group(CREATE_DESTROY.ioctl_lines, "ioctl INFO ", None)?;
+    group(WORKERS, "ioctl CREATE ", None)?;
+    for _ in 0..ROUNDS {
+        group(WORKERS, "ioctl VA ", Some("1"))?;
+        group(WORKERS, "ioctl VA ", Some("2"))?;
+    }
+    group(WORKERS, "ioctl CLOSE ", None)?;
+    if let Some(extra) = lines.get(start) {
+        return Err(format!("unexpected record after CLOSE: {extra:?}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn va_race(stderr: &str) -> bool {
+    let Some((_, report)) = stderr.split_once("WARNING: ThreadSanitizer: ") else {
+        return false;
+    };
+    if !report.starts_with("data race ") || report.contains("WARNING: ThreadSanitizer: ") {
+        return false;
+    }
+    let Some((body, summary)) = report.split_once("\nSUMMARY: ThreadSanitizer: data race ") else {
+        return false;
+    };
+    let in_manager = |line: &str| {
+        line.split_whitespace().any(|word| {
+            word.rsplit('/')
+                .next()
+                .is_some_and(|file| file.starts_with("lg1xx_vamgr.c:"))
+        })
+    };
+    summary.lines().next().is_some_and(in_manager)
+        || body
+            .split("\n\n")
+            .take(2)
+            .flat_map(str::lines)
+            .any(|line| line.trim_start().starts_with("#0 ") && in_manager(line))
+}
+
+fn check_va_threads(
+    paths: &Paths,
+    work: &Path,
+    c: &Path,
+    rust: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let run = |binary: &Path, mode: &str| -> Result<_, Box<dyn Error>> {
+        let (mut command, path) = record_command(paths, Target::Host, work, binary, mode)
+            .map_err(|err| format!("{} {mode}: {err}", binary.display()))?;
+        if binary == c {
+            command.env(
+                "TSAN_OPTIONS",
+                "halt_on_error=1:exitcode=66:memory_limit_mb=512",
+            );
+        }
+        eprintln!("== {command:?}");
+        let output = command
+            .output()
+            .map_err(|err| format!("{command:?} did not start: {err}"))?;
+        Ok((path, output))
+    };
+    let describe = |binary: &Path, mode: &str, output: &Output| {
+        format!(
+            "{} {mode}: {}, stdout {:?}, stderr {:?}",
+            binary.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let clean = |binary: &Path, mode: &str| -> Result<_, Box<dyn Error>> {
+        let (path, output) = run(binary, mode)?;
+        let context = || describe(binary, mode, &output);
+        if !output.status.success()
+            || !output.stderr.is_empty()
+            || !output.stdout.windows(DEV_INFO.len()).any(|s| s == DEV_INFO)
+        {
+            return Err(format!("expected clean VA run with DEV_INFO: {}", context()).into());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("{}: {}: {err}", context(), path.display()))?;
+        let ordered = ordered_va_record(&text).map_err(|err| format!("{}: {err}", context()))?;
+        Ok((ordered, output))
+    };
+    let (left, locked) = clean(c, "locked")?;
+    let (right, concurrent) = clean(rust, "concurrent")?;
+    let difference = first_difference(&left, &right);
+    if difference.is_some() || locked.stdout != concurrent.stdout {
+        return Err(format!(
+            "VA record difference {difference:?}. {}. {}",
+            describe(c, "locked", &locked),
+            describe(rust, "concurrent", &concurrent)
+        )
+        .into());
+    }
+    let (_, unlocked) = run(c, "concurrent")?;
+    if unlocked.status.code() != Some(66) || !va_race(&String::from_utf8_lossy(&unlocked.stderr)) {
+        return Err(format!(
+            "expected a ThreadSanitizer race in lg1xx_vamgr.c: {}",
+            describe(c, "concurrent", &unlocked)
+        )
+        .into());
+    }
+    eprintln!("  threaded VA on host: Rust matches locked C, TSan reports the unlocked C race");
+    Ok(())
 }
 
 /// Returns the first line where two records differ, or `None` when they match.
@@ -1233,7 +1448,6 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
 }
 
 fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
-    const DEV_INFO: &[u8] = b"[lg1xx] DEV_INFO VA:";
     const TRACE: &[u8] = b"[lg1xx-reject] va-unmap-failed:";
     if scenario.creates_winsys && !c.stdout.windows(DEV_INFO.len()).any(|s| s == DEV_INFO) {
         return Err("missing DEV_INFO VA on C stdout".to_owned());
@@ -1463,6 +1677,7 @@ fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
         ("winsys_fake_kernel.c", FAKE_KERNEL_C),
         ("winsys_util_stub.c", UTIL_STUB_C),
         ("winsys_scenarios.c", SCENARIOS_C),
+        ("winsys_va_threads.c", VA_THREADS_C),
         ("winsys_shim_rs.c", SHIM_C),
         ("winsys_neg_wrap.c", NEG_WRAP_C),
     ] {

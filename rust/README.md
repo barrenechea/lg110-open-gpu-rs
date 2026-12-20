@@ -24,7 +24,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 - The `mesa` profile toolchain (see Rules), with the `loongarch64-unknown-linux-gnu` target. `ci` tests the profile crates on the host and type-checks them for LoongArch on that toolchain. `build/recipes/dev-env/setup.sh` builds the capi chain for LoongArch on it under meson. `build/recipes/mesa-rust-probe/probe.sh` is run once on that toolchain and once on the one `rust-toolchain.toml` pins. Today the `mesa` toolchain is 1.85.0: `rustup toolchain install 1.85.0 --target loongarch64-unknown-linux-gnu`.
 - `bindgen` on `PATH` (`cargo install bindgen-cli`), which Mesa needs whenever Rust is on.
 - `qemu-user`, for `qemu-loongarch64`.
-- A host C compiler named `cc`.
+- A host C compiler named `cc` with pthreads and ThreadSanitizer. The sanitizer must report source file names.
 - A host `nm` (binutils), which `winsys-difftest` uses.
 - `build/recipes/dev-env/setup.sh`, run once. It provides the LoongArch cross compiler and `nm` wrappers in `build/env/bin`, the sysroot in `build/env/sysroot`, libdrm's `drm.h` in that sysroot, and the Mesa source and build trees in `build/trees`.
 
@@ -41,7 +41,7 @@ cargo xtask tile-difftest       # compare the Rust tiling permutation family aga
 cargo xtask detile-difftest     # compare the Rust detile buffer functions against the C lg1xx_state_map.c detile functions, return value and dst bytes, on the host
 cargo xtask cb-surface-difftest # compare the Rust cb_surface slot writer against the C lg1xx_state_map.c cb_surface, slot for slot, on the host
 cargo xtask apply-difftest      # compare the Rust apply slot writer against the C lg1xx_state_map.c apply, slot for slot, on the host
-cargo xtask winsys-difftest     # run the C winsys and the Rust capi winsys through the same scenarios against a fake kernel and compare the ioctl and observation records, on the host and on LoongArch under QEMU
+cargo xtask winsys-difftest     # compare C and Rust winsys records and output on the host and LoongArch under QEMU, plus a threaded VA test on the host
 cargo xtask parity-corpus       # compile the Rust and C++ compilers over the same serialized NIR blobs and compare the dwords and register counts
 cargo xtask corpus-capture      # regenerate rust/corpus/ blobs and manifest.json from the seed fixtures
 cargo xtask gen-isa             # regenerate the lg1xx-isa tables from truth/isa/instbits.tsv. Add --check to verify without writing
@@ -49,6 +49,8 @@ cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metada
 ```
 
 `ci` reads `cargo metadata`. Every crate must set `rust-version`. A crate whose `rust-version` differs from the workspace one is in a profile: `ci` tests it on that toolchain on the host and type-checks it on that toolchain for LoongArch, both with rustc warnings denied (`RUSTFLAGS=-D warnings`, which does not cover cargo's own warnings). It fails if it breaks a `mesa` profile rule (see Rules).
+
+`winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
 
 `uapi-layout` has two parts:
 
