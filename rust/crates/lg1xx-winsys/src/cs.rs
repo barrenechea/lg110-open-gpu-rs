@@ -102,7 +102,14 @@ impl Cs {
     ///
     /// Returns `Err` when the GFX ring BO map fails, matching the C NULL return
     /// from the `goto fail` at `:1771`.
-    pub fn create(device: &Arc<Device>, ctx: &Arc<Ctx>) -> std::io::Result<Cs> {
+    ///
+    /// # Safety
+    ///
+    /// From creation through drop, serialize this stream's access to both
+    /// context rings with all other users, including submits and the GPU.
+    /// Serialize flushes with submissions and BO list changes on the same
+    /// context across both rings until each call returns.
+    pub unsafe fn create(device: &Arc<Device>, ctx: &Arc<Ctx>) -> std::io::Result<Cs> {
         // The C maps the GFX ring BO at lg1xx_winsys.c:1769 and fails the create
         // on MAP_FAILED at :1770. The Bo::map Err is the C MAP_FAILED, so the ?
         // propagates it and the create returns Err, the C NULL.
@@ -268,13 +275,7 @@ impl Cs {
     /// with no sync chunks, the port does. The C resets `cs->ib_dw` to 0 on both
     /// arms (`:2015`) and returns the seq, the port does.
     pub fn flush(&mut self) -> u64 {
-        // The C passes cs->ib_map, which a failed set_ip_type re-map at
-        // lg1xx_winsys.c:1833 can leave at MAP_FAILED. The port passes the
-        // Bo::map result and null on Err, the same stand-in. Bo::map caches only
-        // successes (lg1xx_winsys.c:657), so a deterministic map failure makes the
-        // submit core ring-map guard fail first and the stand-in is never read. A
-        // transient failure reads the stand-in, exactly as the C memmove reads
-        // through MAP_FAILED at :1922 to :1923.
+        // A failed remap at lg1xx_winsys.c:1833 can leave the C IB invalid.
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "the ring BO map is page-aligned from mmap, so the *mut u8 to *mut u32 cast keeps u32 alignment"
@@ -284,16 +285,20 @@ impl Cs {
             .map()
             .unwrap_or(core::ptr::null_mut())
             .cast::<u32>();
-        let seq = crate::submit::submit_core(
-            &self.ctx,
-            self.ip_type,
-            self.fence_offset,
-            ib,
-            self.ib_dw,
-            &self.bos,
-            self.ib_flags,
-            None,
-        );
+        // SAFETY: The cached ring holds ib_dw dwords or ib is null. Creation
+        // requires serialized ring access for the lifetime of this stream.
+        let seq = unsafe {
+            crate::submit::submit_core(
+                &self.ctx,
+                self.ip_type,
+                self.fence_offset,
+                ib,
+                self.ib_dw,
+                &self.bos,
+                self.ib_flags,
+                None,
+            )
+        };
         self.ib_dw = 0;
         seq
     }
@@ -322,6 +327,11 @@ mod tests {
         let device = Arc::new(null_device());
         let ctx = Arc::new(Ctx::null(&device, 7));
         (device, ctx)
+    }
+
+    fn create_stream(device: &Arc<Device>, ctx: &Arc<Ctx>) -> std::io::Result<Cs> {
+        // SAFETY: Each test uses a private context on one thread without GPU access.
+        unsafe { Cs::create(device, ctx) }
     }
 
     /// The ring length as a usize for the cache seeding, the `RING_SIZE` owner.
@@ -362,7 +372,7 @@ mod tests {
     #[test]
     fn cs_create_rejects_when_the_ring_map_fails() {
         let (device, ctx) = cs_on_null_device();
-        let result = Cs::create(&device, &ctx);
+        let result = create_stream(&device, &ctx);
         assert!(result.is_err());
     }
 
@@ -376,7 +386,7 @@ mod tests {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
         fill_region(ctx.ring_gfx_bo().map().expect("ring map"), ring_len());
-        let _cs = Cs::create(&device, &ctx).expect("create");
+        let _cs = create_stream(&device, &ctx).expect("create");
         assert_region_zero(ctx.ring_gfx_bo().map().expect("ring map"), ring_len());
     }
 
@@ -391,7 +401,7 @@ mod tests {
     fn add_dword_writes_and_advances_within_the_bound() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         assert!(cs.add_dword(0xDEAD_BEEF));
         assert_eq!(cs.used_dw(), 1);
         assert!(cs.add_dword(0x1234_5678));
@@ -424,7 +434,7 @@ mod tests {
     fn add_dword_refuses_past_the_ib_page() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         cs.ib_dw = IB_DWORDS;
         assert!(!cs.add_dword(0));
         assert_eq!(cs.used_dw(), IB_DWORDS);
@@ -438,7 +448,7 @@ mod tests {
     fn add_bo_caps_at_max_bos() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         for i in 0u32..65 {
             cs.add_bo(&Bo::from_handle(Arc::clone(&device), 0x1000 + i));
         }
@@ -453,7 +463,7 @@ mod tests {
     fn add_bo_holds_a_strong_reference() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         let bo = Bo::from_handle(Arc::clone(&device), 0x900);
         assert_eq!(Arc::strong_count(&bo), 1);
         cs.add_bo(&bo);
@@ -468,7 +478,7 @@ mod tests {
     fn set_ip_type_reselects_the_dma_ring_bo() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         cs.ib_dw = 5;
         cs.set_ip_type(GSGPU_HW_IP_DMA);
         assert_eq!(cs.ip_type, GSGPU_HW_IP_DMA);
@@ -483,7 +493,7 @@ mod tests {
     fn set_ip_type_reselects_the_gfx_ring_bo() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         cs.set_ip_type(GSGPU_HW_IP_DMA);
         cs.set_ip_type(GSGPU_HW_IP_GFX);
         assert_eq!(cs.ip_type, GSGPU_HW_IP_GFX);
@@ -500,7 +510,7 @@ mod tests {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
         ctx.ring_dma_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         fill_region(ctx.ring_dma_bo().map().expect("dma map"), ring_len());
         cs.set_ip_type(GSGPU_HW_IP_DMA);
         assert_region_zero(ctx.ring_dma_bo().map().expect("dma map"), ring_len());
@@ -513,7 +523,7 @@ mod tests {
     fn set_fence_offset_and_ib_flags_store() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         cs.set_fence_offset(16);
         cs.set_ib_flags(0x55);
         assert_eq!(cs.fence_offset, 16);
@@ -528,7 +538,7 @@ mod tests {
     fn read_fence_returns_zero_when_the_fence_map_fails() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let cs = Cs::create(&device, &ctx).expect("create");
+        let cs = create_stream(&device, &ctx).expect("create");
         assert_eq!(cs.read_fence(), 0);
     }
 
@@ -552,7 +562,7 @@ mod tests {
         // SAFETY: word points to the cached fence map, page-aligned, so the u64
         // write at its base is aligned and valid.
         unsafe { word.write(0xCAFE_FACE_CAFE_FACE) };
-        let cs = Cs::create(&device, &ctx).expect("create");
+        let cs = create_stream(&device, &ctx).expect("create");
         assert_eq!(cs.read_fence(), 0xCAFE_FACE_CAFE_FACE);
     }
 
@@ -565,7 +575,7 @@ mod tests {
     fn cs_drop_releases_the_bos() {
         let (device, ctx) = cs_on_null_device();
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         let bo = Bo::from_handle(Arc::clone(&device), 0x900);
         cs.add_bo(&bo);
         assert_eq!(Arc::strong_count(&bo), 2);
@@ -577,7 +587,7 @@ mod tests {
     /// `lg1xx_cs_flush` (`lg1xx_winsys.c:2003`): the seq comes back from the
     /// submit core and `cs->ib_dw = 0` at `:2015`. The test sets the ring VAs so
     /// the submit core passes its ring-VA guard, maps the cached ring, takes the
-    /// `ib == ring_map` self-copy skip at `submit.rs:284` (the C no-op at
+    /// `ib == ring_map` self-copy skip in `submit_core` (the C no-op at
     /// `:1922`), then fails the bo-list apply on the null device, so the seq is 0
     /// but the reset still runs. Negative control: dropping the `ib_dw = 0` reset
     /// leaves `used_dw` at two, failing the assert.
@@ -592,7 +602,7 @@ mod tests {
             .expect("sole owner")
             .set_ring_vas_for_test(0x1000, 0x2000);
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
-        let mut cs = Cs::create(&device, &ctx).expect("create");
+        let mut cs = create_stream(&device, &ctx).expect("create");
         assert!(cs.add_dword(0x1));
         assert!(cs.add_dword(0x2));
         assert_eq!(cs.used_dw(), 2);

@@ -354,12 +354,10 @@ void lg1xx_rs_bo_va_unmap(lg1xx_rs_bo *bo, uint64_t va_address);
  * so the handle must be valid. */
 int lg1xx_rs_bo_wait_idle(const lg1xx_rs_bo *bo, uint64_t timeout_ns);
 
-/* Set a buffer object's full metadata, mirroring the C
- * lg1xx_bo_set_metadata_full (lg1xx_winsys.c:849). A NULL handle returns
- * -EINVAL, the C !bo || !bo->ws arm (:856). Returns -EINVAL when size_metadata
- * exceeds the 256-byte data array before the ioctl (:864), memcpy's
- * size_metadata bytes from umd_metadata when non-zero (:872), fires the
- * GEM_METADATA ioctl and returns -errno on failure (:877) or 0. */
+/* Set BO metadata as in lg1xx_winsys.c:849. Returns -EINVAL for a NULL
+ * handle, sizes over 256 bytes or a positive size with NULL data. For a
+ * valid positive size, keep size_metadata bytes readable and unchanged
+ * during the call. Returns 0 on success or -errno on ioctl failure. */
 int lg1xx_rs_bo_set_metadata_full(const lg1xx_rs_bo *bo, uint64_t flags,
                                   uint64_t tiling_info, uint32_t size_metadata,
                                   const uint32_t *umd_metadata);
@@ -398,18 +396,12 @@ struct lg1xx_rs_bo_info {
     uint64_t flags;
 };
 
-/* Query a buffer object's creation info, mirroring the C lg1xx_bo_query_info
- * (lg1xx_winsys.c:990). A NULL handle returns -EINVAL, the C !bo || !bo->ws ||
- * !bo->handle || !info arm (:996). Otherwise fires the GEM_OP
- * GET_GEM_CREATE_INFO ioctl and returns -errno on failure (:1005) or fills the
- * info and returns 0. */
+/* Query BO creation info (lg1xx_winsys.c:990). A NULL handle or output
+ * returns -EINVAL. Writes info only on success. Returns 0 or -errno. */
 int lg1xx_rs_bo_query_info(const lg1xx_rs_bo *bo, struct lg1xx_rs_bo_info *info);
 
-/* Read a buffer object's tiling flags, mirroring the C lg1xx_bo_get_tiling
- * (lg1xx_winsys.c:1016). A NULL handle returns -EINVAL, the C !bo || !bo->ws ||
- * !bo->handle || !tiling_info arm (:1021). Otherwise fires the GEM_METADATA
- * GET_METADATA ioctl and returns -errno on failure (:1029) or writes the tiling
- * and returns 0. */
+/* Read BO tiling flags (lg1xx_winsys.c:1016). A NULL handle or output
+ * returns -EINVAL. Writes tiling_info only on success. Returns 0 or -errno. */
 int lg1xx_rs_bo_get_tiling(const lg1xx_rs_bo *bo, uint64_t *tiling_info);
 
 /* Create a context, mirroring the C lg1xx_ctx_create (lg1xx_winsys.c:1082).
@@ -504,7 +496,10 @@ int lg1xx_rs_fence_export_syncobj_fd(const lg1xx_rs_fence *fence);
  * the context GFX ring BO, maps it and memsets LG1XX_RING_SIZE over the map.
  * Returns the cs handle, or NULL when the map fails, the C goto fail at :1771
  * destroying the cs at :1777 and returning NULL at :1778. The C derefs the ctx
- * with no NULL check, so both handles must be valid. */
+ * with no NULL check, so both handles must be valid. From creation through
+ * destruction, serialize stream access to both context rings with all other
+ * users, including submits and the GPU. Serialize flushes with submissions
+ * and BO list changes on the same context across both rings. */
 lg1xx_rs_cs *lg1xx_rs_cs_create(const lg1xx_rs_device *dev,
                                 const lg1xx_rs_ctx *ctx);
 
@@ -586,11 +581,21 @@ lg1xx_rs_submit *lg1xx_rs_submit_create(const lg1xx_rs_ctx *ctx);
  * strengthening the C borrowed submit->ctx pointer does not have. */
 void lg1xx_rs_submit_destroy(lg1xx_rs_submit *submit);
 
+/* For gfx, gfx_sync and xdma, a NULL submit returns zero (lg1xx_winsys.c:2056).
+ * Otherwise give the call exclusive access to the submit handle. If num_bos
+ * is positive, bos must address num_bos readable pointers. NULL entries are
+ * skipped. All other entries must be live BO handles. Serialize submissions,
+ * flushes and BO list changes on the same context across both rings until
+ * each call returns. Serialize ring access with all other users, including
+ * command streams and the GPU. Wait for GPU completion before reusing a ring.
+ * The GPU may fetch the IB after ioctl return (lg1xx_winsys.c:1992-1996).
+ * An empty IB may be NULL. A nonempty NULL IB
+ * or an IB larger than the ring returns zero. Otherwise ib must be readable
+ * for num_dw dwords during the call. */
+
 /* Submit a pre-built IB on the GFX ring, mirroring the C lg1xx_submit_gfx
  * (lg1xx_winsys.c:2066). Runs the submit core on the context with the ring BO
- * and the per-submit residency list, fence chunk offset 0. Returns the seq, the
- * C submit_ring guard collapsing on the owned container. The C has no NULL guard
- * on the submit, so it must be valid. */
+ * and the per-submit residency list, fence chunk offset 0. Returns the seq. */
 uint64_t lg1xx_rs_submit_gfx(lg1xx_rs_submit *submit, const uint32_t *ib,
                              uint32_t num_dw, lg1xx_rs_bo *const *bos,
                              uint32_t num_bos);

@@ -931,40 +931,19 @@ pub unsafe extern "C" fn lg1xx_rs_bo_wait_idle(bo: *const Bo, timeout_ns: u64) -
     unsafe { (*bo).wait_idle(timeout_ns) }
 }
 
-/// The GEM metadata data byte bound, the capi owner of the metadata size
-/// bound, pinned to the uapi array by a test.
-///
-/// The uapi `GemMetadataData.data` is a `[u32; 64]` array
-/// (`lg1xx-uapi/src/types.rs:244`), 256 bytes, the C rejects a
-/// `size_metadata` past `sizeof(md.data.data)` before the memcpy
-/// (`lg1xx_winsys.c:864`), and the Rust method enforces the same bound from
-/// the same array (`bo.rs:713`). The guard in `set_metadata_full` checks
-/// against this const.
+/// Maximum payload in `GemMetadataData.data` (`lg1xx_winsys.c:864`).
 const METADATA_DATA_MAX_BYTES: u32 = 256;
 
 /// Set a buffer object's full metadata over the C ABI.
 ///
-/// Mirrors the C `lg1xx_bo_set_metadata_full` (`lg1xx_winsys.c:849`): the C
-/// guards `!bo || !bo->ws` and returns `-EINVAL` (`:856` to `:857`), returns
-/// `-EINVAL` when `size_metadata` exceeds the 256-byte data array before the
-/// ioctl (`:864` to `:865`), memcpy's `size_metadata` bytes from
-/// `umd_metadata` when non-zero (`:872` to `:873`), fires the `GEM_METADATA`
-/// ioctl (`:875`) and returns `-errno` on failure (`:877`) or 0. The port
-/// guards the NULL bo and the oversized size like the C, the owned
-/// `Arc<Device>` carrying the `!bo->ws` arm, and carries the metadata through
-/// [`Bo::set_metadata_full`], which applies the same bounds and copy. The C
-/// `umd_metadata` array plus a byte count becomes a `&[u32]` slice of
-/// `ceil(size_metadata / 4)` words, the byte range the C memcpy reads. A zero
-/// size yields an empty slice, the C `lg1xx_bo_set_metadata` passing a NULL
-/// array with a zero size (`:887`).
+/// A positive size with NULL data returns `-EINVAL`. The C memcpy at
+/// `lg1xx_winsys.c:873` requires a readable source in that case.
 ///
 /// # Safety
 ///
-/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
-/// at `:856`. `umd_metadata` must be NULL or point to `ceil(size_metadata / 4)`
-/// `u32` words, non-null when `size_metadata` is greater than zero, the C
-/// caller supplying the 64-word array (`lg1xx_screen.c:1091`), alive for the
-/// call.
+/// `bo` must be NULL or a live BO handle. For sizes from 1 through 256,
+/// non-NULL `umd_metadata` must point to at least `size_metadata` initialized
+/// bytes in one allocation that stay readable and unchanged for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_set_metadata_full(
     bo: *const Bo,
@@ -973,42 +952,24 @@ pub unsafe extern "C" fn lg1xx_rs_bo_set_metadata_full(
     size_metadata: u32,
     umd_metadata: *const u32,
 ) -> c_int {
-    if bo.is_null() {
-        // The C returns -EINVAL for a NULL bo or winsys
-        // (lg1xx_winsys.c:856-857).
+    if bo.is_null() || size_metadata > METADATA_DATA_MAX_BYTES {
         return -Errno::INVAL.raw_os_error();
     }
-    // The C rejects a size past the data array before the memcpy
-    // (lg1xx_winsys.c:864), so the port rejects before building the slice, and
-    // the slice length stays within the array the C caller supplies
-    // (lg1xx_screen.c:1091). The bound is METADATA_DATA_MAX_BYTES, the single
-    // owner pinned to the uapi array by a test.
-    if size_metadata > METADATA_DATA_MAX_BYTES {
-        return -Errno::INVAL.raw_os_error();
-    }
-    // INFALLIBLE: size_metadata is a u32 and usize is 64-bit on the targets,
-    // so the conversion never fails.
-    let len = usize::try_from(size_metadata)
-        .unwrap_or(usize::MAX)
-        .div_ceil(4);
-    // A zero size yields an empty slice over a dangling non-null pointer, since
-    // from_raw_parts rejects a null pointer even at length zero, and the C
-    // lg1xx_bo_set_metadata passes a NULL array with a zero size
-    // (lg1xx_winsys.c:887).
-    let base = if size_metadata == 0 {
-        ptr::dangling::<u32>()
+    let data: &[u8] = if size_metadata == 0 {
+        &[]
     } else {
-        umd_metadata
+        if umd_metadata.is_null() {
+            return -Errno::INVAL.raw_os_error();
+        }
+        let Ok(len) = usize::try_from(size_metadata) else {
+            return -Errno::INVAL.raw_os_error();
+        };
+        // SAFETY: The non-NULL source holds len readable bytes by contract.
+        // The 256-byte bound keeps the slice within isize::MAX.
+        unsafe { std::slice::from_raw_parts(umd_metadata.cast::<u8>(), len) }
     };
-    // SAFETY: base is non-null and aligned, and valid for len u32 words per the
-    // # Safety contract above, len at most 64 under the bound above and the C
-    // caller supplying the 64-word umd_metadata array (lg1xx_screen.c:1091), so
-    // from_raw_parts is in range.
-    let meta: &[u32] = unsafe { std::slice::from_raw_parts(base, len) };
-    // SAFETY: bo is non-NULL per the check above, the deref is valid and
-    // set_metadata_full fires the GEM_METADATA ioctl, the C
-    // lg1xx_bo_set_metadata_full (lg1xx_winsys.c:849).
-    unsafe { (*bo).set_metadata_full(flags, tiling_info, size_metadata, meta) }
+    // SAFETY: The non-NULL BO is live by contract.
+    unsafe { (*bo).set_metadata_full(flags, tiling_info, data) }
 }
 
 /// Set a buffer object's tiling metadata over the C ABI.
@@ -1101,34 +1062,23 @@ pub unsafe extern "C" fn lg1xx_rs_bo_import_fd(dev: *const Device, fd: c_int) ->
 
 /// Query a buffer object's creation info over the C ABI.
 ///
-/// Mirrors the C `lg1xx_bo_query_info` (`lg1xx_winsys.c:990`): the C guards
-/// `!bo || !bo->ws || !bo->handle || !info` and returns `-EINVAL` (`:996` to
-/// `:997`), fires the `GEM_OP` `GET_GEM_CREATE_INFO` ioctl (`:999` to `:1003`)
-/// and returns `-errno` on failure (`:1005`) or fills the info and returns 0
-/// (`:1007` to `:1011`). The port guards the NULL bo like the C, the owned
-/// `Arc<Device>` carrying the `!bo->ws` arm, [`Bo::query_info`] checking the
-/// zero handle and the `&mut` carrying the `!info` arm, and carries the query
-/// through [`Bo::query_info`], mapping the `Err` to the C negative errno.
-///
 /// # Safety
 ///
-/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
-/// at `:996`. `info` must point to a valid [`BoInfo`] the call fills.
+/// `bo` must be NULL or a live BO handle. `info` must be NULL or aligned
+/// and exclusively writable for one [`BoInfo`] during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_query_info(bo: *const Bo, info: *mut BoInfo) -> c_int {
-    if bo.is_null() {
-        // The C returns -EINVAL for a NULL bo, winsys, zero handle or info
-        // (lg1xx_winsys.c:996-997).
+    if bo.is_null() || info.is_null() {
         return -Errno::INVAL.raw_os_error();
     }
-    // SAFETY: info is a valid out pointer per the contract, the C guards
-    // !info (lg1xx_winsys.c:996), the port relies on the contract.
-    let info_ref = unsafe { &mut *info };
-    // SAFETY: bo is non-NULL per the check above, the deref is valid and
-    // query_info fires the GEM_OP ioctl, the C lg1xx_bo_query_info
-    // (lg1xx_winsys.c:990).
-    match unsafe { (*bo).query_info(info_ref) } {
-        Ok(()) => 0,
+    let mut value = BoInfo::default();
+    // SAFETY: The non-NULL BO is live by contract.
+    match unsafe { (*bo).query_info(&mut value) } {
+        Ok(()) => {
+            // SAFETY: The non-NULL output is aligned and writable by contract.
+            unsafe { ptr::write(info, value) };
+            0
+        }
         // INFALLIBLE: query_info returns Err only from an Errno, the zero
         // handle (bo.rs:273) or the ioctl errno, so raw_os_error is always Some.
         Err(err) => -err.raw_os_error().unwrap_or(-1),
@@ -1137,34 +1087,23 @@ pub unsafe extern "C" fn lg1xx_rs_bo_query_info(bo: *const Bo, info: *mut BoInfo
 
 /// Read a buffer object's tiling flags over the C ABI.
 ///
-/// Mirrors the C `lg1xx_bo_get_tiling` (`lg1xx_winsys.c:1016`): the C guards
-/// `!bo || !bo->ws || !bo->handle || !tiling_info` and returns `-EINVAL`
-/// (`:1021` to `:1022`), fires the `GEM_METADATA` `GET_METADATA` ioctl (`:1024`
-/// to `:1027`) and returns `-errno` on failure (`:1029`) or writes the tiling
-/// and returns 0 (`:1031` to `:1032`). The port guards the NULL bo like the C,
-/// the owned `Arc<Device>` carrying the `!bo->ws` arm, [`Bo::get_tiling`]
-/// checking the zero handle and the `&mut` carrying the `!tiling_info` arm,
-/// and carries the read through [`Bo::get_tiling`].
-///
 /// # Safety
 ///
-/// `bo` must be NULL or a valid BO handle and not yet destroyed. The C guards
-/// at `:1021`. `tiling_info` must point to a valid `u64` the call fills.
+/// `bo` must be NULL or a live BO handle. `tiling_info` must be NULL or
+/// aligned and exclusively writable for one `u64` during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_get_tiling(bo: *const Bo, tiling_info: *mut u64) -> c_int {
-    if bo.is_null() {
-        // The C returns -EINVAL for a NULL bo, winsys, zero handle or
-        // tiling_info (lg1xx_winsys.c:1021-1022).
+    if bo.is_null() || tiling_info.is_null() {
         return -Errno::INVAL.raw_os_error();
     }
-    // SAFETY: tiling_info is a valid out pointer per the contract, the C
-    // guards !tiling_info (lg1xx_winsys.c:1021), the port relies on the
-    // contract.
-    let tiling_ref = unsafe { &mut *tiling_info };
-    // SAFETY: bo is non-NULL per the check above, the deref is valid and
-    // get_tiling fires the GEM_METADATA ioctl, the C lg1xx_bo_get_tiling
-    // (lg1xx_winsys.c:1016).
-    unsafe { (*bo).get_tiling(tiling_ref) }
+    let mut value = 0;
+    // SAFETY: The non-NULL BO is live by contract.
+    let result = unsafe { (*bo).get_tiling(&mut value) };
+    if result == 0 {
+        // SAFETY: The non-NULL output is aligned and writable by contract.
+        unsafe { ptr::write(tiling_info, value) };
+    }
+    result
 }
 
 /// Create a context over the C ABI.
@@ -1175,7 +1114,7 @@ pub unsafe extern "C" fn lg1xx_rs_bo_get_tiling(bo: *const Bo, tiling_info: *mut
 /// returns NULL, matching the C NULL return from the alloc failure (`:1100`),
 /// and the C `fprintf` diagnostic (`:1098`) is printed by [`Ctx::create`]
 /// through the log sink. The context handle is an [`Arc<Ctx>`], superseding the
-/// Unit 20 [`Box<Ctx>`] statement, because `Cs::create` (`cs.rs:105`) and
+/// Unit 20 [`Box<Ctx>`] statement, because `Cs::create` and
 /// `Submit::create` (`submit.rs:104`) take a `&Arc<Ctx>` and clone it, the C cs
 /// and submit borrow the ctx (`lg1xx_winsys.c:1712`, `:2027`), and the create
 /// hands the one reference to the handle with [`Arc::into_raw`].
@@ -1596,6 +1535,9 @@ pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj_fd(fence: *const Fence) -
 /// `dev` must be a valid device handle (crate doc) and `ctx` a valid handle
 /// returned by [`lg1xx_rs_ctx_create`] and not yet destroyed. The caller owns
 /// the returned handle and releases it with [`lg1xx_rs_cs_destroy`].
+/// From creation through destruction, serialize stream access to both context
+/// rings with all other users, including submits and the GPU.
+/// Serialize flushes with all submissions and BO list changes on this context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_cs_create(dev: *const Device, ctx: *const Ctx) -> *mut Cs {
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
@@ -1604,7 +1546,8 @@ pub unsafe extern "C" fn lg1xx_rs_cs_create(dev: *const Device, ctx: *const Ctx)
     // SAFETY: ctx is a valid context handle per the contract, arc_clone shares
     // the ctx Arc, the C derefs it at lg1xx_winsys.c:1767.
     let ctx_arc = unsafe { arc_clone(ctx.cast_mut()) };
-    match Cs::create(&dev_arc, &ctx_arc) {
+    // SAFETY: The caller serializes access to both rings for the stream's lifetime.
+    match unsafe { Cs::create(&dev_arc, &ctx_arc) } {
         Ok(cs) => Box::into_raw(Box::new(cs)),
         Err(_) => ptr::null_mut(),
     }
@@ -1815,34 +1758,25 @@ pub unsafe extern "C" fn lg1xx_rs_cs_read_fence(cs: *const Cs) -> u64 {
     unsafe { (*cs).read_fence() }
 }
 
-/// Clone a C array of BO handles into temporary [`Arc`] handles.
-///
-/// The C `bos` array holds `struct lg1xx_bo *const` pointers and the C
-/// `lg1xx_ctx_build_bo_list` reads the handles without refcounting
-/// (`lg1xx_winsys.c:1276`). The C skips a NULL entry (`if (bos[i])` at `:1277`),
-/// while the port `arc_clone`s every entry, so a NULL entry is UB on the port
-/// side, the contract requiring valid handles.
-/// The Rust submit methods take `&[Arc<Bo>]`, so the port clones each handle's
-/// Arc into a temporary vector, the refcount bump and release around the submit,
-/// the cost of the Rust interface. A zero `num_bos` yields an empty vector and
-/// the array is not read.
+/// Clone the live handles, skipping NULL slots as in `lg1xx_winsys.c:1277`.
 ///
 /// # Safety
 ///
-/// `bos` must be NULL or point to `num_bos` valid BO handles created by the
-/// matching [`Arc::into_raw`] and not yet released, all alive for the call.
+/// For a positive count, `bos` must be a readable array of `num_bos` pointers.
+/// Each element must be NULL or a live handle from [`Arc::into_raw`].
 unsafe fn clone_bo_array(bos: *const *mut Bo, num_bos: u32) -> Vec<Arc<Bo>> {
-    let mut out: Vec<Arc<Bo>> = Vec::new();
+    let mut out = Vec::new();
     let mut p = bos;
     for _ in 0..num_bos {
-        // SAFETY: p is in bounds for num_bos iterations and *p is a valid BO
-        // handle.
+        // SAFETY: The caller supplies num_bos readable pointer slots.
         let handle = unsafe { *p };
-        // SAFETY: handle is a valid BO handle per the deref above, arc_clone
-        // clones its Arc.
+        // SAFETY: The next slot is in the array or one past its end.
+        p = unsafe { p.add(1) };
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: Every non-NULL entry is a live BO handle by contract.
         out.push(unsafe { arc_clone(handle) });
-        // SAFETY: p advances within the array for the num_bos iterations.
-        unsafe { p = p.add(1) };
     }
     out
 }
@@ -1935,24 +1869,15 @@ pub unsafe extern "C" fn lg1xx_rs_submit_destroy(submit: *mut Submit) {
     unsafe { drop(Box::from_raw(submit)) };
 }
 
-/// Submit a pre-built index buffer on the GFX ring over the C ABI.
-///
-/// Mirrors the C `lg1xx_submit_gfx` (`lg1xx_winsys.c:2066`): the C calls the
-/// static `submit_ring` (`:2049`) with `LOONGGPU_HW_IP_GFX` and fence offset 0
-/// (`:2070` to `:2071`), and `submit_ring` guards `!submit || !submit->ctx`
-/// (`:2056`) return 0. The Rust [`Submit::gfx`] (`submit.rs:134`) collapses that
-/// guard on the owned container and the `Arc<Ctx>`, and the C `lg1xx_submit_gfx`
-/// function itself carries no in-function NULL-handle guard, so the port relies
-/// on the contract and a NULL submit is UB on the port side, the C `submit_ring`
-/// tolerating it. The port returns a `mut` handle, the
-/// mutator convention, [`Submit::gfx`] being `&mut self`.
+/// Submit an indirect buffer on the GFX ring. A NULL submit returns zero
+/// as in `lg1xx_winsys.c:2056`.
 ///
 /// # Safety
 ///
-/// `submit` must be a valid submit handle returned by [`lg1xx_rs_submit_create`]
-/// and not yet destroyed. `ib` must point to `num_dw` dwords and `bos` to
-/// `num_bos` BO handles, all valid for the call. The caller owns the returned
-/// seq.
+/// For a live submit, give the call exclusive access to the handle. If the BO
+/// count is positive, supply a readable array of that many pointers in `bos`.
+/// Each entry must be NULL or a live BO handle. Follow [`Submit::gfx`]'s IB and ring
+/// access requirements. A nonempty NULL IB or an oversized IB returns zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_submit_gfx(
     submit: *mut Submit,
@@ -1961,32 +1886,23 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx(
     bos: *const *mut Bo,
     num_bos: u32,
 ) -> u64 {
-    // SAFETY: submit is a valid handle per the contract, the deref is valid and
-    // gfx submits the IB on the GFX ring, the C lg1xx_submit_gfx
-    // (lg1xx_winsys.c:2066). The bos array is cloned into temporary Arc<Bo>
-    // handles, the C reads the handles without refcounting
-    // (lg1xx_winsys.c:1276), the temporary clone is the cost of the Rust
-    // &[Arc<Bo>] interface.
+    if submit.is_null() {
+        return 0;
+    }
+    // SAFETY: The caller supplies the array of live or NULL handles.
     let bos_vec = unsafe { clone_bo_array(bos, num_bos) };
-    // SAFETY: submit is non-NULL per the contract, the deref is valid.
-    unsafe { (*submit).gfx(ib, num_dw, &bos_vec) }
+    // SAFETY: The caller provides exclusive access to the live submit handle.
+    let submit = unsafe { &mut *submit };
+    // SAFETY: The caller guarantees readable IB data and serialized ring access.
+    unsafe { submit.gfx(ib, num_dw, &bos_vec) }
 }
 
-/// Submit a pre-built index buffer on the GFX ring with sync chunks over the C
-/// ABI.
-///
-/// Mirrors the C `lg1xx_submit_gfx_sync` (`lg1xx_winsys.c:2075`): the C calls
-/// the static `submit_ring` (`:2049`) with `LOONGGPU_HW_IP_GFX`, fence offset 0
-/// and the caller `sync` (`:2080` to `:2081`). The `sync` may be NULL, the
-/// `Option` carries it. The sync struct is the C-ABI [`SubmitSyncC`] mirror,
-/// converted into the Rust [`SubmitSync`] slices for the call. The C function
-/// carries no in-function NULL-handle guard, so the port relies on the contract
-/// and a NULL submit is UB on the port side, the C `submit_ring` tolerating it.
+/// Submit an indirect buffer on the GFX ring with optional sync chunks.
 ///
 /// # Safety
 ///
-/// `submit` must be a valid submit handle. `ib` must point to `num_dw` dwords and
-/// `bos` to `num_bos` BO handles. `sync` must be NULL or point to a valid
+/// Follow [`lg1xx_rs_submit_gfx`]'s requirements for the handle, IB, BOs and
+/// ring access. `sync` must be NULL or point to a valid
 /// [`SubmitSyncC`] whose arrays are alive for the call, the C ioctl copies them
 /// synchronously (`lg1xx_winsys.h:390`).
 #[unsafe(no_mangle)]
@@ -1998,8 +1914,10 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx_sync(
     num_bos: u32,
     sync: *const SubmitSyncC,
 ) -> u64 {
-    // SAFETY: bos is NULL or points to num_bos valid BO handles per the contract,
-    // clone_bo_array clones each Arc into a temporary vector.
+    if submit.is_null() {
+        return 0;
+    }
+    // SAFETY: The caller supplies the array of live or NULL handles.
     let bos_vec = unsafe { clone_bo_array(bos, num_bos) };
     let sync_ref = if sync.is_null() {
         None
@@ -2021,26 +1939,18 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx_sync(
             syncobj_out,
         })
     };
-    // SAFETY: submit is a valid handle per the contract, the deref is valid and
-    // gfx_sync submits the IB on the GFX ring with the sync chunks, the C
-    // lg1xx_submit_gfx_sync (lg1xx_winsys.c:2075).
-    unsafe { (*submit).gfx_sync(ib, num_dw, &bos_vec, sync_ref.as_ref()) }
+    // SAFETY: The caller provides exclusive access to the live submit handle.
+    let submit = unsafe { &mut *submit };
+    // SAFETY: The caller guarantees readable IB data and serialized ring access.
+    unsafe { submit.gfx_sync(ib, num_dw, &bos_vec, sync_ref.as_ref()) }
 }
 
-/// Submit a pre-built index buffer on the XDMA ring over the C ABI.
-///
-/// Mirrors the C `lg1xx_submit_xdma` (`lg1xx_winsys.c:2085`): the C calls the
-/// static `submit_ring` (`:2049`) with `LOONGGPU_HW_IP_DMA` and fence offset 16
-/// (`:2089` to `:2090`). The Rust [`Submit::xdma`] (`submit.rs:156`) does the
-/// same. The C function carries no in-function NULL-handle guard, so the port
-/// relies on the contract and a NULL submit is UB on the port side, the C
-/// `submit_ring` tolerating it.
+/// Submit an indirect buffer on the DMA ring.
 ///
 /// # Safety
 ///
-/// `submit` must be a valid submit handle returned by [`lg1xx_rs_submit_create`]
-/// and not yet destroyed. `ib` must point to `num_dw` dwords and `bos` to
-/// `num_bos` BO handles, all valid for the call.
+/// Follow [`lg1xx_rs_submit_gfx`]'s requirements for the handle, IB, BOs and
+/// ring access, applied to the DMA ring.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_submit_xdma(
     submit: *mut Submit,
@@ -2049,13 +1959,15 @@ pub unsafe extern "C" fn lg1xx_rs_submit_xdma(
     bos: *const *mut Bo,
     num_bos: u32,
 ) -> u64 {
-    // SAFETY: bos is NULL or points to num_bos valid BO handles per the contract,
-    // clone_bo_array clones each Arc into a temporary vector.
+    if submit.is_null() {
+        return 0;
+    }
+    // SAFETY: The caller supplies the array of live or NULL handles.
     let bos_vec = unsafe { clone_bo_array(bos, num_bos) };
-    // SAFETY: submit is a valid handle per the contract, the deref is valid and
-    // xdma submits the IB on the XDMA ring, the C lg1xx_submit_xdma
-    // (lg1xx_winsys.c:2085).
-    unsafe { (*submit).xdma(ib, num_dw, &bos_vec) }
+    // SAFETY: The caller provides exclusive access to the live submit handle.
+    let submit = unsafe { &mut *submit };
+    // SAFETY: The caller guarantees readable IB data and serialized ring access.
+    unsafe { submit.xdma(ib, num_dw, &bos_vec) }
 }
 
 /// Read a submit's fence value over the C ABI.
@@ -2063,7 +1975,7 @@ pub unsafe extern "C" fn lg1xx_rs_submit_xdma(
 /// Mirrors the C `lg1xx_submit_read_fence` (`lg1xx_winsys.c:2094`). A NULL
 /// handle, ctx or fence BO returns 0, the C `!submit || !submit->ctx ||
 /// !submit->ctx->fence_bo` guard (`:2098`), the latter two collapsing on the
-/// owned `Arc` fields. Otherwise [`Submit::read_fence`] (`submit.rs:175`) maps
+/// owned `Arc` fields. Otherwise [`Submit::read_fence`] maps
 /// the context fence BO and reads a u32 at the ring offset after a full barrier,
 /// the C `__sync_synchronize` (`:2105`) and `p[...]` (`:2106`), returning 0 on
 /// the map failure (`:2102`). The port returns a `const` handle, the read-only
@@ -2653,6 +2565,23 @@ mod tests {
         // GEM handle without an ioctl, returning a BO handle.
         let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
         assert!(!bo.is_null(), "the from-handle wrap succeeds");
+        // SAFETY: dev is live and the new BO owns its reference.
+        let second = unsafe { lg1xx_rs_bo_from_handle(dev, 0x5678) };
+        assert!(!second.is_null());
+        let slots = [
+            ptr::null_mut(),
+            bo,
+            ptr::null_mut(),
+            second,
+            ptr::null_mut(),
+        ];
+        // SAFETY: All five slots are readable and both BO handles are live.
+        let cloned = unsafe { clone_bo_array(slots.as_ptr(), 5) };
+        let handles: Vec<_> = cloned.iter().map(|entry| entry.handle()).collect();
+        assert_eq!(handles, [0x1234, 0x5678]);
+        drop(cloned);
+        // SAFETY: The second handle is live and no longer needed.
+        unsafe { lg1xx_rs_bo_destroy(second) };
         // SAFETY: bo is the non-NULL handle the wrap returned.
         let handle = unsafe { lg1xx_rs_bo_handle(bo) };
         assert_eq!(handle, 0x1234, "the handle accessor reads the GEM handle");
@@ -2927,15 +2856,42 @@ mod tests {
         // /dev/null fails, so the export returns -1 like the C.
         let exported = unsafe { lg1xx_rs_bo_export_fd(bo) };
         assert_eq!(exported, -1, "the export over /dev/null returns -1");
-        let mut info = BoInfo::default();
-        // SAFETY: bo is the non-NULL handle, the GEM_OP ioctl over /dev/null
-        // fails, so the query returns -errno like the C.
+        let invalid = -Errno::INVAL.raw_os_error();
+        let rejected = -Errno::NOTTY.raw_os_error();
+        let data = [0x1234_5678_u32; 65];
+        for (size, source, expected) in [
+            (0, ptr::null(), rejected),
+            (1, ptr::null(), invalid),
+            (5, data.as_ptr(), rejected),
+            (256, data.as_ptr(), rejected),
+            (257, data.as_ptr(), invalid),
+        ] {
+            // SAFETY: bo is live and source is NULL or covers all requested bytes.
+            let rc = unsafe { lg1xx_rs_bo_set_metadata_full(bo, 0, 0, size, source) };
+            assert_eq!(rc, expected, "metadata size {size}");
+        }
+        // SAFETY: bo is live and NULL output is accepted.
+        let query_null = unsafe { lg1xx_rs_bo_query_info(bo, ptr::null_mut()) };
+        assert_eq!(query_null, invalid);
+        // SAFETY: bo is live and NULL output is accepted.
+        let tiling_null = unsafe { lg1xx_rs_bo_get_tiling(bo, ptr::null_mut()) };
+        assert_eq!(tiling_null, invalid);
+        let mut tiling = 42;
+        // SAFETY: bo is live and tiling is a writable local.
+        let tiling_rc = unsafe { lg1xx_rs_bo_get_tiling(bo, &raw mut tiling) };
+        assert_eq!(tiling_rc, rejected);
+        assert_eq!(tiling, 42);
+        let mut info = BoInfo {
+            size: 1,
+            alignment: 2,
+            domains: 3,
+            flags: 4,
+        };
+        // SAFETY: bo is live and info is a writable local.
         let info_rc = unsafe { lg1xx_rs_bo_query_info(bo, &raw mut info) };
-        assert_eq!(
-            info_rc,
-            -Errno::NOTTY.raw_os_error(),
-            "the query over /dev/null returns -errno"
-        );
+        assert_eq!(info_rc, rejected);
+        let fields = [info.size, info.alignment, info.domains, info.flags];
+        assert_eq!(fields, [1, 2, 3, 4]);
         // SAFETY: bo is the non-NULL handle over the BO, release it.
         unsafe { lg1xx_rs_bo_destroy(bo) };
         // SAFETY: dev is the non-NULL handle the create returned, release it.
@@ -3241,29 +3197,20 @@ mod tests {
         assert_eq!(unsafe { lg1xx_rs_cs_read_fence(ptr::null()) }, 0);
     }
 
-    /// A NULL submit handle makes the three submit functions with a C in-function
-    /// NULL guard return their C NULL-arm value: the destroy is a no-op and the
-    /// read-fence and last-seq return 0. The `!submit` guard fires the NULL arm
-    /// in the read-fence and last-seq, `!submit || !submit->ctx ||
-    /// !submit->ctx->fence_bo` at `lg1xx_submit_read_fence` (`lg1xx_winsys.c:2098`)
-    /// and `submit ? submit->last_seq : 0` at `lg1xx_submit_last_seq` (`:2112`).
-    /// The destroy has no C in-function guard, the C `FREE(submit)` (`:2045`)
-    /// is `os_free` (`util/u_memory.h:50`), the stdc `os_free` being `free`
-    /// (`util/os_memory_stdc.h:43`), and `free(NULL)` is a no-op, so the port
-    /// guards NULL to keep the null arm a no-op too, because the Rust `Submit`
-    /// holds an `Arc<Ctx>` and `Box::from_raw(NULL)` drop would null-dereference
-    /// the Arc. The create, the gfx, the gfx-sync and the xdma carry no C NULL
-    /// guard, the port derefs the ctx for the create and the submit for the three
-    /// ring submits, the create needs a live ctx and the live submit operations
-    /// need a `Ctx`, which no `/dev/null` device can build
-    /// through the capi, so they join the section 6.4 parity harness as a watch
-    /// item.
-    ///
-    /// Negative control: dropping the `is_null()` guard in the destroy reclaims a
-    /// null Box and null-dereferences the Arc and fails, dropping it in the
-    /// read-fence or the last-seq derefs NULL and fails.
     #[test]
     fn null_submit_guards_match_the_c() {
+        let handle = ptr::null_mut();
+        // SAFETY: A NULL submit returns before accessing the IB or BOs.
+        let gfx = unsafe { lg1xx_rs_submit_gfx(handle, ptr::null(), 0, ptr::null(), 0) };
+        assert_eq!(gfx, 0);
+        // SAFETY: A NULL submit returns before accessing any arrays or sync data.
+        let sync = unsafe {
+            lg1xx_rs_submit_gfx_sync(handle, ptr::null(), 0, ptr::null(), 0, ptr::null())
+        };
+        assert_eq!(sync, 0);
+        // SAFETY: A NULL submit returns before accessing the IB or BOs.
+        let dma = unsafe { lg1xx_rs_submit_xdma(handle, ptr::null(), 0, ptr::null(), 0) };
+        assert_eq!(dma, 0);
         // SAFETY: NULL is a valid submit handle argument, the destroy is a no-op.
         unsafe { lg1xx_rs_submit_destroy(ptr::null_mut()) };
         // SAFETY: NULL is a valid submit handle argument, the read-fence returns

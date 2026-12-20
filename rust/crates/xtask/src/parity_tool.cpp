@@ -91,21 +91,21 @@ static int write_blob(const struct nir_shader *nir, const char *path)
       free(buf);
       return -1;
    }
-   if (size != 0 && fwrite(buf, 1, size, fp) != size) {
-      fclose(fp);
-      free(buf);
-      return -1;
-   }
-   fclose(fp);
+   bool written = size != 0 && fwrite(buf, 1, size, fp) == size;
+   int closed = fclose(fp);
    free(buf);
-   return 0;
+   return written && closed == 0 ? 0 : -1;
 }
 
 static int run_capture(const char *outdir)
 {
    for (const Fixture &fx : FIXTURES) {
       char path[512];
-      snprintf(path, sizeof(path), "%s/%s.nirbin", outdir, fx.name);
+      int len = snprintf(path, sizeof(path), "%s/%s.nirbin", outdir, fx.name);
+      if (len < 0 || static_cast<size_t>(len) >= sizeof(path)) {
+         fprintf(stderr, "capture: cannot format path for %s in %s\n", fx.name, outdir);
+         return 1;
+      }
       struct nir_shader *nir = make_trivial_shader(fx.stage);
       if (write_blob(nir, path) != 0) {
          fprintf(stderr, "capture: cannot write %s\n", path);

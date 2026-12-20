@@ -113,7 +113,11 @@ impl Submit {
     /// C guards `!submit || !submit->ctx` (`:2056`), the owned container and the
     /// `Arc<Ctx>` carry that guard, so it collapses. The C passes `ib_flags = 0`
     /// (`:2060`), the port does.
-    fn submit_ring(
+    ///
+    /// # Safety
+    ///
+    /// Follow [`Self::gfx`]'s IB and ring access requirements for the selected ring.
+    unsafe fn submit_ring(
         &mut self,
         ip_type: u32,
         fence_offset: u32,
@@ -122,7 +126,9 @@ impl Submit {
         bos: &[Arc<Bo>],
         sync: Option<&SubmitSync<'_>>,
     ) -> u64 {
-        let seq = submit_core(&self.ctx, ip_type, fence_offset, ib, num_dw, bos, 0, sync);
+        // SAFETY: The caller guarantees readable IB data and serialized ring access.
+        let seq =
+            unsafe { submit_core(&self.ctx, ip_type, fence_offset, ib, num_dw, bos, 0, sync) };
         self.last_seq = seq;
         seq
     }
@@ -131,30 +137,53 @@ impl Submit {
     /// pre-built IB on the GFX ring, fence chunk offset 0, no sync chunks. The C
     /// calls `submit_ring` with `LOONGGPU_HW_IP_GFX` and fence offset 0 (`:2070`
     /// to `:2071`).
-    pub fn gfx(&mut self, ib: *const u32, num_dw: u32, bos: &[Arc<Bo>]) -> u64 {
-        self.submit_ring(GSGPU_HW_IP_GFX, 0, ib, num_dw, bos, None)
+    ///
+    /// A nonempty NULL IB or an IB larger than the ring returns zero.
+    ///
+    /// # Safety
+    ///
+    /// For a nonempty IB that fits, a non-null `ib` must be readable for
+    /// `num_dw` dwords during the call. Serialize access to the selected
+    /// ring with all other users, including command streams and the GPU.
+    /// Both rings share the context's BO list. Serialize submissions, flushes
+    /// and BO list changes on that context until each call returns.
+    /// Wait for GPU completion before reusing a ring. The GPU may fetch its
+    /// IB after the ioctl returns (`lg1xx_winsys.c:1992-1996`).
+    pub unsafe fn gfx(&mut self, ib: *const u32, num_dw: u32, bos: &[Arc<Bo>]) -> u64 {
+        // SAFETY: The caller guarantees readable IB data and serialized ring access.
+        unsafe { self.submit_ring(GSGPU_HW_IP_GFX, 0, ib, num_dw, bos, None) }
     }
 
     /// Mirror of the C `lg1xx_submit_gfx_sync` (`lg1xx_winsys.c:2074`): submit a
     /// pre-built IB on the GFX ring with optional syncobj chunks. The C calls
     /// `submit_ring` with `LOONGGPU_HW_IP_GFX`, fence offset 0 and the caller
     /// `sync` (`:2080` to `:2081`). `sync` may be NULL, the `Option` carries it.
-    pub fn gfx_sync(
+    ///
+    /// # Safety
+    ///
+    /// Follow [`Self::gfx`]'s IB and ring access requirements for the selected ring.
+    pub unsafe fn gfx_sync(
         &mut self,
         ib: *const u32,
         num_dw: u32,
         bos: &[Arc<Bo>],
         sync: Option<&SubmitSync<'_>>,
     ) -> u64 {
-        self.submit_ring(GSGPU_HW_IP_GFX, 0, ib, num_dw, bos, sync)
+        // SAFETY: The caller guarantees readable IB data and serialized ring access.
+        unsafe { self.submit_ring(GSGPU_HW_IP_GFX, 0, ib, num_dw, bos, sync) }
     }
 
     /// Mirror of the C `lg1xx_submit_xdma` (`lg1xx_winsys.c:2084`): submit a
     /// pre-built IB on the XDMA (DMA) ring, fence chunk offset 16. The C calls
     /// `submit_ring` with `LOONGGPU_HW_IP_DMA` and fence offset 16 (`:2089` to
     /// `:2090`).
-    pub fn xdma(&mut self, ib: *const u32, num_dw: u32, bos: &[Arc<Bo>]) -> u64 {
-        self.submit_ring(GSGPU_HW_IP_DMA, 16, ib, num_dw, bos, None)
+    ///
+    /// # Safety
+    ///
+    /// Follow [`Self::gfx`]'s IB and ring access requirements for the selected ring.
+    pub unsafe fn xdma(&mut self, ib: *const u32, num_dw: u32, bos: &[Arc<Bo>]) -> u64 {
+        // SAFETY: The caller guarantees readable IB data and serialized ring access.
+        unsafe { self.submit_ring(GSGPU_HW_IP_DMA, 16, ib, num_dw, bos, None) }
     }
 
     /// Mirror of the C `lg1xx_submit_read_fence` (`lg1xx_winsys.c:2093`): read
@@ -228,6 +257,10 @@ impl Submit {
 /// it records the triple on the device (`:1986` to `:1990`) and returns the
 /// handle (`:1999`). The C `fprintf` (`:1979`) prints through the log sink on
 /// the failure branch.
+///
+/// # Safety
+///
+/// Follow [`Submit::gfx`]'s IB and ring access requirements for the selected ring.
 #[expect(
     clippy::too_many_arguments,
     reason = "the C signature carries nine parameters at lg1xx_winsys.c:1879 to :1883, the port folds num_bos into the bos slice"
@@ -240,7 +273,7 @@ impl Submit {
     clippy::too_many_lines,
     reason = "the C submit_core (lg1xx_winsys.c:1879) is long by faithfulness, building the bo-list, the IB and FENCE chunks and the syncobj chunks and firing the CS ioctl, and the port mirrors each step"
 )]
-pub(crate) fn submit_core(
+pub(crate) unsafe fn submit_core(
     ctx: &Ctx,
     ip_type: u32,
     fence_offset: u32,
@@ -250,6 +283,10 @@ pub(crate) fn submit_core(
     ib_flags: u32,
     sync: Option<&SubmitSync<'_>>,
 ) -> u64 {
+    if (num_dw != 0 && ib.is_null()) || u64::from(num_dw) * 4 > crate::ctx::RING_SIZE {
+        return 0;
+    }
+
     let device = ctx.winsys();
     let info = device.device_info();
 
@@ -287,14 +324,10 @@ pub(crate) fn submit_core(
         unsafe { ring.write(IB_NOP) };
         num_dw = 1;
     } else if ib.cast::<u8>() != ring_map.cast_const() {
-        // INFALLIBLE: num_dw is bounded by the IB page, 4096 dwords
-        // (LG1XX_IB_SIZE / 4, lg1xx_winsys.c:1705, :1800), the crate IB_DWORDS
-        // owner in cs.rs, so num_dw * 4 is below usize::MAX on every target.
+        // INFALLIBLE: The byte count fits RING_SIZE, which fits usize on both targets.
         let count = num_dw as usize * 4;
-        // SAFETY: ib points to the caller's IB of num_dw u32 slots and ring_map to
-        // the ring BO's cached CPU mapping of at least RING_SIZE bytes, distinct
-        // regions, so copying num_dw * 4 bytes from ib to ring_map is in range on
-        // both sides, matching the C memmove at lg1xx_winsys.c:1923.
+        // SAFETY: The caller supplies count readable bytes and serializes ring
+        // access. The size check bounds the write and copy permits overlap.
         unsafe { core::ptr::copy(ib.cast::<u8>(), ring_map, count) };
     }
     // The C aligns the IB byte count at lg1xx_winsys.c:1925 to :1926, wrapping
@@ -504,7 +537,9 @@ mod tests {
         ctx.set_ring_vas_for_test(0x1000, 0x2000);
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
         write_word(ctx.ring_gfx_bo(), 0, RING_SENTINEL);
-        let seq = submit_core(&ctx, GSGPU_HW_IP_GFX, 0, core::ptr::null(), 0, &[], 0, None);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq =
+            unsafe { submit_core(&ctx, GSGPU_HW_IP_GFX, 0, core::ptr::null(), 0, &[], 0, None) };
         assert_eq!(seq, 0);
         assert_eq!(read_word(ctx.ring_gfx_bo(), 0), IB_NOP);
     }
@@ -522,10 +557,48 @@ mod tests {
         ctx.set_ring_vas_for_test(0x1000, 0x2000);
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
         let ib = [0xDEAD_BEEFu32, 0x1234_5678u32];
-        let seq = submit_core(&ctx, GSGPU_HW_IP_GFX, 0, ib.as_ptr(), 2, &[], 0, None);
+        // SAFETY: Only this test uses the ring and the IB holds two dwords.
+        let seq = unsafe { submit_core(&ctx, GSGPU_HW_IP_GFX, 0, ib.as_ptr(), 2, &[], 0, None) };
         assert_eq!(seq, 0);
         assert_eq!(read_word(ctx.ring_gfx_bo(), 0), 0xDEAD_BEEF);
         assert_eq!(read_word(ctx.ring_gfx_bo(), 1), 0x1234_5678);
+    }
+
+    #[test]
+    fn submit_checks_ring_capacity_and_null_ib() {
+        let device = Arc::new(null_device());
+        let mut ctx = Ctx::null(&device, 7);
+        ctx.set_ring_vas_for_test(0x1000, 0x2000);
+        let ctx = Arc::new(ctx);
+        let ring = ctx.ring_gfx_bo();
+        ring.cache_map_for_test(ring_len() + size_of::<u32>());
+        let words = ring_len() / size_of::<u32>();
+        let count = u32::try_from(words).expect("ring dword count");
+        let mut ib = vec![1u32; words + 1];
+        ib[words - 1] = 2;
+        write_word(ring, words, RING_SENTINEL);
+        let mut submit = Submit::create(&ctx);
+        // SAFETY: The test owns the ring and ib has more than count dwords.
+        let seq = unsafe { submit.gfx(ib.as_ptr(), count, &[]) };
+        assert_eq!(seq, 0);
+        assert_eq!(read_word(ring, words - 1), 2);
+        assert_eq!(read_word(ring, words), RING_SENTINEL);
+
+        write_word(ring, 0, RING_SENTINEL);
+        submit.last_seq = 7;
+        // SAFETY: The test owns the ring and ib holds count + 1 dwords.
+        let seq = unsafe { submit.gfx(ib.as_ptr(), count + 1, &[]) };
+        assert_eq!(seq, 0);
+        assert_eq!(submit.last_seq(), 0);
+        assert_eq!(read_word(ring, 0), RING_SENTINEL);
+        assert_eq!(read_word(ring, words), RING_SENTINEL);
+
+        submit.last_seq = 7;
+        // SAFETY: The test owns the ring and a null IB is rejected before use.
+        let seq = unsafe { submit.gfx(core::ptr::null(), 1, &[]) };
+        assert_eq!(seq, 0);
+        assert_eq!(submit.last_seq(), 0);
+        assert_eq!(read_word(ring, 0), RING_SENTINEL);
     }
 
     /// A zero ring VA returns 0 before the IB write, the C `!ring_va` guard at
@@ -540,7 +613,9 @@ mod tests {
         let ctx = Ctx::null(&device, 7);
         ctx.ring_gfx_bo().cache_map_for_test(ring_len());
         write_word(ctx.ring_gfx_bo(), 0, RING_SENTINEL);
-        let seq = submit_core(&ctx, GSGPU_HW_IP_GFX, 0, core::ptr::null(), 0, &[], 0, None);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq =
+            unsafe { submit_core(&ctx, GSGPU_HW_IP_GFX, 0, core::ptr::null(), 0, &[], 0, None) };
         assert_eq!(seq, 0);
         assert_eq!(read_word(ctx.ring_gfx_bo(), 0), RING_SENTINEL);
     }
@@ -557,7 +632,9 @@ mod tests {
         let device = Arc::new(null_device());
         let mut ctx = Ctx::null(&device, 7);
         ctx.set_ring_vas_for_test(0x1000, 0x2000);
-        let seq = submit_core(&ctx, GSGPU_HW_IP_GFX, 0, core::ptr::null(), 0, &[], 0, None);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq =
+            unsafe { submit_core(&ctx, GSGPU_HW_IP_GFX, 0, core::ptr::null(), 0, &[], 0, None) };
         assert_eq!(seq, 0);
     }
 
@@ -576,16 +653,19 @@ mod tests {
         ctx.ring_dma_bo().cache_map_for_test(ring_len());
         write_word(ctx.ring_gfx_bo(), 0, RING_SENTINEL);
         write_word(ctx.ring_dma_bo(), 0, RING_SENTINEL);
-        let seq = submit_core(
-            &ctx,
-            GSGPU_HW_IP_DMA,
-            16,
-            core::ptr::null(),
-            0,
-            &[],
-            0,
-            None,
-        );
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq = unsafe {
+            submit_core(
+                &ctx,
+                GSGPU_HW_IP_DMA,
+                16,
+                core::ptr::null(),
+                0,
+                &[],
+                0,
+                None,
+            )
+        };
         assert_eq!(seq, 0);
         assert_eq!(read_word(ctx.ring_dma_bo(), 0), IB_NOP);
         assert_eq!(read_word(ctx.ring_gfx_bo(), 0), RING_SENTINEL);
@@ -635,15 +715,23 @@ mod tests {
         let ctx = Arc::new(Ctx::null(&device, 7));
         let mut submit = Submit::create(&ctx);
         assert_eq!(submit.last_seq(), 0);
-        assert_eq!(submit.gfx(core::ptr::null(), 0, &[]), 0);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq = unsafe { submit.gfx(core::ptr::null(), 0, &[]) };
+        assert_eq!(seq, 0);
         assert_eq!(submit.last_seq(), 0);
-        assert_eq!(submit.xdma(core::ptr::null(), 0, &[]), 0);
-        assert_eq!(submit.gfx_sync(core::ptr::null(), 0, &[], None), 0);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq = unsafe { submit.xdma(core::ptr::null(), 0, &[]) };
+        assert_eq!(seq, 0);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq = unsafe { submit.gfx_sync(core::ptr::null(), 0, &[], None) };
+        assert_eq!(seq, 0);
         let sync = SubmitSync {
             syncobj_in: &[1u32],
             syncobj_out: &[2u32],
         };
-        assert_eq!(submit.gfx_sync(core::ptr::null(), 0, &[], Some(&sync)), 0);
+        // SAFETY: Only this test uses the ring and the IB is empty.
+        let seq = unsafe { submit.gfx_sync(core::ptr::null(), 0, &[], Some(&sync)) };
+        assert_eq!(seq, 0);
         assert_eq!(submit.last_seq(), 0);
     }
 }

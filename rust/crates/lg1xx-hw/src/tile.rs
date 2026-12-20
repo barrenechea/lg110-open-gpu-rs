@@ -450,10 +450,7 @@ mod tests {
     #[test]
     fn detile_rgba8_forwards_with_the_derived_pitch() {
         let mut src = [0u8; 512];
-        for (i, byte) in src.iter_mut().enumerate() {
-            // INFALLIBLE: i % 256 is at most 255, so it fits a u8.
-            *byte = u8::try_from(i % 256).unwrap_or(0);
-        }
+        src[256..].fill(0xa5);
         let tile = TileGates {
             unify: TileUnify::Readback,
             ..TileGates::default()
@@ -470,6 +467,7 @@ mod tests {
         ));
         assert!(detile_rgba8_pitch(&src, 4, 8, 16, &mut explicit, tile));
         assert_eq!(derived, explicit);
+        assert_eq!(derived[64..], [0xa5; 64]);
         let mut other = [0u8; 128];
         assert!(detile_rgba8_pitch(&src, 4, 8, 8, &mut other, tile));
         assert_ne!(derived, other);

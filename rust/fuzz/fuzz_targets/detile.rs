@@ -14,6 +14,9 @@
 
 #![no_main]
 
+#[path = "../../test-support/detile.rs"]
+mod pattern;
+
 use arbitrary::Arbitrary;
 use lg1xx_hw::pitch::{SrdPitchGates, image_srd_pitch};
 use lg1xx_hw::tile::{TileGates, TileUnify, detile_rgba8, detile_rgba8_pitch};
@@ -71,19 +74,6 @@ impl DetileInput {
     }
 }
 
-/// The src buffer filled with a fixed deterministic pattern, so the dst bytes are
-/// reproducible across fuzz runs.
-fn fill_src(len: usize) -> Vec<u8> {
-    let mut src = vec![0u8; len];
-    for (i, byte) in src.iter_mut().enumerate() {
-        // INFALLIBLE: the index is below the length, which is below u32::MAX, so
-        // it fits a u32 and the truncated value fits a u8.
-        let idx = u32::try_from(i).unwrap_or(u32::MAX);
-        *byte = u8::try_from(idx.wrapping_mul(131).wrapping_add(57) & 0xff).unwrap_or(0);
-    }
-    src
-}
-
 fuzz_target!(|data: &[u8]| {
     let Ok(input) = DetileInput::arbitrary(&mut arbitrary::Unstructured::new(data)) else {
         return;
@@ -93,7 +83,7 @@ fuzz_target!(|data: &[u8]| {
     let w = input.w & 0x7f;
     let h = input.h & 0x7f;
     let pitch_el = input.pitch_el & 0x7f;
-    let src = fill_src(SRC_LEN);
+    let src = pattern::fill_src(SRC_LEN);
     let tile = input.tile();
 
     let dst_len = usize::try_from(w)

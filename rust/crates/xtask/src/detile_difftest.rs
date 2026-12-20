@@ -15,9 +15,7 @@
 //! `cc` next to `lg1xx_state_map.c`, runs it, and compares its return value and
 //! dst bytes with the Rust functions called in-process for the same cases.
 //!
-//! The src buffer is filled by one formula on both sides, `src[i] = i * 131 + 57`
-//! truncated to a byte, so the C and the Rust read identical input bytes. The dst
-//! buffer is `w * h * 4` bytes, zeroed on both sides, and the harness compares it
+//! The dst buffer is `w * h * 4` bytes, zeroed on both sides. The harness compares it
 //! byte for byte together with the return value. A case whose src is too short or
 //! whose width or height is invalid returns false on both sides and leaves the dst
 //! untouched, which the comparison also checks.
@@ -42,6 +40,10 @@
 //! each case emits its return value followed by the dst bytes and the comparison is
 //! a return value plus a byte buffer, not a single scalar.
 
+#[path = "../../../test-support/detile.rs"]
+mod pattern;
+
+use pattern::fill_src;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
@@ -79,10 +81,11 @@ const PREAMBLE: &str = r#"/* setenv is POSIX and -std=c11 hides it on glibc with
 #include <string.h>
 #include "lg1xx_state_map.h"
 
-/* The deterministic src fill, the same formula the Rust side uses, so both read
- * identical input bytes. */
 static void fill_src(uint8_t *src, unsigned len) {
-    for (unsigned i = 0; i < len; i++) src[i] = (uint8_t)(i * 131u + 57u);
+    for (unsigned i = 0; i < len; i++) {
+        uint32_t word = 0x12345678u + (i / 4u) * 0x9e3779b1u;
+        src[i] = (uint8_t)(word >> (8u * (i % 4u)));
+    }
 }
 
 /* Stubs for the seven external lg1xx functions lg1xx_state_map.c references.
@@ -246,20 +249,6 @@ impl Case {
              free(src); free(dst); }}\n"
         )
     }
-}
-
-/// The deterministic src fill, the same formula as the C `fill_src`, so both sides
-/// read identical input bytes. Each byte is `i * 131 + 57` truncated to a byte.
-fn fill_src(len: usize) -> Vec<u8> {
-    let mut src = vec![0u8; len];
-    for (i, byte) in src.iter_mut().enumerate() {
-        // INFALLIBLE: the harness bounds len below 2^32, so the index fits a u32,
-        // and the masked value always fits a u8.
-        let idx = u32::try_from(i).unwrap_or(u32::MAX);
-        let value = idx.wrapping_mul(131).wrapping_add(57) & 0xff;
-        *byte = u8::try_from(value).unwrap_or(0);
-    }
-    src
 }
 
 /// A `setenv` statement driving one environment gate from the same value the Rust
@@ -855,14 +844,11 @@ mod tests {
     }
 
     #[test]
-    fn fill_src_matches_the_c_formula() {
-        // The C fills src[i] = (uint8_t)(i * 131 + 57). This pins the Rust copy
-        // against the known values, so a Rust-side change fails here, and a C-side
-        // change fails the harness at ci runtime when the two outputs are
-        // compared. 0*131+57 = 57, 1*131+57 = 188, 2*131+57 = 319 truncates to 63.
-        let src = fill_src(8);
-        assert_eq!(src[0], 57u8);
-        assert_eq!(src[1], 188u8);
-        assert_eq!(src[2], 63u8);
+    fn source_pixels_distinguish_bands() {
+        let src = fill_src(516);
+        assert_ne!(src[..4], src[256..260]);
+        assert_ne!(src[..4], src[512..]);
+        assert_ne!(src[256..260], src[512..]);
+        assert_eq!(fill_src(515), src[..515]);
     }
 }

@@ -20,7 +20,7 @@
 //! use a single Rust opcode value. A separate gate must pin the discriminants to the C
 //! header constants (`RUST_PORT.md` section 6.2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
@@ -2434,6 +2434,7 @@ struct Comparison {
     mismatches: Vec<usize>,
     /// Family name to its (passed, total) case count.
     per_family: BTreeMap<&'static str, (usize, usize)>,
+    encoded: BTreeSet<&'static str>,
 }
 
 /// Compares the Rust and C results case by case and reports per-family parity.
@@ -2448,12 +2449,18 @@ fn compare(cases: &[Case], c_results: &[CResult]) -> Result<Comparison, Box<dyn 
     }
     let mut per_family: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
     let mut mismatches = Vec::new();
+    let mut encoded = BTreeSet::new();
     for (idx, case) in cases.iter().enumerate() {
         let c = &c_results[idx];
         let entry = per_family.entry(case.family()).or_default();
         entry.1 += 1;
         match compare_one(case, c) {
-            Ok(()) => entry.0 += 1,
+            Ok(()) => {
+                entry.0 += 1;
+                if c.count > 0 {
+                    encoded.insert(case.family());
+                }
+            }
             Err(detail) => mismatches.push((idx, format!("{detail}, case {case:?}"))),
         }
     }
@@ -2478,7 +2485,41 @@ fn compare(cases: &[Case], c_results: &[CResult]) -> Result<Comparison, Box<dyn 
     Ok(Comparison {
         mismatches: mismatches.iter().map(|(idx, _)| *idx).collect(),
         per_family,
+        encoded,
     })
+}
+
+fn checked_summary(comparison: &Comparison, ledger: &str) -> Result<String, String> {
+    if comparison.per_family.is_empty() {
+        return Err("no encoder cases".into());
+    }
+    let summary = parity_summary_tsv(&comparison.per_family);
+    let digest = crate::gen_isa::sha256_hex(summary.as_bytes());
+    let mut missing = BTreeSet::new();
+    for &family in comparison.per_family.keys() {
+        if !comparison.encoded.contains(family) {
+            return Err(format!("enc-{family} has no matching encoded words"));
+        }
+        missing.insert(family);
+    }
+    for row in ledger.lines().filter_map(|line| line.strip_prefix("enc-")) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [family, _, _, _, status, test, evidence, _] = fields.as_slice() else {
+            return Err(format!("PARITY.tsv malformed row enc-{row}"));
+        };
+        if !missing.remove(*family) {
+            return Err(format!("PARITY.tsv duplicate or unexpected enc-{family}"));
+        }
+        if *status != "parity-green" || *test != "encoder-difftest" || *evidence != digest {
+            return Err(format!(
+                "PARITY.tsv enc-{family} expected parity-green encoder-difftest {digest}"
+            ));
+        }
+    }
+    if let Some(family) = missing.first() {
+        return Err(format!("PARITY.tsv missing enc-{family}"));
+    }
+    Ok(summary)
 }
 
 /// Renders the per-family parity as a TSV summary, so a tool can query parity status
@@ -2636,16 +2677,18 @@ fn reduce(base: &Case, paths: &crate::Paths) -> Result<(), Box<dyn Error>> {
 
 /// Builds, runs and compares the differential harness. Wired into `cargo xtask ci`.
 pub(crate) fn run(paths: &crate::Paths) -> Result<(), Box<dyn Error>> {
+    let summary = paths.workspace.join("target/encoder-parity-summary.tsv");
+    if let Err(err) = std::fs::remove_file(&summary)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("cannot remove {}: {err}", summary.display()).into());
+    }
     let mut cases = base_cases();
     cases.extend(exhaustive_cases());
     cases.extend(random_cases());
     let (c_results, dir) = build_and_run(&cases, paths, "all")?;
     let comparison = compare(&cases, &c_results)
         .map_err(|err| format!("{err}. The generated C is at {}", dir.display()))?;
-    let summary = paths.workspace.join("target/encoder-parity-summary.tsv");
-    if let Err(err) = std::fs::write(&summary, parity_summary_tsv(&comparison.per_family)) {
-        eprintln!("  summary write failed: {err}");
-    }
     if !comparison.mismatches.is_empty() {
         if let Err(reduce_err) = reduce(&cases[comparison.mismatches[0]], paths) {
             eprintln!("  reduction failed: {reduce_err}");
@@ -2658,6 +2701,13 @@ pub(crate) fn run(paths: &crate::Paths) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let ledger = std::fs::read_to_string(paths.workspace.join("PARITY.tsv"))
+        .map_err(|err| format!("cannot read PARITY.tsv: {err}"))?;
+    let counts = checked_summary(&comparison, &ledger)?;
+    let temp = dir.join("summary.tsv");
+    std::fs::write(&temp, counts)
+        .and_then(|()| std::fs::rename(&temp, &summary))
+        .map_err(|err| format!("cannot publish {}: {err}", summary.display()))?;
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
@@ -2815,6 +2865,36 @@ mod tests {
     }
 
     #[test]
+    fn ledger_requires_one_current_row_per_family() {
+        let case = encoding_case();
+        let words = c_words(case.rust_call().unwrap().words());
+        let comparison = compare(&[case], &[words]).unwrap();
+        let summary = parity_summary_tsv(&comparison.per_family);
+        let digest = crate::gen_isa::sha256_hex(summary.as_bytes());
+        let row = format!("enc-sopp\tisa\tc\trs\tparity-green\tencoder-difftest\t{digest}\t\n");
+        assert_eq!(checked_summary(&comparison, &row).unwrap(), summary);
+        for invalid in [
+            String::new(),
+            row.repeat(2),
+            row.replace("sopp", "sop"),
+            row.replace("parity-green", "todo"),
+            row.replace("encoder-difftest", "other"),
+            row.replace(&digest, "stale"),
+        ] {
+            assert!(checked_summary(&comparison, &invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn matching_errors_alone_cannot_certify_a_family() {
+        let comparison = compare(&[erroring_case()], &[c_error()]).unwrap();
+        let summary = parity_summary_tsv(&comparison.per_family);
+        let digest = crate::gen_isa::sha256_hex(summary.as_bytes());
+        let row = format!("enc-ds\tisa\tc\trs\tparity-green\tencoder-difftest\t{digest}\t\n");
+        assert!(checked_summary(&comparison, &row).is_err());
+    }
+
+    #[test]
     fn parity_summary_tsv_renders_one_row_per_family() {
         let mut per_family: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
         per_family.insert("sopp", (2, 2));
@@ -2862,14 +2942,27 @@ mod tests {
 
     #[test]
     fn each_case_set_covers_every_family() {
-        // base_cases alone reaches all 20 families, so a union test would pass
-        // even if exhaustive_cases or random_cases regressed to nothing. Assert
-        // each set on its own so every one is load-bearing.
+        fn families<'a>(source: &'a str, prefix: &str) -> BTreeSet<&'a str> {
+            source
+                .lines()
+                .filter_map(|line| line.strip_prefix(prefix))
+                .map(|signature| signature.split_once('(').unwrap().0)
+                .collect()
+        }
+
+        let paths = crate::Paths::locate().unwrap();
+        let c = paths.repo.join(ENCODER_DIR).join("lg1xx_encoder.c");
+        let rust = paths
+            .workspace
+            .join("crates/lg1xx-isa/src/encoder/family.rs");
+        let c = std::fs::read_to_string(c).unwrap();
+        let rust = std::fs::read_to_string(rust).unwrap();
+        let public = families(&c, "int lg1xx_enc_");
+        assert!(public.len() >= 20);
+        assert_eq!(public, families(&rust, "pub fn enc_"));
         for cases in [base_cases(), exhaustive_cases(), random_cases()] {
-            let mut families: Vec<&str> = cases.iter().map(Case::family).collect();
-            families.sort_unstable();
-            families.dedup();
-            assert_eq!(families.len(), 20, "a case set does not reach all families");
+            let covered: BTreeSet<_> = cases.iter().map(Case::family).collect();
+            assert_eq!(covered, public);
         }
     }
 

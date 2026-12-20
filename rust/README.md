@@ -68,6 +68,25 @@ The kernel header is the ABI the driver implements, so it wins. The libdrm copy 
 
 Any difference not on these lists fails. Mesa's `loonggpu_drm.h` is another copy, not checked here.
 
+## Reading parity results
+
+`encoder-difftest` compares emitted words and checks the `enc-` rows in
+[`PARITY.tsv`](PARITY.tsv). Each family needs at least one successful encoding.
+The evidence hash covers the pass and total counts in
+`target/encoder-parity-summary.tsv`. The instruction words are checked during
+the run. When changing coverage, review the new counts before updating the
+digest printed by the gate. The harness removes the previous summary at
+startup and publishes a new one only after the checks pass.
+Run one encoder check at a time per workspace when collecting evidence.
+Concurrent runs share the summary path. Use the exit status of each run
+to determine whether it passed.
+
+`parity-corpus` checks fresh captures against the committed blobs. It runs
+both compilers with the fixture's knobs and compares complete, well-formed
+word and register records. The two seed shaders cover only trivial vertex
+and fragment programs. The winsys gate uses a fake kernel. Neither result
+establishes parity for a full application on the GPU.
+
 ## Rules
 
 - The toolchain is pinned in `rust-toolchain.toml`. A test keeps its major.minor equal to the workspace `rust-version`. Workspace lints deny every clippy `all`, `pedantic` and `cargo` warning.

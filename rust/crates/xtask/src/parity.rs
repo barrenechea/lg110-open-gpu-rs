@@ -226,25 +226,68 @@ fn link(
     Ok(())
 }
 
-/// Regenerates the corpus blobs and the manifest from the seed fixtures.
-pub(crate) fn capture(paths: &Paths) -> Result<(), Box<dyn Error>> {
-    let corpus = paths.workspace.join(CORPUS_DIR);
-    std::fs::create_dir_all(&corpus)?;
-    let tool = build_parity_tool(paths)?;
+fn clean_env(command: &mut Command) {
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+}
 
-    let mut command = paths.qemu_command(&tool);
-    command.arg("capture").arg(&corpus);
+struct Captured {
+    fixture: &'static Fixture,
+    blob: String,
+    bytes: Vec<u8>,
+}
+
+fn capture_fresh(paths: &Paths, tool: &Path) -> Result<Vec<Captured>, Box<dyn Error>> {
+    let scratch = paths
+        .workspace
+        .join(PARITY_TOOL_DIR)
+        .join(format!("capture-{}", std::process::id()));
+    if let Err(err) = std::fs::remove_dir_all(&scratch)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    std::fs::create_dir(&scratch)?;
+    let mut command = paths.qemu_command(tool);
+    clean_env(&mut command);
+    command.arg("capture").arg(&scratch);
     run_command(command)?;
 
-    let mut entries = Vec::new();
+    let mut captures = Vec::new();
     for fixture in FIXTURES {
-        let blob = corpus.join(format!("{}{}", fixture.name, BLOB_EXT));
+        let blob = format!("{}{}", fixture.name, BLOB_EXT);
+        let path = scratch.join(&blob);
         let bytes =
-            std::fs::read(&blob).map_err(|err| format!("cannot read {}: {err}", blob.display()))?;
+            std::fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("empty capture at {}", path.display()).into());
+        }
+        captures.push(Captured {
+            fixture,
+            blob,
+            bytes,
+        });
+    }
+    std::fs::remove_dir_all(scratch)?;
+    Ok(captures)
+}
+
+/// Regenerates the corpus blobs and the manifest from the seed fixtures.
+pub(crate) fn capture(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    let tool = build_parity_tool(paths)?;
+    let captures = capture_fresh(paths, &tool)?;
+    let corpus = paths.workspace.join(CORPUS_DIR);
+    std::fs::create_dir_all(&corpus)?;
+    let mut entries = Vec::new();
+    for capture in captures {
+        let fixture = capture.fixture;
+        std::fs::write(corpus.join(&capture.blob), &capture.bytes)?;
         entries.push(json!({
             "name": fixture.name,
-            "blob": format!("{}{}", fixture.name, BLOB_EXT),
-            "sha256": gen_isa::sha256_hex(&bytes),
+            "blob": capture.blob,
+            "sha256": gen_isa::sha256_hex(&capture.bytes),
             "attr_src_formats": fixture.attr_src_formats,
             "knobs": fixture.knobs,
         }));
@@ -323,7 +366,11 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
             eprintln!("  {name}: parity");
         } else {
             mismatches += 1;
-            eprintln!("  MISMATCH {name}:\n    cxx  {cxx_out}\n    rust {rs_out}");
+            eprintln!(
+                "  MISMATCH {name}: invalid or differing replay output\n    cxx  {:?}\n    rust {:?}",
+                String::from_utf8_lossy(&cxx_out),
+                String::from_utf8_lossy(&rs_out)
+            );
         }
     }
 
@@ -344,18 +391,11 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
 /// corpus and the checked-in one are byte-identical.
 fn check_corpus_fresh(paths: &Paths, tool: &Path) -> Result<(), Box<dyn Error>> {
     let corpus = paths.workspace.join(CORPUS_DIR);
-    let scratch = paths.workspace.join(PARITY_TOOL_DIR).join("freshness");
-    std::fs::create_dir_all(&scratch)?;
-    let mut command = paths.qemu_command(tool);
-    command.arg("capture").arg(&scratch);
-    run_command(command)?;
-    for fixture in FIXTURES {
-        let blob = format!("{}{}", fixture.name, BLOB_EXT);
-        let fresh = std::fs::read(scratch.join(&blob))
-            .map_err(|err| format!("cannot read the fresh {blob}: {err}"))?;
+    for capture in capture_fresh(paths, tool)? {
+        let blob = capture.blob;
         let checked = std::fs::read(corpus.join(&blob))
             .map_err(|err| format!("cannot read {blob}: {err}"))?;
-        if fresh != checked {
+        if capture.bytes != checked {
             return Err(format!(
                 "{blob} differs from the checked-in corpus, re-run cargo xtask corpus-capture"
             )
@@ -365,29 +405,32 @@ fn check_corpus_fresh(paths: &Paths, tool: &Path) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// Runs one replay binary on one blob under QEMU and returns its normalized
-/// output. Both halves run with validation off, since the seed shapes fail
+/// Both halves run with validation off, since the seed shapes fail
 /// `nir_validate_shader` and `nir_deserialize` aborts on failure
 /// (`nir_serialize.c:2391`). Validation is read-only, so the dwords are
 /// unchanged.
+fn replay_env(command: &mut Command, knobs: &[(&str, &str)]) {
+    clean_env(command);
+    command.env("NIR_DEBUG", "novalidate");
+    for (name, value) in knobs {
+        command.env(name, value);
+    }
+}
+
 fn run_replay(
     bin: &Path,
     paths: &Paths,
     blob: &Path,
     formats: &str,
     knobs: &[(&str, &str)],
-) -> Result<String, Box<dyn Error>> {
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut command = paths.qemu_command(bin);
+    replay_env(&mut command, knobs);
     command.arg(blob);
     if !formats.is_empty() {
         command.arg(formats);
     }
-    command.env("NIR_DEBUG", "novalidate");
-    for (name, value) in knobs {
-        command.env(name, value);
-    }
-    let out = capture_stdout(command)?;
-    Ok(String::from_utf8_lossy(&out).trim().to_string())
+    capture_stdout(command)
 }
 
 /// Builds the Rust replay crate for the `LoongArch` target with the dev env
@@ -468,10 +511,41 @@ fn read_knobs(entry: &Value) -> Result<Vec<(&str, &str)>, Box<dyn Error>> {
     Ok(out)
 }
 
-/// True when the C++ and Rust replays produced byte-identical output for one
-/// corpus entry, the parity decision the gate compares.
-fn replays_agree(cxx_out: &str, rs_out: &str) -> bool {
-    cxx_out == rs_out
+fn decimal(field: &str) -> Option<u32> {
+    if field.starts_with('+') || (field.len() > 1 && field.starts_with('0')) {
+        return None;
+    }
+    field.parse().ok()
+}
+
+fn replays_agree(cxx_out: &[u8], rs_out: &[u8]) -> bool {
+    if cxx_out != rs_out {
+        return false;
+    }
+    let Ok(output) = str::from_utf8(cxx_out) else {
+        return false;
+    };
+    let Some((words, regs)) = output
+        .strip_prefix("words ")
+        .and_then(|s| s.strip_suffix('\n'))
+        .and_then(|s| s.split_once("\nregs "))
+    else {
+        return false;
+    };
+    let Some((scalar, vector)) = regs.split_once(' ') else {
+        return false;
+    };
+    let mut fields = words.split(' ');
+    let Some(count) = fields.next().and_then(decimal) else {
+        return false;
+    };
+    count > 0
+        && decimal(scalar).is_some()
+        && decimal(vector).is_some()
+        && u32::try_from(fields.clone().count()) == Ok(count)
+        && fields.all(|word| {
+            word.len() == 8 && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// Checks one blob's bytes against the sha256 the manifest pins, returning the
@@ -615,10 +689,47 @@ mod tests {
     }
 
     #[test]
+    fn replay_uses_only_explicit_knobs() {
+        let mut command = Command::new("env");
+        command.arg("-0").env("LG1XX_FS_UBO_FIX", "0");
+        replay_env(&mut command, &[("LG1XX_VTF", "1")]);
+        let output = capture_stdout(command).unwrap();
+        let mut vars: Vec<_> = output
+            .split(|b| *b == 0)
+            .filter(|line| !line.is_empty() && !line.starts_with(b"PATH="))
+            .collect();
+        vars.sort_unstable();
+        assert_eq!(vars, [b"LG1XX_VTF=1".as_slice(), b"NIR_DEBUG=novalidate"]);
+    }
+
+    #[test]
     fn replays_agree_detects_a_one_word_divergence() {
-        let same = "words 1 00000000\nregs 0 0";
+        let same = b"words 2 00000000 abcdef01\nregs 0 4294967295\n";
         assert!(replays_agree(same, same));
-        assert!(!replays_agree(same, "words 1 00000001\nregs 0 0"));
+        let different = b"words 2 00000001 abcdef01\nregs 0 4294967295\n";
+        assert!(!replays_agree(same, different));
+    }
+
+    #[test]
+    fn identical_invalid_replays_fail() {
+        for bad in [
+            b"".as_slice(),
+            b"words 0\nregs 0 0\n",
+            b"words 1 00000000\n",
+            b"words 1 00000000\nregs 0 0",
+            b"words 2 00000000\nregs 0 0\n",
+            b"words 1 00000000 00000001\nregs 0 0\n",
+            b"words 1 0000000\nregs 0 0\n",
+            b"words 1 0000000g\nregs 0 0\n",
+            b"words 1 0000000\xff\nregs 0 0\n",
+            b"words 1 00000000\nregs 0\n",
+            b"words 1 00000000\nregs 0 0 0\n",
+            b"words 1 00000000\nregs +1 0\n",
+            b"words 1 00000000\nregs 0 4294967296\n",
+            b"words 1 00000000\nregs 0 0\n\n",
+        ] {
+            assert!(!replays_agree(bad, bad), "{bad:?}");
+        }
     }
 
     #[test]

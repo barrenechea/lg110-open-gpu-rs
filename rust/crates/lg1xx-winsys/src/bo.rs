@@ -682,60 +682,31 @@ impl Bo {
         status as i32
     }
 
-    /// Mirror of the C `lg1xx_bo_set_metadata_full` (`lg1xx_winsys.c:849`):
-    /// set the BO metadata through the `GEM_METADATA` ioctl with
-    /// `GSGPU_GEM_METADATA_OP_SET_METADATA`. The C guards `!bo || !bo->ws`
-    /// (`:856`), the reference and the owned `Arc<Device>` carry it, and returns
-    /// `-EINVAL` when `size_metadata` exceeds the 256-byte `data` array before
-    /// the ioctl (`:864`), so `tiling_info` is not sent either. The C zeroes the
-    /// metadata (`:853`), sets the handle, op, flags, `tiling_info` and
-    /// `data_size_bytes` (`:867` to `:871`), memcpy's `size_metadata` bytes from
-    /// `umd_metadata` when non-zero (`:872` to `:873`), fires the ioctl (`:875`)
-    /// and returns `-errno` on failure (`:877`) or 0. The C comment (`:840` to
-    /// `:847`) records the byte-exact port of the closed `gsgpu_bo_set_metadata`.
-    pub fn set_metadata_full(
-        &self,
-        flags: u64,
-        tiling_info: u64,
-        size_metadata: u32,
-        umd_metadata: &[u32],
-    ) -> i32 {
-        // SAFETY: GemMetadata is integer fields and a u32 array, so the zeroed
-        // value is valid, matching the C `= {0}` at lg1xx_winsys.c:853.
-        let mut md = unsafe { mem::zeroed::<GemMetadata>() };
-        // INFALLIBLE: size_metadata is a u32 and usize is 64-bit on the targets,
-        // so the conversion never fails. The usize::MAX fallback would exceed
-        // the bound below and return -EINVAL like an oversized size_metadata.
-        let size = usize::try_from(size_metadata).unwrap_or(usize::MAX);
-        // The C returns -EINVAL before the ioctl when size_metadata exceeds
-        // sizeof(md.data.data), the 64-element u32 array, 256 bytes
-        // (lg1xx_winsys.c:864-865).
-        if size > md.data.data.len() * 4 {
-            return -Errno::INVAL.raw_os_error();
+    fn prepare_metadata(&self, flags: u64, tiling_info: u64, data: &[u8]) -> Option<GemMetadata> {
+        let mut md = GemMetadata {
+            handle: self.handle,
+            op: GSGPU_GEM_METADATA_OP_SET_METADATA,
+            ..GemMetadata::default()
+        };
+        if data.len() > size_of_val(&md.data.data) {
+            return None;
         }
-
-        md.handle = self.handle;
-        md.op = GSGPU_GEM_METADATA_OP_SET_METADATA;
         md.data.flags = flags;
         md.data.tiling_info = tiling_info;
-        md.data.data_size_bytes = size_metadata;
-        if size != 0 {
-            // The C memcpy's size_metadata bytes from the u32 array
-            // (lg1xx_winsys.c:873). The slice carries the array, so the byte
-            // range is in bounds for the ceil(size_metadata / 4) elements the C
-            // caller supplies (lg1xx_screen.c:1091, a 64-element array).
-            // SAFETY: md.data.data is a fresh 256-byte local and size is at most
-            // 256, the bound above. The caller supplies a slice holding at least
-            // size bytes, the contract the C memcpy at lg1xx_winsys.c:873 also
-            // relies on, so the nonoverlapping copy is in bounds on both sides.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    umd_metadata.as_ptr().cast::<u8>(),
-                    md.data.data.as_mut_ptr().cast::<u8>(),
-                    size,
-                );
-            }
+        md.data.data_size_bytes = u32::try_from(data.len()).ok()?;
+        for (word, chunk) in md.data.data.iter_mut().zip(data.chunks(4)) {
+            let mut bytes = [0; 4];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            *word = u32::from_ne_bytes(bytes);
         }
+        Some(md)
+    }
+
+    /// Set the BO metadata as in `lg1xx_winsys.c:849`.
+    pub fn set_metadata_full(&self, flags: u64, tiling_info: u64, data: &[u8]) -> i32 {
+        let Some(mut md) = self.prepare_metadata(flags, tiling_info, data) else {
+            return -Errno::INVAL.raw_os_error();
+        };
 
         // SAFETY: the request matches the gsgpu GEM_METADATA numbering and the
         // argument pointer is a live GemMetadata the kernel reads and writes,
@@ -760,7 +731,7 @@ impl Bo {
     /// implementation, so the port delegates to `set_metadata_full` with the
     /// empty slice.
     pub fn set_metadata(&self, tiling_info: u64) -> i32 {
-        self.set_metadata_full(0, tiling_info, 0, &[])
+        self.set_metadata_full(0, tiling_info, &[])
     }
 
     /// Mirror of the C `lg1xx_bo_export_fd` (`lg1xx_winsys.c:891`): export the
@@ -1370,6 +1341,16 @@ mod tests {
         assert_eq!(bo.wait_idle(1_000_000), -Errno::NOTTY.raw_os_error());
     }
 
+    #[test]
+    fn prepare_metadata_preserves_a_partial_word() {
+        let bo = Bo::from_handle(Arc::new(null_device()), 0x1234);
+        let md = bo.prepare_metadata(1, 2, &[1, 2, 3, 4, 5]).expect("fits");
+        assert_eq!(md.data.data_size_bytes, 5);
+        assert_eq!(md.data.data[0].to_ne_bytes(), [1, 2, 3, 4]);
+        assert_eq!(md.data.data[1].to_ne_bytes(), [5, 0, 0, 0]);
+        assert!(md.data.data[2..].iter().all(|&word| word == 0));
+    }
+
     /// An oversized `size_metadata` returns `-EINVAL` before the ioctl,
     /// mirroring the C guard at `lg1xx_winsys.c:864`. Negative control:
     /// dropping the guard reaches the `GEM_METADATA` ioctl, which `/dev/null`
@@ -1380,7 +1361,7 @@ mod tests {
         let bo = Bo::from_handle(device, 0x1234);
         // 257 exceeds the 256-byte data array, so the guard fires pre-ioctl.
         assert_eq!(
-            bo.set_metadata_full(0, 0, 257, &[0; 64]),
+            bo.set_metadata_full(0, 0, &[0; 257]),
             -Errno::INVAL.raw_os_error()
         );
     }
@@ -1396,7 +1377,7 @@ mod tests {
         let bo = Bo::from_handle(device, 0x1234);
         // 256 is exactly the data array size, so the `>` guard does not fire.
         assert_eq!(
-            bo.set_metadata_full(0, 0, 256, &[0; 64]),
+            bo.set_metadata_full(0, 0, &[0; 256]),
             -Errno::NOTTY.raw_os_error()
         );
     }
