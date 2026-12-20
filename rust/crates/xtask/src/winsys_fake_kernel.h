@@ -32,6 +32,8 @@ void fake_kernel_set_info(enum info_variant variant);
 int fake_kernel_info_fd(void);
 unsigned fake_kernel_close_count(void);
 uint32_t fake_kernel_last_close(void);
+void fake_kernel_fail_maps(unsigned count);
+unsigned fake_kernel_map_id(const void *addr);
 int fake_kernel_open(void);
 void fake_kernel_observe(const char *name, unsigned long long value);
 

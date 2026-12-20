@@ -133,6 +133,24 @@ lg1xx_bo_va(struct lg1xx_bo *bo)
    return lg1xx_rs_bo_va((const lg1xx_rs_bo *)bo);
 }
 
+void *
+lg1xx_bo_map(struct lg1xx_bo *bo)
+{
+   return lg1xx_rs_bo_map((const lg1xx_rs_bo *)bo);
+}
+
+void *
+lg1xx_bo_map_fresh(struct lg1xx_bo *bo)
+{
+   return lg1xx_rs_bo_map_fresh((const lg1xx_rs_bo *)bo);
+}
+
+void
+lg1xx_bo_unmap(struct lg1xx_bo *bo)
+{
+   lg1xx_rs_bo_unmap((const lg1xx_rs_bo *)bo);
+}
+
 int
 lg1xx_bo_set_metadata_full(struct lg1xx_bo *bo, uint64_t flags,
                            uint64_t tiling_info, uint32_t size_metadata,

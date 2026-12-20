@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -457,6 +458,147 @@ scenario_bo_wait(void)
    destroy_and_observe(ws);
 }
 
+enum { MAP_SIZE_A = 0x20000, MAP_SIZE_B = 0x30017 };
+
+static struct lg1xx_bo *
+create_map_bo(struct lg1xx_winsys *ws, size_t size)
+{
+   struct lg1xx_bo *bo = lg1xx_bo_create(ws, size, 0, 4, 0);
+
+   if (!bo) {
+      fprintf(stderr, "map BO creation failed\n");
+      exit(2);
+   }
+   return bo;
+}
+
+static void
+require_map_id(const void *ptr, unsigned expected)
+{
+   unsigned id = fake_kernel_map_id(ptr);
+
+   if (id != expected || !ptr || ptr == MAP_FAILED) {
+      fprintf(stderr, "expected map id %u, got %u\n", expected, id);
+      exit(2);
+   }
+}
+
+static void
+release_fresh(void *ptr, size_t size)
+{
+   if (munmap(ptr, size) != 0) {
+      perror("munmap fresh");
+      exit(2);
+   }
+}
+
+static void
+scenario_map_cache(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *b = create_map_bo(ws, MAP_SIZE_B);
+   struct lg1xx_bo *a = create_map_bo(ws, MAP_SIZE_A);
+   void *cached = lg1xx_bo_map(a);
+   void *again = lg1xx_bo_map(a);
+   void *fresh = lg1xx_bo_map_fresh(a);
+   void *other = lg1xx_bo_map(b);
+
+   require_map_id(cached, 1);
+   require_map_id(again, 1);
+   require_map_id(fresh, 2);
+   require_map_id(other, 3);
+
+   volatile unsigned char *x = cached;
+   volatile unsigned char *y = other;
+   volatile unsigned char *view = fresh;
+   x[0] = 0x11;
+   x[MAP_SIZE_A - 1] = 0x22;
+   y[0] = 0x33;
+   y[MAP_SIZE_B - 1] = 0x44;
+   int shared = view[0] == 0x11 && view[MAP_SIZE_A - 1] == 0x22;
+   view[0] = 0x55;
+   fake_kernel_observe("shared_bytes", shared && x[0] == 0x55);
+   fake_kernel_observe("isolated", y[0] == 0x33 && y[MAP_SIZE_B - 1] == 0x44);
+
+   lg1xx_bo_unmap(a);
+   require_map_id(cached, 0);
+   lg1xx_bo_unmap(a);
+   require_map_id(cached, 0);
+   void *remapped = lg1xx_bo_map(a);
+   require_map_id(remapped, 4);
+   x = remapped;
+   fake_kernel_observe("remap_bytes", x[0] == 0x55 && x[MAP_SIZE_A - 1] == 0x22);
+
+   lg1xx_bo_destroy(b);
+   lg1xx_bo_destroy(a);
+   require_map_id(fresh, 2);
+   fake_kernel_observe("fresh_survives",
+                       view[0] == 0x55 && view[MAP_SIZE_A - 1] == 0x22);
+   release_fresh(fresh, MAP_SIZE_A);
+   fake_kernel_observe("null_fresh", lg1xx_bo_map_fresh(NULL) == MAP_FAILED);
+   destroy_and_observe(ws);
+}
+
+static void
+set_map_retry(const char *value)
+{
+   if (setenv("LG1XX_MAP_RETRY", value, 1) != 0) {
+      perror("set LG1XX_MAP_RETRY");
+      exit(2);
+   }
+}
+
+static void
+scenario_map_retry(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = create_map_bo(ws, MAP_SIZE_A);
+
+   fake_kernel_fail_maps(3);
+   fake_kernel_observe("default_failed", lg1xx_bo_map(bo) == MAP_FAILED);
+   fake_kernel_fail_maps(0);
+   require_map_id(lg1xx_bo_map(bo), 1);
+   lg1xx_bo_unmap(bo);
+   set_map_retry("  +2tail");
+   fake_kernel_fail_maps(2);
+   fake_kernel_observe("override_failed", lg1xx_bo_map(bo) == MAP_FAILED);
+   set_map_retry("0");
+   fake_kernel_fail_maps(1);
+   fake_kernel_observe("clamped_failed", lg1xx_bo_map(bo) == MAP_FAILED);
+   set_map_retry("4");
+   fake_kernel_fail_maps(3);
+   require_map_id(lg1xx_bo_map(bo), 2);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_map_ioctl_retry(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = create_map_bo(ws, MAP_SIZE_A);
+
+   require_map_id(lg1xx_bo_map(bo), 1);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_map_fresh_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = create_map_bo(ws, MAP_SIZE_B);
+
+   fake_kernel_observe("fresh_ioctl_failed", lg1xx_bo_map_fresh(bo) == MAP_FAILED);
+   fake_kernel_fail_maps(1);
+   fake_kernel_observe("fresh_map_failed", lg1xx_bo_map_fresh(bo) == MAP_FAILED);
+   void *fresh = lg1xx_bo_map_fresh(bo);
+   require_map_id(fresh, 1);
+   release_fresh(fresh, MAP_SIZE_B);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -491,6 +633,10 @@ static const struct {
    { "bo_metadata_fail", scenario_bo_metadata },
    { "bo_wait", scenario_bo_wait },
    { "bo_wait_fail", scenario_bo_wait },
+   { "map_cache", scenario_map_cache },
+   { "map_retry", scenario_map_retry },
+   { "map_ioctl_retry", scenario_map_ioctl_retry },
+   { "map_fresh_fail", scenario_map_fresh_fail },
 };
 
 int

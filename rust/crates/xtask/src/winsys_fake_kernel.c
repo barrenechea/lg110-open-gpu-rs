@@ -19,6 +19,9 @@
 #include "winsys_fake_kernel.h"
 
 #define MAX_FAKE_CALLS 10000ul
+#define MAX_FAKE_BOS 64
+#define MAX_MAP_ADDRESSES 64
+#define BO_STRIDE 0x1000000ULL
 
 _Static_assert(HIGH_VA_MAX_ANSWER != VAMGR_HIGH_END(HIGH_VA_OFFSET_ANSWER),
                "the high_va_max fallback of lg1xx_query_dev_info is this "
@@ -55,6 +58,19 @@ struct fault_rule {
    unsigned long seen;
 };
 
+static struct {
+   unsigned long long size;
+   off64_t offset;
+} bos[MAX_FAKE_BOS];
+
+struct tracked_map {
+   void *addr;
+   size_t len;
+   unsigned id;
+};
+
+static struct tracked_map maps[MAX_MAP_ADDRESSES];
+static unsigned map_failures;
 static int fake_fd = -1;
 static enum info_variant info_variant = INFO_NORMAL;
 static int info_fd = -1;
@@ -171,6 +187,8 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_VM;
    else if (len[0] == 6 && memcmp(field[0], "CREATE", 6) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_CREATE;
+   else if (len[0] == 4 && memcmp(field[0], "MMAP", 4) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_GEM_MMAP;
    else if (len[0] == 5 && memcmp(field[0], "CLOSE", 5) == 0)
       fault.request = DRM_IOCTL_GEM_CLOSE;
    else if (len[0] == 8 && memcmp(field[0], "METADATA", 8) == 0)
@@ -401,6 +419,10 @@ fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
             "domain_flags=%llu", fd_name, create->in.bo_size,
             create->in.alignment, create->in.domains, create->in.domain_flags);
    if (!err) {
+      unsigned index = next_handle - FIRST_BO_HANDLE;
+      if (index >= MAX_FAKE_BOS)
+         fail("too many fake BOs", "");
+      bos[index].size = create->in.bo_size;
       create->out.handle = next_handle++;
       line_add(" handle=%u", create->out.handle);
    }
@@ -408,8 +430,48 @@ fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
 }
 
 static int
+fake_gem_mmap(const char *fd_name, union drm_loonggpu_gem_mmap *arg)
+{
+   static off64_t file_size;
+   uint32_t handle = arg->in.handle;
+   uint32_t pad = arg->in._pad;
+   unsigned index = handle - FIRST_BO_HANDLE;
+   unsigned long long offset = 0;
+   int err = 0;
+
+   if (fault_fires(DRM_IOCTL_LOONGGPU_GEM_MMAP, handle))
+      err = fault.err;
+   else if (index >= MAX_FAKE_BOS || !bos[index].size ||
+            bos[index].size > BO_STRIDE)
+      err = EINVAL;
+   else {
+      offset = 0x100010000ULL + index * BO_STRIDE;
+      off64_t end = offset + bos[index].size;
+      if (end > file_size) {
+         if (ftruncate(fake_fd, end) != 0)
+            fail("cannot grow fake memfd: ", strerror(errno));
+         file_size = end;
+      }
+      bos[index].offset = offset;
+      arg->out.addr_ptr = offset;
+   }
+   line_add("ioctl MMAP fd=%s handle=%u pad=%u offset=%llu", fd_name, handle,
+            pad, offset);
+   return finish_ioctl(err);
+}
+
+void
+fake_kernel_fail_maps(unsigned count)
+{
+   if (map_failures)
+      fail("unused mmap failures", "");
+   map_failures = count;
+}
+
+static int
 fake_close(const char *fd_name, const struct drm_gem_close *arg)
 {
+   fake_kernel_fail_maps(0);
    close_count++;
    last_close = arg->handle;
    line_add("ioctl CLOSE fd=%s handle=%u pad=%u", fd_name, arg->handle,
@@ -467,11 +529,23 @@ fail_unknown_request(unsigned long request)
    fail("no decoder for ioctl request ", detail);
 }
 
+static const char *
+fake_fd_name(int fd)
+{
+   struct stat st;
+   int saved = errno;
+   bool matches = fake_fd >= 0 && fstat(fd, &st) == 0 &&
+                  st.st_dev == fake_dev && st.st_ino == fake_ino;
+   errno = saved;
+   if (!matches)
+      return NULL;
+   return fd == fake_fd ? "orig" : "dup";
+}
+
 int
 ioctl(int fd, unsigned long request, ...)
 {
-   struct stat st;
-   const char *fd_name;
+   const char *fd_name = fake_fd_name(fd);
    va_list ap;
    void *arg;
 
@@ -479,14 +553,12 @@ ioctl(int fd, unsigned long request, ...)
    arg = va_arg(ap, void *);
    va_end(ap);
 
-   if (fake_fd < 0 || fstat(fd, &st) != 0 || st.st_dev != fake_dev ||
-       st.st_ino != fake_ino)
+   if (!fd_name)
       return (int)syscall(SYS_ioctl, fd, request, arg);
    if (++fake_calls > MAX_FAKE_CALLS)
       fail("too many ioctl calls on the fake kernel", "");
    if (!fault_parsed)
       parse_fault();
-   fd_name = fd == fake_fd ? "orig" : "dup";
    if (request == DRM_IOCTL_LOONGGPU_INFO) {
       if (info_fd < 0)
          info_fd = fd;
@@ -496,6 +568,8 @@ ioctl(int fd, unsigned long request, ...)
       return fake_vm(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
       return fake_create(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)
+      return fake_gem_mmap(fd_name, arg);
    if (request == DRM_IOCTL_GEM_CLOSE)
       return fake_close(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_METADATA)
@@ -503,6 +577,111 @@ ioctl(int fd, unsigned long request, ...)
    if (request == DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE)
       return fake_wait(fd_name, arg);
    fail_unknown_request(request);
+}
+
+void *__real_mmap64(void *, size_t, int, int, int, off64_t);
+int __real_munmap(void *, size_t);
+
+static struct tracked_map *
+find_map(const void *addr)
+{
+   for (unsigned i = 0; i < MAX_MAP_ADDRESSES; i++) {
+      if (maps[i].len && maps[i].addr == addr)
+         return &maps[i];
+   }
+   return NULL;
+}
+
+unsigned
+fake_kernel_map_id(const void *addr)
+{
+   struct tracked_map *map = find_map(addr);
+   return map ? map->id : 0;
+}
+
+static unsigned
+track_map(void *addr, size_t len)
+{
+   static unsigned next_id = 1;
+
+   if (!next_id)
+      fail("mmap ID overflow", "");
+   for (unsigned i = 0; i < MAX_MAP_ADDRESSES; i++) {
+      if (!maps[i].len) {
+         maps[i] = (struct tracked_map){addr, len, next_id++};
+         return maps[i].id;
+      }
+   }
+   fail("too many tracked mapping addresses", "");
+}
+
+static bool
+issued_range(off64_t offset, size_t len)
+{
+   for (unsigned i = 0; i < MAX_FAKE_BOS; i++) {
+      if (bos[i].offset && bos[i].offset == offset && bos[i].size == len)
+         return true;
+   }
+   return false;
+}
+
+void *
+__wrap_mmap64(void *hint, size_t len, int prot, int flags, int fd, off64_t offset)
+{
+   const char *fd_name = fake_fd_name(fd);
+   void *addr;
+
+   if (fd_name && (hint || prot != (PROT_READ | PROT_WRITE) ||
+                   flags != MAP_SHARED || !issued_range(offset, len)))
+      fail("invalid mmap arguments for fake BO", "");
+   if (fd_name && map_failures) {
+      map_failures--;
+      addr = MAP_FAILED;
+      errno = ENOMEM;
+   } else {
+      addr = __real_mmap64(hint, len, prot, flags, fd, offset);
+      if (addr != MAP_FAILED && fake_fd >= 0) {
+         for (unsigned i = 0; i < MAX_MAP_ADDRESSES; i++) {
+            if (!maps[i].id && maps[i].len &&
+                (uintptr_t)maps[i].addr - (uintptr_t)addr < len)
+               maps[i].len = 0;
+         }
+      }
+   }
+   if (fd_name) {
+      int err = addr == MAP_FAILED ? errno : 0;
+      unsigned id = addr == MAP_FAILED ? 0 : track_map(addr, len);
+      line_add("mmap id=%u fd=%s len=%zu prot=%d flags=%d offset=%lld errno=%d\n",
+               id, fd_name, len, prot, flags, (long long)offset, err);
+      line_write();
+      if (err)
+         errno = err;
+   }
+   return addr;
+}
+
+void *
+__wrap_mmap(void *hint, size_t len, int prot, int flags, int fd, off_t offset)
+{
+   return __wrap_mmap64(hint, len, prot, flags, fd, offset);
+}
+
+int
+__wrap_munmap(void *addr, size_t len)
+{
+   struct tracked_map *map = find_map(addr);
+   if (fake_fd >= 0 && (addr == MAP_FAILED || (map && !map->id)))
+      fail("invalid or duplicate munmap", "");
+   if (!map)
+      return __real_munmap(addr, len);
+   if (len != map->len)
+      fail("wrong munmap length for fake BO", "");
+   if (__real_munmap(addr, len) != 0)
+      fail("munmap failed: ", strerror(errno));
+   line_add("munmap id=%u len=%zu\n", map->id, len);
+   line_write();
+   map->id = 0;
+   return 0;
 }
 
 int

@@ -22,6 +22,7 @@ const CAPI_TARGET: &str = "lg1xx_capi";
 const RUST_SIDE_SYMBOL: &str = "lg1xx_rs_device_new";
 const C_SIDE_SYMBOL: &str = "lg1xx_vamgr_init";
 const NEG_WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_rs_device_va_alloc";
+const MAP_WRAP_FLAG: &str = "-Wl,--wrap=mmap,--wrap=mmap64,--wrap=munmap";
 const NEG_SCENARIO: &str = "va";
 const ANSWERED_SCENARIO: &str = "create_destroy";
 const FALLBACK_SCENARIO: &str = "info_all_fail";
@@ -197,6 +198,26 @@ const BO_WAIT_FAIL: Scenario = Scenario {
     failed_lines: &[(5, 5)],
     ..BO_WAIT
 };
+
+const MAP_CACHE: &str = "map_cache";
+const MAP_RETRY: &str = "map_retry";
+const MAP_IOCTL_RETRY: &str = "map_ioctl_retry";
+const MAP_FRESH_FAIL: &str = "map_fresh_fail";
+
+const fn map_scenario(
+    name: &'static str,
+    ioctl_lines: usize,
+    observations: &'static [&'static str],
+) -> Scenario {
+    Scenario {
+        name,
+        ioctl_lines,
+        observations,
+        expect_nonzero: observations,
+        observes_device_info: false,
+        ..CREATE_DESTROY
+    }
+}
 
 const SCENARIOS: &[Scenario] = &[
     CREATE_DESTROY,
@@ -463,6 +484,36 @@ const SCENARIOS: &[Scenario] = &[
     },
     BO_WAIT,
     BO_WAIT_FAIL,
+    map_scenario(
+        MAP_CACHE,
+        12,
+        &[
+            "shared_bytes",
+            "isolated",
+            "remap_bytes",
+            "fresh_survives",
+            "null_fresh",
+        ],
+    ),
+    map_scenario(
+        MAP_RETRY,
+        17,
+        &["default_failed", "override_failed", "clamped_failed"],
+    ),
+    Scenario {
+        fault: Some("MMAP:*:1:5"),
+        failed_lines: &[(5, 5)],
+        ..map_scenario(MAP_IOCTL_RETRY, 8, &[])
+    },
+    Scenario {
+        fault: Some("MMAP:*:1:5"),
+        failed_lines: &[(5, 5)],
+        ..map_scenario(
+            MAP_FRESH_FAIL,
+            9,
+            &["fresh_ioctl_failed", "fresh_map_failed"],
+        )
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -671,7 +722,7 @@ fn link_rust(
     capi: &(PathBuf, Vec<String>),
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mut command = Command::new(cc);
-    command.args(harness);
+    command.arg(MAP_WRAP_FLAG).args(harness);
     if let Some(neg_wrap) = neg_wrap {
         command.arg(neg_wrap).arg(NEG_WRAP_FLAG);
     }
@@ -731,6 +782,7 @@ fn build_binaries(
     let c = bin.join(C_BINARY);
     let mut command = Command::new(&cc);
     command
+        .arg(MAP_WRAP_FLAG)
         .args([
             object("winsys_scenarios"),
             object("winsys_fake_kernel"),
@@ -928,13 +980,64 @@ fn check_bo_inputs(
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum MapEvent<'a> {
+    Map(&'a str),
+    Unmap(&'a str),
+    Close,
+}
+
+fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
+    use MapEvent::{Close, Map, Unmap};
+    const FAIL: MapEvent<'static> = Map("0");
+
+    match name {
+        MAP_CACHE => &[
+            Map("1"),
+            Map("2"),
+            Map("3"),
+            Unmap("1"),
+            Map("4"),
+            Unmap("3"),
+            Close,
+            Unmap("4"),
+            Close,
+            Unmap("2"),
+        ],
+        MAP_RETRY => &[
+            FAIL,
+            FAIL,
+            FAIL,
+            Map("1"),
+            Unmap("1"),
+            FAIL,
+            FAIL,
+            FAIL,
+            FAIL,
+            FAIL,
+            FAIL,
+            Map("2"),
+            Unmap("2"),
+            Close,
+        ],
+        MAP_IOCTL_RETRY => &[Map("1"), Unmap("1"), Close],
+        MAP_FRESH_FAIL => &[FAIL, Map("1"), Unmap("1"), Close],
+        _ => &[],
+    }
+}
+
 /// Fails unless a record matches its scenario's reach and value expectations.
 fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     let mut ioctl_lines = 0;
     let mut failed = Vec::new();
     let mut observations = Vec::new();
+    let expected_maps = expected_map_events(scenario.name);
+    let mut maps = Vec::new();
     for line in record.lines() {
         if line.starts_with("ioctl ") {
+            if !expected_maps.is_empty() && line.starts_with("ioctl CLOSE ") {
+                maps.push(MapEvent::Close);
+            }
             let positive = scenario.name == POSITIVE_DEV_SCENARIO && ioctl_lines == 1;
             match (token(line, "ret=")?, token(line, "errno=")?, positive) {
                 ("1", "0", true) | ("0", "0", false) => {}
@@ -947,11 +1050,27 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
                 _ => return Err(format!("unexpected ioctl result in {line:?}")),
             }
             ioctl_lines += 1;
+        } else if line.starts_with("mmap ") {
+            let offset = token(line, "offset=")?;
+            if !offset.parse::<u64>().is_ok_and(|n| n > u64::from(u32::MAX)) {
+                return Err(format!("expected a wide mmap offset in {line:?}"));
+            }
+            let id = token(line, "id=")?;
+            let errno = if id == "0" { "12" } else { "0" };
+            if token(line, "errno=")? != errno {
+                return Err(format!("expected errno={errno} in {line:?}"));
+            }
+            maps.push(MapEvent::Map(id));
+        } else if line.starts_with("munmap ") {
+            maps.push(MapEvent::Unmap(token(line, "id=")?));
         } else if let Some(observation) = line.strip_prefix("obs ") {
             observations.push(observation.split_whitespace().next().unwrap_or_default());
         } else {
             return Err(format!("unknown record line {line:?}"));
         }
+    }
+    if maps != expected_maps {
+        return Err(format!("map events {maps:?}, expected {expected_maps:?}"));
     }
     if ioctl_lines != scenario.ioctl_lines {
         return Err(format!(
