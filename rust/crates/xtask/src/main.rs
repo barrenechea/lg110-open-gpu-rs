@@ -13,6 +13,7 @@ mod header_scan;
 mod parity;
 mod readback_difftest;
 mod srd_difftest;
+mod surface_difftest;
 mod texture_difftest;
 mod tile_difftest;
 mod uapi_layout;
@@ -133,6 +134,7 @@ fn main() -> ExitCode {
         Some("cb-surface-difftest") => cb_surface_difftest::run(&paths),
         Some("apply-difftest") => apply_difftest::run(&paths),
         Some("texture-difftest") => texture_difftest::run(&paths),
+        Some("surface-difftest") => surface_difftest::run(&paths),
         Some("arena-difftest") => arena_difftest::run(&paths),
         Some("readback-difftest") => readback_difftest::run(&paths),
         Some("readback-source") => readback_difftest::print_source(),
@@ -149,7 +151,8 @@ fn main() -> ExitCode {
         _ => Err(
             "usage: cargo xtask <ci | encoder-difftest | srd-difftest | tile-difftest | \
              detile-difftest | cb-surface-difftest | apply-difftest | texture-difftest | \
-             arena-difftest | readback-difftest | winsys-difftest | parity-corpus | \
+             surface-difftest | arena-difftest | readback-difftest | winsys-difftest | \
+             parity-corpus | \
              corpus-capture | uapi-layout | \
              gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \

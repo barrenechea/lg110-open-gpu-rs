@@ -96,3 +96,5 @@ arena-write-shader-desc	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx
 arena-rebase-imported	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:133	rust/crates/lg1xx-hw/src/arena.rs:245	parity-green	arena-difftest		rebase_imported
 arena-write-vbo-desc	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:161	rust/crates/lg1xx-hw/src/arena.rs:273	parity-green	arena-difftest		write_vbo_desc
 arena-write-vbo-descs	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:197	rust/crates/lg1xx-hw/src/arena.rs:313	parity-green	arena-difftest		Map bytes with explicit chain setting, excludes the C clamp warning
+tex-level-offset	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_surface.h:34	rust/crates/lg1xx-hw/src/surface.rs:1308	parity-green	surface-difftest		resource_level_offset
+tex-level-layer-stride	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_surface.h:62	rust/crates/lg1xx-hw/src/surface.rs:1338	parity-green	surface-difftest		resource_level_layer_stride
