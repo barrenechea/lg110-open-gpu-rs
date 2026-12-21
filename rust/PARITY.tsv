@@ -90,3 +90,9 @@ readback-cb-read-parse-dw	Readback	src/userspace/mesa-lg1xx/src/gallium/drivers/
 readback-cb-gate-on	Readback	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_readback.c:47	rust/crates/lg1xx-hw/src/readback.rs:65	parity-green	readback-difftest		cb_gate_on
 readback-cb-sentinel-settled	Readback	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_readback.c:58	rust/crates/lg1xx-hw/src/readback.rs:84	parity-green	readback-difftest		cb_sentinel_settled
 readback-cb-scan	Readback	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_readback.c:223	rust/crates/lg1xx-hw/src/readback.rs:108	parity-green	readback-difftest		One full-frame scan in legacy and sentinel modes
+arena-va	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:90	rust/crates/lg1xx-hw/src/arena.rs:194	parity-green	arena-difftest		va
+arena-write-shader	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:102	rust/crates/lg1xx-hw/src/arena.rs:207	parity-green	arena-difftest		write_shader
+arena-write-shader-desc	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:113	rust/crates/lg1xx-hw/src/arena.rs:221	parity-green	arena-difftest		write_shader_desc
+arena-rebase-imported	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:133	rust/crates/lg1xx-hw/src/arena.rs:245	parity-green	arena-difftest		rebase_imported
+arena-write-vbo-desc	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:161	rust/crates/lg1xx-hw/src/arena.rs:273	parity-green	arena-difftest		write_vbo_desc
+arena-write-vbo-descs	Arena	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_arena.c:197	rust/crates/lg1xx-hw/src/arena.rs:313	parity-green	arena-difftest		Map bytes with explicit chain setting, excludes the C clamp warning
