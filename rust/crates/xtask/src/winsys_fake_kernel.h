@@ -41,6 +41,7 @@ unsigned fake_kernel_close_count(void);
 uint32_t fake_kernel_last_close(void);
 void fake_kernel_fail_maps(unsigned count);
 void fake_kernel_poison_maps(void);
+void fake_kernel_set_next_seq(uint64_t seq);
 void *fake_kernel_bo_map(uint32_t handle, size_t len);
 void fake_kernel_check_fences(void);
 unsigned fake_kernel_map_id(const void *addr);

@@ -1480,6 +1480,60 @@ scenario_fence_wait(void)
    destroy_and_observe(ws);
 }
 
+static void
+wait_snapshot(struct lg1xx_fence *fence, uint64_t seq, bool done)
+{
+   require_value("last submit fence", fence != NULL, 1);
+   require_value("snapshot sequence", lg1xx_fence_get_seq(fence), seq);
+   require_value("snapshot wait", lg1xx_fence_wait(fence, UINT64_MAX), done);
+   lg1xx_fence_destroy(fence);
+}
+
+static void
+scenario_last_submit(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_ctx *other = create_ctx(ws, true, "other_id");
+   struct lg1xx_submit *gfx = lg1xx_submit_create(ctx);
+   struct lg1xx_submit *dma = lg1xx_submit_create(other);
+   const uint32_t ib[] = { 0x84100001u, 0x84100002u, 0x84100003u,
+                           0x84100004u, 0x84100005u };
+
+   check_cs("submit create", gfx && dma && gfx != dma);
+   observe_expected("no_submit", !lg1xx_winsys_last_submit_fence(NULL) &&
+                    !lg1xx_winsys_last_submit_fence(ws), 1);
+   uint64_t seq = lg1xx_submit_gfx(gfx, &ib[0], 1, NULL, 0);
+   check_submit(gfx, "gfx_seq", seq, FIRST_CS_SEQ);
+   struct lg1xx_fence *saved = lg1xx_winsys_last_submit_fence(ws);
+   /* Each context ring has its own counter (gsgpu_ctx.c:298-320). */
+   const uint64_t dma_seq = FIRST_CS_SEQ - 1;
+   fake_kernel_set_next_seq(dma_seq);
+   seq = lg1xx_submit_xdma(dma, &ib[1], 1, NULL, 0);
+   check_submit(dma, "dma_seq", seq, dma_seq);
+   struct lg1xx_fence *latest = lg1xx_winsys_last_submit_fence(ws);
+   check_cs("distinct snapshots", saved != latest);
+   wait_snapshot(saved, FIRST_CS_SEQ, true);
+   wait_snapshot(latest, dma_seq, false);
+
+   seq = lg1xx_submit_gfx(gfx, &ib[2], 1, NULL, 0);
+   check_submit(gfx, "failed_seq", seq, 0);
+   wait_snapshot(lg1xx_winsys_last_submit_fence(ws), dma_seq, true);
+   fake_kernel_set_next_seq(0);
+   seq = lg1xx_submit_gfx(gfx, &ib[3], 1, NULL, 0);
+   check_submit(gfx, "zero_seq", seq, 0);
+   wait_snapshot(lg1xx_winsys_last_submit_fence(ws), dma_seq, true);
+   seq = lg1xx_submit_gfx(gfx, &ib[4], 1, NULL, 0);
+   check_submit(gfx, "retry_seq", seq, FIRST_CS_SEQ + 1);
+   wait_snapshot(lg1xx_winsys_last_submit_fence(ws), FIRST_CS_SEQ + 1, true);
+   require_value("DMA last_seq", lg1xx_submit_last_seq(dma), dma_seq);
+   lg1xx_submit_destroy(dma);
+   lg1xx_submit_destroy(gfx);
+   lg1xx_ctx_destroy(other);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1556,6 +1610,7 @@ static const struct {
    { "submit_update_fail", scenario_submit_update_fail },
    { "cs_submit_fail", scenario_cs_submit_fail },
    { "fence_wait", scenario_fence_wait },
+   { "last_submit", scenario_last_submit },
 };
 
 int

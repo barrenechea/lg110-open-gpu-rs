@@ -74,6 +74,8 @@ struct tracked_map {
 static struct tracked_map maps[MAX_MAP_ADDRESSES];
 static unsigned map_failures;
 static bool poison_maps;
+static bool override_seq;
+static uint64_t forced_seq;
 static bool check_fences;
 static int fake_fd = -1;
 static enum info_variant info_variant = INFO_NORMAL;
@@ -475,6 +477,13 @@ fake_bo_list(const char *fd_name, union drm_loonggpu_bo_list *list)
    return finish_ioctl(0);
 }
 
+void
+fake_kernel_set_next_seq(uint64_t seq)
+{
+   forced_seq = seq;
+   override_seq = true;
+}
+
 static int
 fake_cs(const char *fd_name, union drm_loonggpu_cs *cs)
 {
@@ -528,7 +537,8 @@ fake_cs(const char *fd_name, union drm_loonggpu_cs *cs)
    }
    if (fault_fires(DRM_IOCTL_LOONGGPU_CS, 0))
       return finish_ioctl(fault.err);
-   cs->out.handle = next_seq++;
+   cs->out.handle = override_seq ? forced_seq : next_seq++;
+   override_seq = false;
    line_add(" seq=%llu", cs->out.handle);
    return finish_ioctl(0);
 }

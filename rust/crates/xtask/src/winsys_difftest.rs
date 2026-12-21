@@ -219,6 +219,7 @@ const SUBMIT_CAPACITY: &str = "submit_capacity";
 const SUBMIT_UPDATE_FAIL: &str = "submit_update_fail";
 const CS_SUBMIT_FAIL: &str = "cs_submit_fail";
 const FENCE_WAIT: &str = "fence_wait";
+const LAST_SUBMIT: &str = "last_submit";
 
 const UPDATE_FAIL: Scenario = Scenario {
     name: SUBMIT_UPDATE_FAIL,
@@ -823,6 +824,33 @@ const SCENARIOS: &[Scenario] = &[
                 "released",
             ],
         )
+    },
+    Scenario {
+        name: LAST_SUBMIT,
+        fault: Some("CS:*:3:5"),
+        ioctl_lines: 49,
+        observations: &[
+            "ctx_id",
+            "other_id",
+            "no_submit",
+            "gfx_seq",
+            "dma_seq",
+            "failed_seq",
+            "zero_seq",
+            "retry_seq",
+        ],
+        failed_lines: &[(27, 5)],
+        expect_zero: &["failed_seq", "zero_seq"],
+        expect_nonzero: &[
+            "ctx_id",
+            "other_id",
+            "no_submit",
+            "gfx_seq",
+            "dma_seq",
+            "retry_seq",
+        ],
+        observes_device_info: false,
+        ..CREATE_DESTROY
     },
 ];
 
@@ -1575,6 +1603,16 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
             Unmap("1"),
         ],
         "ctx_cpu_fail" => &[FAIL],
+        LAST_SUBMIT => &[
+            Map("1"),
+            Map("2"),
+            Map("3"),
+            Map("4"),
+            Unmap("2"),
+            Unmap("4"),
+            Unmap("1"),
+            Unmap("3"),
+        ],
         "ctx_free_fail"
         | "ctx_gfx_fail"
         | "ctx_gfx_map_fail"
@@ -1617,17 +1655,24 @@ fn uses_context(name: &str) -> bool {
         || name.starts_with("cs_")
         || matches!(
             name,
-            SUBMIT_LIVE | SUBMIT_SYNC | SUBMIT_CAPACITY | SUBMIT_UPDATE_FAIL | FENCE_WAIT
+            SUBMIT_LIVE
+                | SUBMIT_SYNC
+                | SUBMIT_CAPACITY
+                | SUBMIT_UPDATE_FAIL
+                | FENCE_WAIT
+                | LAST_SUBMIT
         )
 }
 
 const GFX: u64 = 0x1_0106_0000;
 const DMA: u64 = 0x1_0109_0000;
+const BASE: u64 = 1 << 32;
+const SIZE: u64 = 196_608;
+const FIRST_CS_SEQ: u64 = 0x1_0000_0011;
 
 fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
-    const BASE: u64 = 1 << 32;
-    const SIZE: u64 = 196_608;
     let expected: &[u64] = match name {
+        LAST_SUBMIT => &[GFX, DMA, BASE, BASE + SIZE],
         "ctx_lifetime" => &[
             BASE,
             BASE + SIZE,
@@ -1655,32 +1700,46 @@ fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
     if addresses != expected {
         return Err(format!("ring VAs {addresses:#x?}, expected {expected:#x?}"));
     }
-    if name == FENCE_WAIT {
-        check_fence_waits(record)?;
+    if matches!(name, FENCE_WAIT | LAST_SUBMIT) {
+        check_fence_waits(record, name)?;
     }
     let submissions = match name {
         CS_FLUSH | SUBMIT_UPDATE_FAIL | CS_SUBMIT_FAIL => 3,
         SUBMIT_SYNC => 6,
+        LAST_SUBMIT => 5,
         SUBMIT_CAPACITY => 1,
         _ => return check_ctx_lists(record, name),
     };
     check_submissions(record, name, submissions)
 }
 
-fn check_fence_waits(record: &str) -> Result<(), String> {
-    let seq = 0x1_0000_0077_u64;
-    let expected = [
-        (45_000_000_123, 0, "status=0 ret=0 errno=0"),
-        (0x2_0000_0022, 2, "status=1 ret=0 errno=0"),
-        (0x3_0000_0033, 2, "ret=-1 errno=5"),
-        (u64::MAX, 2, "status=0 ret=0 errno=0"),
-        (1, 2, "status=0 ret=0 errno=0"),
-    ]
-    .map(|(timeout, ip, result)| {
+fn check_fence_waits(record: &str, name: &str) -> Result<(), String> {
+    const DONE: &str = "status=0 ret=0 errno=0";
+    const BUSY: &str = "status=1 ret=0 errno=0";
+    let cases: &[(u64, u64, u32, u32, &str)] = if name == LAST_SUBMIT {
+        const SEQ: u64 = FIRST_CS_SEQ;
+        &[
+            (SEQ, u64::MAX, 0, 71, DONE),
+            (SEQ - 1, u64::MAX, 2, 72, BUSY),
+            (SEQ - 1, u64::MAX, 2, 72, DONE),
+            (SEQ - 1, u64::MAX, 2, 72, DONE),
+            (SEQ + 1, u64::MAX, 0, 71, DONE),
+        ]
+    } else {
+        const SEQ: u64 = 0x1_0000_0077_u64;
+        &[
+            (SEQ, 45_000_000_123, 0, 71, DONE),
+            (SEQ, 0x2_0000_0022, 2, 71, BUSY),
+            (SEQ, 0x3_0000_0033, 2, 71, "ret=-1 errno=5"),
+            (SEQ, u64::MAX, 2, 71, DONE),
+            (SEQ, 1, 2, 71, DONE),
+        ]
+    };
+    let expected: Vec<_> = cases.iter().map(|(seq, timeout, ip, ctx, result)| {
         format!(
-            "ioctl WAIT_CS fd=dup handle={seq} timeout={timeout} ip={ip} instance=0 ring=0 ctx=71 {result}"
+            "ioctl WAIT_CS fd=dup handle={seq} timeout={timeout} ip={ip} instance=0 ring=0 ctx={ctx} {result}"
         )
-    });
+    }).collect();
     let waits: Vec<_> = record
         .lines()
         .filter(|line| line.starts_with("ioctl WAIT_CS "))
@@ -1701,7 +1760,7 @@ fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(),
         .lines()
         .find(|line| line.starts_with("ioctl CTX fd=dup op=1 "))
         .ok_or("missing CTX allocation")?;
-    let ctx = token(alloc, "out=")?;
+    let first_ctx = token(alloc, "out=")?;
     let mut calls = record
         .lines()
         .filter(|line| line.starts_with("ioctl BO_LIST ") || line.starts_with("ioctl CS "));
@@ -1712,9 +1771,14 @@ fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(),
         }
         Ok(())
     };
-    let mut seq = 0x1_0000_0011_u64;
+    let mut seq = FIRST_CS_SEQ;
     for i in 0..submissions {
-        let mut handles = vec![FENCE + 1, FENCE + 2, FENCE];
+        let (ctx, list_id, fence) = match (name, i) {
+            (LAST_SUBMIT, 1) => ("72", 302, FENCE + 3),
+            (LAST_SUBMIT, _) => ("71", 301, FENCE),
+            _ => (first_ctx, 301, FENCE),
+        };
+        let mut handles = vec![fence + 1, fence + 2, fence];
         match (name, i) {
             (CS_FLUSH, _) => handles.extend([75, 74]),
             (SUBMIT_SYNC, 0 | 2 | 5) => handles.extend([72, 73]),
@@ -1726,7 +1790,11 @@ fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(),
             .iter()
             .map(|handle| format!("{handle}:0"))
             .collect::<Vec<_>>();
-        let (op, handle) = if i == 0 { (0, 0) } else { (2, 301) };
+        let (op, handle) = if i == 0 || (name == LAST_SUBMIT && i == 1) {
+            (0, 0)
+        } else {
+            (2, list_id)
+        };
         let list = format!(
             "ioctl BO_LIST fd=dup op={op} handle={handle} count={} size=8 ptr=1 entries={}",
             entries.len(),
@@ -1736,15 +1804,17 @@ fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(),
             check(&format!("{list}{FAIL}"))?;
             continue;
         }
-        check(&format!("{list} out=301{OK}"))?;
+        check(&format!("{list} out={list_id}{OK}"))?;
         let (va, ip) = match (name, i) {
             (CS_FLUSH, 2) | (SUBMIT_SYNC, 5) => (DMA, 2),
+            (LAST_SUBMIT, 1) => (BASE + SIZE, 2),
             _ => (GFX, 0),
         };
         let (flags, offset, bytes) = match name {
             CS_FLUSH => (3, 32, if i == 0 { 16 } else { 8 }),
             SUBMIT_SYNC if va == DMA => (0, 16, 64),
             SUBMIT_SYNC => (0, 0, 32),
+            LAST_SUBMIT if ip == 2 => (0, 16, 8),
             _ => (0, 0, 8),
         };
         let (n, sync) = match (name, i) {
@@ -1754,17 +1824,29 @@ fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(),
             _ => (2, ""),
         };
         let cs = format!(
-            "ioctl CS fd=dup ctx={ctx} list=301 n={n} pad=0 ib=1:8:0:{flags}:{va}:{bytes}:{ip}:0:0 \
-             fence=2:2:{FENCE}:{offset}{sync}"
+            "ioctl CS fd=dup ctx={ctx} list={list_id} n={n} pad=0 ib=1:8:0:{flags}:{va}:{bytes}:{ip}:0:0 \
+             fence=2:2:{fence}:{offset}{sync}"
         );
-        if name == CS_SUBMIT_FAIL && i == 1 {
-            check(&format!("{cs}{FAIL}"))?;
-        } else {
-            check(&format!("{cs} seq={seq}{OK}"))?;
-            seq += 1;
+        match (name, i) {
+            (CS_SUBMIT_FAIL, 1) | (LAST_SUBMIT, 2) => check(&format!("{cs}{FAIL}"))?,
+            (LAST_SUBMIT, 1) => check(&format!("{cs} seq={}{OK}", FIRST_CS_SEQ - 1))?,
+            (LAST_SUBMIT, 3) => check(&format!("{cs} seq=0{OK}"))?,
+            _ => {
+                check(&format!("{cs} seq={seq}{OK}"))?;
+                seq += 1;
+            }
         }
     }
-    check("ioctl BO_LIST fd=dup op=1 handle=301 count=0 size=8 ptr=0 entries= ret=0 errno=0")?;
+    let lists: &[u32] = if name == LAST_SUBMIT {
+        &[302, 301]
+    } else {
+        &[301]
+    };
+    for handle in lists {
+        check(&format!(
+            "ioctl BO_LIST fd=dup op=1 handle={handle} count=0 size=8 ptr=0 entries={OK}"
+        ))?;
+    }
     if let Some(extra) = calls.next() {
         return Err(format!("unexpected call after BO_LIST destroy: {extra}"));
     }
@@ -1944,6 +2026,7 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
     if uses_context(scenario.name) {
         let rings = match scenario.name {
             "ctx_lifetime" => 4,
+            LAST_SUBMIT => 2,
             "ctx_free_fail" | "ctx_list" | "ctx_list_retry" | "ctx_list_destroy_fail" => 1,
             name => usize::from(!name.starts_with("ctx_")),
         };
@@ -1973,7 +2056,7 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
             ),
             (
                 "lg1xx: CS failed:",
-                usize::from(scenario.name == CS_SUBMIT_FAIL),
+                usize::from(matches!(scenario.name, CS_SUBMIT_FAIL | LAST_SUBMIT)),
             ),
         ] {
             let seen = stderr.matches(tag).count();

@@ -248,6 +248,13 @@ lg1xx_ctx_bo_list_create(struct lg1xx_ctx *ctx)
 }
 
 struct lg1xx_fence *
+lg1xx_winsys_last_submit_fence(struct lg1xx_winsys *ws)
+{
+   return (struct lg1xx_fence *)lg1xx_rs_device_last_submit_fence(
+      (const lg1xx_rs_device *)ws);
+}
+
+struct lg1xx_fence *
 lg1xx_fence_create(struct lg1xx_ctx *ctx, uint64_t seq)
 {
    return (struct lg1xx_fence *)lg1xx_rs_fence_create(
