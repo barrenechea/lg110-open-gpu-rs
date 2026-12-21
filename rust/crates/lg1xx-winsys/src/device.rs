@@ -109,7 +109,7 @@ pub(crate) fn env_knob_on(name: &str) -> bool {
 
 /// Lock a mutex, recovering from poison. The C has no poison concept, so the
 /// registry lock always works, and recovering matches that.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -212,10 +212,9 @@ static VA_SHARES: Mutex<Vec<Arc<VaShareEntry>>> = Mutex::new(Vec::new());
 #[derive(Debug)]
 pub struct Device {
     /// The dup'd descriptor, owned so the screen lifetime is independent of the
-    /// loader (`lg1xx_winsys.c:403`). The `OwnedFd` closes it on drop, matching
-    /// the C `close(ws->fd)` in `lg1xx_winsys_destroy` (`:486`).
-    pub(crate) fd: OwnedFd,
-    pub(crate) handles: HandleTable,
+    /// loader (`lg1xx_winsys.c:403`).
+    pub(crate) fd: Arc<OwnedFd>,
+    pub(crate) handles: Arc<HandleTable>,
     pub(crate) info: DeviceInfo,
     /// The VA manager (`lg1xx_winsys.c:201`). Private mode owns a manager,
     /// shared mode aliases the registry entry's manager.
@@ -254,20 +253,31 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// Returns `Err` when the dup of the caller fd fails, matching the C NULL
-    /// return from the dup failure, or when the VA manager seed fails, matching
-    /// the C NULL return from the manager init failure.
+    /// Returns `Err` if the dup or VA manager seed fails, or if Linux cannot
+    /// determine which live DRM file owns the GEM handles on `x86_64` or `loongarch64`.
     pub fn new(fd: impl AsFd) -> std::io::Result<Device> {
         // Borrow the caller fd so the dup does not consume it. The seed fstat's
         // and keys the registry on the original fd, matching the C passing `fd`
         // (not `ws->fd`) to `lg1xx_va_share_acquire` at lg1xx_winsys.c:435.
-        let owned = fcntl_dupfd_cloexec(&fd, 0)?;
+        let owned = Arc::new(fcntl_dupfd_cloexec(&fd, 0)?);
+        #[cfg(all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            any(target_arch = "x86_64", target_arch = "loongarch64")
+        ))]
+        let handles = crate::drm_file::handles(&owned)?;
+        #[cfg(not(all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            any(target_arch = "x86_64", target_arch = "loongarch64")
+        )))]
+        let handles = Arc::default();
         let mut info = DeviceInfo::default();
         query_dev_info(&owned, &mut info);
         let vamgr = seed_vamgr(fd, &info)?;
         Ok(Device {
             fd: owned,
-            handles: HandleTable::default(),
+            handles,
             info,
             vamgr,
             last_submit_seq: AtomicU64::new(0),
@@ -619,10 +629,8 @@ impl Device {
 impl Drop for Device {
     /// Mirror of the C `lg1xx_winsys_destroy` (`lg1xx_winsys.c:465`): release
     /// the shared registry reference in shared mode, else the private manager
-    /// drops with the struct. The fd closes through the `OwnedFd` field. The
-    /// fields drop in declaration order, so the fd closes ahead of the private
-    /// manager, the reverse of the C order (destroy `ws->vamgr` at `:483`, then
-    /// `close(ws->fd)` at `:486`), harmless because the `VaManager` holds no fd.
+    /// drops with the struct. A concurrent file comparison can keep the fd
+    /// open until it releases its reference. The VA manager holds no fd.
     /// In shared mode the registry owns the manager and the last release frees
     /// it. In private mode the `VaManager` drops its `Vec`s, the C
     /// `lg1xx_vamgr_destroy` (`:322`). The C dumps the T-WAIT-TRACE stats at the
@@ -1121,7 +1129,7 @@ mod tests {
     fn va_share_registry_find_or_create_and_release() {
         // The registry keys on the fd number plus the fstat identity, and test
         // fds are recycled, so a parallel /dev/null entry can match a reused
-        // fd. /dev/zero has its own identity and no other test opens it.
+        // fd. No other test acquires a VA manager for /dev/zero.
         let fd = rustix::fs::open(
             "/dev/zero",
             rustix::fs::OFlags::RDONLY,

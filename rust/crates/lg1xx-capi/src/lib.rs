@@ -150,8 +150,8 @@ pub struct SubmitSyncC {
 /// Mirrors the C `lg1xx_winsys_create` (`lg1xx_winsys.c:396`): dups the caller
 /// fd, queries the device info and seeds the VA manager. On success returns the
 /// device handle the C side holds as an opaque `lg1xx_rs_device *`. On failure
-/// returns NULL, matching the C NULL return from the dup failure (`:407`) and
-/// the VA manager init failure (`:452`).
+/// returns NULL. In addition to dup and VA manager failures, this includes
+/// ambiguous DRM file identity on Linux `x86_64` and `loongarch64`.
 ///
 /// The device is an [`Arc<Device>`] so a BO can share it, the C `bo->ws` shared
 /// pointer (`lg1xx_winsys.c:561`). Each [`Bo`] retains the device.
@@ -233,12 +233,10 @@ pub unsafe extern "C" fn lg1xx_rs_device_info(dev: *const Device) -> *const Devi
 /// Destroy the device over the C ABI.
 ///
 /// Mirrors the C `lg1xx_winsys_destroy` (`lg1xx_winsys.c:466`). A NULL handle is
-/// a no-op, the C `if (!ws) return`. Releases the [`Arc<Device>`] reference the
-/// create stored, and at a zero strong count the [`Device`] `Drop` runs, the
-/// wait-trace dump, the VA manager release and the fd close,
-/// matching the C destroy body. A BO still holding an `Arc<Device>` keeps the
-/// device alive until it is released, the Rust shared-ownership form of the C
-/// `bo->ws` pointer.
+/// a no-op. Each BO retains its device. The last [`Arc<Device>`] release
+/// dumps wait traces and releases the VA manager and private descriptor.
+/// A concurrent file comparison can keep that descriptor open until the
+/// comparison ends.
 ///
 /// # Safety
 ///
@@ -250,10 +248,7 @@ pub unsafe extern "C" fn lg1xx_rs_device_destroy(dev: *mut Device) {
     if dev.is_null() {
         return;
     }
-    // SAFETY: dev is non-NULL per the check above and points to the Arc the
-    // create stored, so from_raw reclaims it and the drop runs the Device Drop
-    // when the strong count reaches zero, the wait-trace dump, the VA manager
-    // release and the fd close.
+    // SAFETY: the caller transfers one live, non-null raw Arc reference.
     unsafe { drop(Arc::from_raw(dev)) };
 }
 
@@ -605,8 +600,8 @@ pub unsafe extern "C" fn lg1xx_rs_bo_create(
 ///
 /// Mirrors the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). A NULL handle is a
 /// no-op, the C `if (!bo) return` (`:591`). The last [`Arc`] releases the
-/// BO's GPU VA and CPU mapping. Only the last BO for this GEM handle on
-/// this device closes it.
+/// BO's GPU VA and CPU mapping. The last BO for a handle in its table
+/// closes it. See [`lg1xx_winsys::bo`] for the table scope by target.
 ///
 /// # Safety
 ///

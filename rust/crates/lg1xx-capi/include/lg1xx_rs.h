@@ -183,9 +183,9 @@ struct lg1xx_rs_device_info {
 
 /* Create a device over the C ABI, mirroring the C lg1xx_winsys_create
  * (lg1xx_winsys.c:396). Dups the caller fd, queries the device info and seeds
- * the VA manager. Returns the device handle, or NULL when the dup or the VA
- * manager seed fails, matching the C NULL return from the dup failure (:407)
- * and the manager init failure (:452). */
+ * the VA manager. Returns NULL on dup or manager failure. On Linux x86_64
+ * and LoongArch64 this also fails if the winsys cannot tell whether another
+ * device shares the same open DRM file. */
 lg1xx_rs_device *lg1xx_rs_device_new(int fd);
 
 /* Return the device fd, mirroring the C lg1xx_winsys_fd (lg1xx_winsys.c:460).
@@ -200,10 +200,9 @@ int lg1xx_rs_device_fd(const lg1xx_rs_device *dev);
 const struct lg1xx_rs_device_info *lg1xx_rs_device_info(const lg1xx_rs_device *dev);
 
 /* Destroy the device, mirroring the C lg1xx_winsys_destroy (lg1xx_winsys.c:466).
- * A NULL handle is a no-op, the C if (!ws) return. Releases the Arc reference
- * the create stored, and at a zero strong count runs the Rust Device Drop: the
- * wait-trace dump, the VA manager release and the fd close. A BO still holding
- * the device keeps it alive until released. */
+ * A NULL handle is a no-op. Each BO retains its device. The last release
+ * dumps wait traces and releases the VA manager and private fd. A concurrent
+ * file comparison can keep the fd open until the comparison ends. */
 void lg1xx_rs_device_destroy(lg1xx_rs_device *dev);
 
 /* Reserve a VMID for the device, mirroring the C lg1xx_winsys_reserve_vmid
@@ -275,7 +274,9 @@ lg1xx_rs_bo *lg1xx_rs_bo_create(const lg1xx_rs_device *dev, uint64_t size,
 /* Destroy a buffer object, mirroring the C lg1xx_bo_destroy
  * (lg1xx_winsys.c:587). A NULL handle is a no-op, the C if (!bo) return.
  * The last reference releases this BO's GPU VA and CPU mapping.
- * Only the last BO for this GEM handle on this device closes it. */
+ * Only the last BO for a handle in its table closes it. Linux x86_64 and
+ * LoongArch64 share a table per open DRM file within the winsys. Other
+ * targets keep a table per device. */
 void lg1xx_rs_bo_destroy(lg1xx_rs_bo *bo);
 
 /* Move a BO reference into a slot, mirroring the C lg1xx_bo_reference
@@ -382,7 +383,7 @@ int lg1xx_rs_bo_export_fd(const lg1xx_rs_bo *bo);
  * device, backfills the size from the creation info under G5 and runs the S4
  * opt-in map probe. The C carries no NULL-handle guard on the winsys, so the
  * device must be valid. Release each returned BO separately, even if
- * multiple imports on this device share a GEM handle. */
+ * the imports share a GEM handle. See lg1xx_rs_bo_destroy for ownership. */
 lg1xx_rs_bo *lg1xx_rs_bo_import_fd(const lg1xx_rs_device *dev, int fd);
 
 /* Mirror of the C struct lg1xx_bo_info (lg1xx_winsys.h:192): the creation info

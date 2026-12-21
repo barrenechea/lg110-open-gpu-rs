@@ -20,10 +20,10 @@
 //! `va_map` and `va_unmap` over `GEM_VA`. Unit 15g lands the T-VA-FREE path in
 //! `va_unmap`, returning the VA interval to the manager under `LG1XX_VA_FREE`.
 //! Each BO owns its mappings until its last `Arc` drops.
-//! Only the last BO for a handle on a device
-//! issues `GEM_CLOSE`. Unit 15p lands the wait-idle, the metadata, the prime
-//! export/import and the reference listed above, the reference the `Arc` clone
-//! and move, shared with the C `lg1xx_fence_reference` (`:1419`) in `fence.rs`.
+//! On Linux `x86_64` and `loongarch64` the winsys shares a GEM handle table
+//! per open DRM file. Other targets keep a table per device. Only the last
+//! BO for a handle in its table issues `GEM_CLOSE`. Unit 15p added waits,
+//! metadata, PRIME transfers and reference updates.
 //! The create-failure `fprintf` (`:577`),
 //! the map diagnostics (`:689`, `:711`, `:718`), the va-map diagnostics (`:748`)
 //! and the unmap-failure trace (`:786`) print through the log sink (unit 16f,
@@ -214,7 +214,7 @@ impl Bo {
     /// struct (`:972`) and sets the map to `MAP_FAILED` (`:979`), so the port
     /// starts the size, the VA and the map at 0, 0 and `None`.
     /// Keep the handle live on this device through the call. The BO takes
-    /// over responsibility for closing it, shared with other BOs on the device.
+    /// over closing it, shared with other BOs in the same handle table.
     #[must_use]
     pub fn from_handle(device: Arc<Device>, handle: u32) -> Arc<Bo> {
         device.handles.register(handle);
@@ -796,8 +796,8 @@ impl Bo {
     /// non-zero, best-effort. The S4 probe (`:950` to `:963`) maps a fresh
     /// mapping under `LG1XX_IMPORT_MAP_CHK` and drops it, and the C `fprintf`
     /// diagnostics (`:955`, `:958`) print through the log sink on the probe's
-    /// failure and success branches. A repeated import on this device shares
-    /// ownership of the handle and keeps separate mappings.
+    /// failure and success branches. Imports in the same handle table
+    /// share ownership of the handle and keep separate mappings.
     ///
     /// # Errors
     ///
@@ -965,7 +965,7 @@ pub fn lg1xx_bo_reference(dst: &mut Option<Arc<Bo>>, src: Option<Arc<Bo>>) {
 /// decrements `refcnt` and returns early while it is still above zero, then at
 /// zero unmaps the GPU VA, munmaps the CPU mapping, fires `GEM_CLOSE` on the
 /// handle and frees the struct. The last `Arc` releases this BO's mappings.
-/// Only the last BO for the handle on this device closes it.
+/// Only the last BO for the handle in its table closes it.
 impl Drop for Bo {
     fn drop(&mut self) {
         // The C guards `if (bo->va)` at lg1xx_winsys.c:598 before the va

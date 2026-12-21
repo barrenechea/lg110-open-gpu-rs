@@ -245,6 +245,7 @@ const PRIME_ZERO: &str = "prime_zero";
 const PRIME_REPEAT: &str = "prime_repeat";
 const PRIME_SELF: &str = "prime_self";
 const PRIME_WRAP: &str = "prime_wrap";
+const PRIME_DUP: &str = "prime_dup";
 const FIRST_BO: u32 = 0x8123_0501;
 const IMPORTED: u32 = FIRST_BO + 63;
 const PRIME_PAIR: Scenario = Scenario {
@@ -1010,6 +1011,12 @@ const SCENARIOS: &[Scenario] = &[
         name: PRIME_WRAP,
         ioctl_lines: 8,
         failed_lines: &[(7, 2)],
+        ..PRIME_PAIR
+    },
+    Scenario {
+        name: PRIME_DUP,
+        ioctl_lines: 14,
+        failed_lines: &[(13, 2)],
         ..PRIME_PAIR
     },
 ];
@@ -2230,7 +2237,7 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
 
 fn prime_pair_handle(name: &str) -> Option<u32> {
     match name {
-        PRIME_REPEAT | PRIME_WRAP => Some(IMPORTED),
+        PRIME_REPEAT | PRIME_WRAP | PRIME_DUP => Some(IMPORTED),
         PRIME_SELF => Some(FIRST_BO),
         _ => None,
     }
@@ -2264,9 +2271,9 @@ fn check_prime(c: &Record, name: &str) -> Result<(), String> {
     };
     let close = |handle| format!("{} {OK}", prime_close(handle));
     let mut expected = match name {
-        PRIME_REPEAT | PRIME_WRAP => {
+        PRIME_REPEAT | PRIME_WRAP | PRIME_DUP => {
             let mut calls = vec![imported(903), info(IMPORTED, 65_536, 16_384)];
-            if name == PRIME_REPEAT {
+            if name != PRIME_WRAP {
                 calls.extend_from_within(..);
             }
             calls
@@ -2340,7 +2347,8 @@ fn check_prime(c: &Record, name: &str) -> Result<(), String> {
 
 fn check_prime_output(c: &Record, name: &str, expected: &[String]) -> Result<(), String> {
     let mut calls = c.text.lines().filter(|line| line.starts_with("ioctl "));
-    for _ in 0..CREATE_DESTROY.ioctl_lines {
+    let devices = if name == PRIME_DUP { 2 } else { 1 };
+    for _ in 0..devices * CREATE_DESTROY.ioctl_lines {
         let next = calls.next();
         if !next.is_some_and(|line| line.starts_with("ioctl INFO ")) {
             return Err("missing INFO before PRIME calls".to_owned());

@@ -5,11 +5,8 @@
 //! through ioctls and owns the buffer objects, the VA manager, the contexts,
 //! the command submissions, the fences and the sync objects.
 //!
-//! It is a boundary crate, so `unsafe` is allowed at the rustix sites, each a
-//! small audited wrapper with a `// SAFETY:` comment. Unlike `lg1xx-hw`, which
-//! is pure computation over `no_std` with `forbid(unsafe_code)`, this crate
-//! will use the standard library for the file descriptors, the locks and the
-//! heap the C reference uses.
+//! The audited unsafe boundary includes rustix calls and the Linux `fcntl`
+//! and `kcmp` calls that compare open file descriptions.
 //!
 //! Unit 15a lands the crate skeleton and the ioctl retry layer, the
 //! `lg1xx_ioctl` wrapper every winsys call goes through. Unit 15b lands the
@@ -64,6 +61,12 @@ pub mod bo;
 pub mod cs;
 pub mod ctx;
 pub mod device;
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "loongarch64")
+))]
+mod drm_file;
 pub mod fence;
 mod ioctl;
 pub mod submit;
