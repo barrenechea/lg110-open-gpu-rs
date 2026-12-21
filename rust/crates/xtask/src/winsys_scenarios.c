@@ -1193,6 +1193,56 @@ scenario_cs_dma_retry(void)
    destroy_and_observe(ws);
 }
 
+static void
+scenario_submit_null_ctx(void)
+{
+   struct lg1xx_submit *submit = lg1xx_submit_create(NULL);
+   struct lg1xx_submit *other = lg1xx_submit_create(NULL);
+   const struct lg1xx_submit_sync sync = {
+      .num_syncobj_in = 1,
+      .num_syncobj_out = 2,
+   };
+
+   observe_expected("empty_handles", submit && other && submit != other, 1);
+   lg1xx_submit_destroy(other);
+   observe_expected("empty_gfx", lg1xx_submit_gfx(submit, NULL, 1, NULL, 1), 0);
+   observe_expected("empty_sync",
+                    lg1xx_submit_gfx_sync(submit, NULL, 1, NULL, 1, &sync), 0);
+   observe_expected("empty_dma", lg1xx_submit_xdma(submit, NULL, 1, NULL, 1), 0);
+   observe_expected("empty_fence",
+                    lg1xx_submit_read_fence(submit, LOONGGPU_HW_IP_GFX), 0);
+   observe_expected("empty_seq", lg1xx_submit_last_seq(submit), 0);
+   lg1xx_submit_destroy(submit);
+   lg1xx_submit_destroy(NULL);
+}
+
+static void
+scenario_submit_live(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_submit *submit = lg1xx_submit_create(ctx);
+   const uint32_t words[] = {
+      [0] = 0x81234567u, [1] = 0x12345678u, [4] = 0x2468ace0u,
+      [16] = 0xfedcba98u, [17] = 0x76543210u,
+   };
+   const uint32_t ib = 0x31415926u;
+
+   check_cs("submit create", submit != NULL);
+   memcpy(fake_kernel_bo_map(FIRST_BO_HANDLE, 16384), words, sizeof(words));
+   observe_expected("gfx_fence",
+                    lg1xx_submit_read_fence(submit, LOONGGPU_HW_IP_GFX), words[0]);
+   observe_expected("dma_fence",
+                    lg1xx_submit_read_fence(submit, LOONGGPU_HW_IP_DMA), words[16]);
+   observe_expected("initial_seq", lg1xx_submit_last_seq(submit), 0);
+   set_map_retry("1");
+   observe_expected("map_failed_seq", lg1xx_submit_gfx(submit, &ib, 1, NULL, 0), 0);
+   observe_expected("final_seq", lg1xx_submit_last_seq(submit), 0);
+   lg1xx_submit_destroy(submit);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1261,6 +1311,8 @@ static const struct {
    { "cs_bos", scenario_cs_bos },
    { "cs_create_retry", scenario_cs_create_retry },
    { "cs_dma_retry", scenario_cs_dma_retry },
+   { "submit_null_ctx", scenario_submit_null_ctx },
+   { "submit_live", scenario_submit_live },
 };
 
 int

@@ -74,8 +74,8 @@
 //! xdma, read-fence and last-seq, mirroring the C `lg1xx_submit_create`,
 //! `lg1xx_submit_destroy`, `lg1xx_submit_gfx`, `lg1xx_submit_gfx_sync`,
 //! `lg1xx_submit_xdma`, `lg1xx_submit_read_fence` and `lg1xx_submit_last_seq`
-//! (`lg1xx_winsys.c`). The submit handle is a `Box<Submit>` single owner, the C
-//! submit has no refcnt, and the submit destroy mirrors the C `FREE(submit)`
+//! (`lg1xx_winsys.c`). Each handle owns a `Box<Option<Submit>>`.
+//! Destroy releases it like the C `FREE(submit)`
 //! (`:2045`). The sync struct mirrors the C `lg1xx_submit_sync`
 //! (`lg1xx_winsys.h:392`) as a pointer-plus-count pair over the Rust
 //! `SubmitSync` slices.
@@ -1787,13 +1787,13 @@ unsafe fn clone_bo_array(bos: *const *mut Bo, num_bos: u32) -> Vec<Arc<Bo>> {
 /// (`lg1xx_winsys.h:390`). The C `submit_core` passes the array pointer to the
 /// ioctl only when the count is non-zero (`lg1xx_winsys.c:1957`, `:1964`), so a
 /// zero count yields an empty slice and the null array pointer is never passed.
-/// A non-zero count means the pointer is valid for that many u32 values, the C
-/// contract.
 ///
 /// # Safety
 ///
-/// `ptr` must be NULL or point to `count` initialized `u32` values, non-null when
-/// `count` is greater than zero, all alive for the duration of the submit call.
+/// For a positive count, `ptr` must point to that many aligned, initialized
+/// `u32` values in one allocation. Keep them readable and unmodified for
+/// the returned lifetime, including during writes to the ring.
+/// A zero count ignores `ptr`.
 unsafe fn borrow_sync<'a>(ptr: *const u32, count: u32) -> &'a [u32] {
     // INFALLIBLE: the u32 count fits usize on every supported target, so the
     // try_from never fails and the fallback is unreachable.
@@ -1808,91 +1808,73 @@ unsafe fn borrow_sync<'a>(ptr: *const u32, count: u32) -> &'a [u32] {
     } else {
         ptr
     };
-    // SAFETY: base is non-null and aligned, and valid for len values per the
-    // contract above, so from_raw_parts is in range.
+    // SAFETY: The caller provides one immutable, aligned array or the empty
+    // slice uses an aligned dangling pointer. A u32 count fits both 64-bit targets.
     unsafe { std::slice::from_raw_parts(base, len) }
 }
 
 /// Create a submit handle over the C ABI.
 ///
-/// Mirrors the C `lg1xx_submit_create` (`lg1xx_winsys.c:2032`): the C
-/// CALLOCs the submit (`:2034`), returns NULL on the calloc failure (`:2036` to
-/// `:2037`), sets `submit->ctx = ctx` (`:2038`) and returns it. The port feeds
-/// the capi ctx handle to [`Submit::create`] (`submit.rs:104`), which clones the
-/// `Arc<Ctx>`, zeroes `last_seq` and stores the ctx, and `Box::into_raw`s the
-/// result. The C CALLOC failure is the `Box::new` abort, the documented
-/// allocation divergence, the [`lg1xx_rs_cs_create`] precedent. The C stores the
-/// ctx with no NULL check (`:2038`), a store that does not deref it, so a NULL
-/// ctx is defined in the C and the C `submit_ring` guards `!submit->ctx`
-/// (`:2056`), while the port `arc_clone` derefs the ctx and a NULL ctx is UB on
-/// the port side, the contract requiring a valid handle.
+/// A NULL context gives a non-NULL handle without a context, as in
+/// `lg1xx_winsys.c:2038`. Allocation failure aborts where C returns NULL.
 ///
 /// # Safety
 ///
-/// `ctx` must be a valid context handle returned by [`lg1xx_rs_ctx_create`] and
-/// not yet destroyed. The caller owns the returned handle and releases it with
-/// [`lg1xx_rs_submit_destroy`].
+/// `ctx` must be NULL or a live handle from [`lg1xx_rs_ctx_create`].
+/// Release the returned handle once with [`lg1xx_rs_submit_destroy`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lg1xx_rs_submit_create(ctx: *const Ctx) -> *mut Submit {
-    // SAFETY: ctx is a valid context handle per the contract, arc_clone shares
-    // the ctx Arc, the C stores it at lg1xx_winsys.c:2038 with no NULL check.
-    let ctx_arc = unsafe { arc_clone(ctx.cast_mut()) };
-    Box::into_raw(Box::new(Submit::create(&ctx_arc)))
+pub unsafe extern "C" fn lg1xx_rs_submit_create(ctx: *const Ctx) -> *mut Option<Submit> {
+    let submit = if ctx.is_null() {
+        None
+    } else {
+        // SAFETY: The non-NULL handle keeps the context Arc alive for the clone.
+        let ctx_arc = unsafe { arc_clone(ctx.cast_mut()) };
+        Some(Submit::create(&ctx_arc))
+    };
+    Box::into_raw(Box::new(submit))
 }
 
 /// Destroy a submit handle over the C ABI.
 ///
-/// Mirrors the C `lg1xx_submit_destroy` (`lg1xx_winsys.c:2043`). The C
-/// `FREE(submit)` (`:2045`) is `os_free` (`util/u_memory.h:50`), the stdc
-/// `os_free` being `free` (`util/os_memory_stdc.h:43`), and `free(NULL)` is a
-/// no-op, so the C tolerates a NULL handle with no explicit guard. The port
-/// guards NULL to keep the null arm a no-op too, because the Rust [`Submit`]
-/// holds an `Arc<Ctx>` (`submit.rs:90`) and `Box::from_raw(NULL)` followed by the
-/// drop would null-dereference the Arc to release it, which `free(NULL)` does
-/// not do. The non-NULL arm reclaims the [`Box`] the create stored, so its drop
-/// runs: the `Arc<Ctx>` clone is released, one context reference, the
-/// shared-ownership strengthening the C borrowed `submit->ctx` pointer does not
-/// have, the [`lg1xx_rs_cs_destroy`] precedent.
+/// NULL is a no-op like `FREE(submit)` in `lg1xx_winsys.c:2045`.
 ///
 /// # Safety
 ///
-/// `submit` must be NULL or a valid submit handle returned by
-/// [`lg1xx_rs_submit_create`] and not yet destroyed. The NULL arm returns
-/// without a reclaim. The non-NULL arm reclaims the Box and runs the drop.
+/// `submit` must be NULL or a live handle from [`lg1xx_rs_submit_create`].
+/// No other access may overlap destruction.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lg1xx_rs_submit_destroy(submit: *mut Submit) {
+pub unsafe extern "C" fn lg1xx_rs_submit_destroy(submit: *mut Option<Submit>) {
     if submit.is_null() {
         return;
     }
-    // SAFETY: submit is non-NULL per the check above and points to the Box the
-    // create stored, so from_raw reclaims it and the drop releases the ctx Arc.
+    // SAFETY: This reclaims the unique Box from create exactly once.
     unsafe { drop(Box::from_raw(submit)) };
 }
 
-/// Submit an indirect buffer on the GFX ring. A NULL submit returns zero
-/// as in `lg1xx_winsys.c:2056`.
+/// Submit an indirect buffer on the GFX ring.
 ///
 /// # Safety
 ///
-/// For a live submit, give the call exclusive access to the handle. If the BO
-/// count is positive, supply a readable array of that many pointers in `bos`.
+/// Supply NULL or a live handle with exclusive access, even without a context.
+/// A NULL handle or context returns zero before reading the IB or BOs
+/// (`lg1xx_winsys.c:2056`). Otherwise, for a positive BO count, supply
+/// a readable array of that many pointers in `bos`.
 /// Each entry must be NULL or a live BO handle. Follow [`Submit::gfx`]'s IB and ring
 /// access requirements. A nonempty NULL IB or an oversized IB returns zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_submit_gfx(
-    submit: *mut Submit,
+    submit: *mut Option<Submit>,
     ib: *const u32,
     num_dw: u32,
     bos: *const *mut Bo,
     num_bos: u32,
 ) -> u64 {
-    if submit.is_null() {
+    // SAFETY: The handle is NULL or live and exclusively borrowed for this call.
+    let Some(Some(submit)) = (unsafe { submit.as_mut() }) else {
         return 0;
-    }
+    };
     // SAFETY: The caller supplies the array of live or NULL handles.
     let bos_vec = unsafe { clone_bo_array(bos, num_bos) };
-    // SAFETY: The caller provides exclusive access to the live submit handle.
-    let submit = unsafe { &mut *submit };
     // SAFETY: The caller guarantees readable IB data and serialized ring access.
     unsafe { submit.gfx(ib, num_dw, &bos_vec) }
 }
@@ -1902,21 +1884,24 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx(
 /// # Safety
 ///
 /// Follow [`lg1xx_rs_submit_gfx`]'s requirements for the handle, IB, BOs and
-/// ring access. `sync` must be NULL or point to a valid
-/// [`SubmitSyncC`] whose arrays are alive for the call, the C ioctl copies them
-/// synchronously (`lg1xx_winsys.h:390`).
+/// ring access. A NULL handle or context returns zero without reading `sync`.
+/// Otherwise supply NULL or a readable [`SubmitSyncC`]. Each nonempty array
+/// must hold its stated count of aligned, initialized u32 values in one
+/// allocation. Keep them readable and unmodified throughout the call.
+/// They must not overlap the region written to the ring.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_submit_gfx_sync(
-    submit: *mut Submit,
+    submit: *mut Option<Submit>,
     ib: *const u32,
     num_dw: u32,
     bos: *const *mut Bo,
     num_bos: u32,
     sync: *const SubmitSyncC,
 ) -> u64 {
-    if submit.is_null() {
+    // SAFETY: The handle is NULL or live and exclusively borrowed for this call.
+    let Some(Some(submit)) = (unsafe { submit.as_mut() }) else {
         return 0;
-    }
+    };
     // SAFETY: The caller supplies the array of live or NULL handles.
     let bos_vec = unsafe { clone_bo_array(bos, num_bos) };
     let sync_ref = if sync.is_null() {
@@ -1925,10 +1910,8 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx_sync(
         // SAFETY: sync is non-NULL per the check above, the deref copies the C
         // struct, the fields are Copy, and the arrays are alive for the call.
         let c = unsafe { *sync };
-        // SAFETY: the arrays are alive for the call, a zero count yields an empty
-        // slice over a dangling non-null pointer, and the C submit_core passes the
-        // array pointer to the ioctl only when the count is non-zero
-        // (lg1xx_winsys.c:1957, :1964).
+        // SAFETY: The caller keeps the input array readable and immutable.
+        // A zero count ignores its pointer.
         let syncobj_in = unsafe { borrow_sync(c.syncobj_in, c.num_syncobj_in) };
         // SAFETY: the syncobj_out array carries the same reasoning as the
         // syncobj_in above, alive for the call and a zero count yields an empty
@@ -1939,8 +1922,6 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx_sync(
             syncobj_out,
         })
     };
-    // SAFETY: The caller provides exclusive access to the live submit handle.
-    let submit = unsafe { &mut *submit };
     // SAFETY: The caller guarantees readable IB data and serialized ring access.
     unsafe { submit.gfx_sync(ib, num_dw, &bos_vec, sync_ref.as_ref()) }
 }
@@ -1950,72 +1931,58 @@ pub unsafe extern "C" fn lg1xx_rs_submit_gfx_sync(
 /// # Safety
 ///
 /// Follow [`lg1xx_rs_submit_gfx`]'s requirements for the handle, IB, BOs and
-/// ring access, applied to the DMA ring.
+/// ring access, applied to the DMA ring. A NULL handle or context returns
+/// zero without reading the IB or BOs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_submit_xdma(
-    submit: *mut Submit,
+    submit: *mut Option<Submit>,
     ib: *const u32,
     num_dw: u32,
     bos: *const *mut Bo,
     num_bos: u32,
 ) -> u64 {
-    if submit.is_null() {
+    // SAFETY: The handle is NULL or live and exclusively borrowed for this call.
+    let Some(Some(submit)) = (unsafe { submit.as_mut() }) else {
         return 0;
-    }
+    };
     // SAFETY: The caller supplies the array of live or NULL handles.
     let bos_vec = unsafe { clone_bo_array(bos, num_bos) };
-    // SAFETY: The caller provides exclusive access to the live submit handle.
-    let submit = unsafe { &mut *submit };
     // SAFETY: The caller guarantees readable IB data and serialized ring access.
     unsafe { submit.xdma(ib, num_dw, &bos_vec) }
 }
 
 /// Read a submit's fence value over the C ABI.
 ///
-/// Mirrors the C `lg1xx_submit_read_fence` (`lg1xx_winsys.c:2094`). A NULL
-/// handle, ctx or fence BO returns 0, the C `!submit || !submit->ctx ||
-/// !submit->ctx->fence_bo` guard (`:2098`), the latter two collapsing on the
-/// owned `Arc` fields. Otherwise [`Submit::read_fence`] maps
-/// the context fence BO and reads a u32 at the ring offset after a full barrier,
-/// the C `__sync_synchronize` (`:2105`) and `p[...]` (`:2106`), returning 0 on
-/// the map failure (`:2102`). The port returns a `const` handle, the read-only
-/// accessor convention, [`Submit::read_fence`] being `&self`.
+/// A NULL handle or context or a failed map returns zero. The fence is
+/// u32 word 16 for DMA and word 0 otherwise (`lg1xx_winsys.c:2098-2106`).
 ///
 /// # Safety
 ///
-/// `submit` must be NULL or a valid submit handle. The C guards at `:2098`. The
-/// non-NULL arm derefs and reads.
+/// Supply NULL or a live handle with no concurrent mutation or destruction.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lg1xx_rs_submit_read_fence(submit: *const Submit, ip_type: u32) -> u64 {
-    if submit.is_null() {
+pub unsafe extern "C" fn lg1xx_rs_submit_read_fence(
+    submit: *const Option<Submit>,
+    ip_type: u32,
+) -> u64 {
+    // SAFETY: The handle is NULL or live and shared only for reading.
+    let Some(Some(submit)) = (unsafe { submit.as_ref() }) else {
         return 0;
-    }
-    // SAFETY: submit is non-NULL per the guard above, so the deref is valid and
-    // read_fence maps the fence BO and reads the value, the C
-    // lg1xx_submit_read_fence (lg1xx_winsys.c:2094).
-    unsafe { (*submit).read_fence(ip_type) }
+    };
+    submit.read_fence(ip_type)
 }
 
-/// Return the submission seq a submit last recorded over the C ABI.
-///
-/// Mirrors the C `lg1xx_submit_last_seq` (`lg1xx_winsys.c:2110`), which returns
-/// `submit ? submit->last_seq : 0` (`:2112`). A NULL handle returns 0. The port
-/// returns a `const` handle, the read-only accessor convention, [`Submit::last_seq`]
-/// being `&self`.
+/// Return the last submission sequence, or zero for a NULL handle or context.
 ///
 /// # Safety
 ///
-/// `submit` must be NULL or a valid submit handle. The C reads it with the
-/// ternary at `:2112`, no separate NULL arm beyond it.
+/// Supply NULL or a live handle with no concurrent mutation or destruction.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lg1xx_rs_submit_last_seq(submit: *const Submit) -> u64 {
-    if submit.is_null() {
+pub unsafe extern "C" fn lg1xx_rs_submit_last_seq(submit: *const Option<Submit>) -> u64 {
+    // SAFETY: The handle is NULL or live and shared only for reading.
+    let Some(Some(submit)) = (unsafe { submit.as_ref() }) else {
         return 0;
-    }
-    // SAFETY: submit is non-NULL per the guard above, so the deref is valid and
-    // last_seq reads the recorded seq, the C lg1xx_submit_last_seq
-    // (lg1xx_winsys.c:2110).
-    unsafe { (*submit).last_seq() }
+    };
+    submit.last_seq()
 }
 
 /// Return the read-wait deadline over the C ABI.
@@ -3199,25 +3166,35 @@ mod tests {
 
     #[test]
     fn null_submit_guards_match_the_c() {
-        let handle = ptr::null_mut();
-        // SAFETY: A NULL submit returns before accessing the IB or BOs.
-        let gfx = unsafe { lg1xx_rs_submit_gfx(handle, ptr::null(), 0, ptr::null(), 0) };
-        assert_eq!(gfx, 0);
-        // SAFETY: A NULL submit returns before accessing any arrays or sync data.
-        let sync = unsafe {
-            lg1xx_rs_submit_gfx_sync(handle, ptr::null(), 0, ptr::null(), 0, ptr::null())
+        // SAFETY: A NULL context is valid.
+        let empty = unsafe { lg1xx_rs_submit_create(ptr::null()) };
+        assert!(!empty.is_null());
+        let sync = SubmitSyncC {
+            syncobj_in: ptr::null(),
+            num_syncobj_in: 1,
+            syncobj_out: ptr::null(),
+            num_syncobj_out: 1,
         };
-        assert_eq!(sync, 0);
-        // SAFETY: A NULL submit returns before accessing the IB or BOs.
-        let dma = unsafe { lg1xx_rs_submit_xdma(handle, ptr::null(), 0, ptr::null(), 0) };
-        assert_eq!(dma, 0);
-        // SAFETY: NULL is a valid submit handle argument, the destroy is a no-op.
-        unsafe { lg1xx_rs_submit_destroy(ptr::null_mut()) };
-        // SAFETY: NULL is a valid submit handle argument, the read-fence returns
-        // 0.
-        assert_eq!(unsafe { lg1xx_rs_submit_read_fence(ptr::null(), 0) }, 0);
-        // SAFETY: NULL is a valid submit handle argument, the last-seq returns 0.
-        assert_eq!(unsafe { lg1xx_rs_submit_last_seq(ptr::null()) }, 0);
+        let sync_ptr = ptr::from_ref(&sync);
+        for handle in [ptr::null_mut(), empty] {
+            // SAFETY: We own the only non-NULL handle. Neither case reads inputs.
+            let gfx = unsafe { lg1xx_rs_submit_gfx(handle, ptr::null(), 1, ptr::null(), 1) };
+            assert_eq!(gfx, 0);
+            // SAFETY: Both guards also skip the sync arrays.
+            let seq = unsafe {
+                lg1xx_rs_submit_gfx_sync(handle, ptr::null(), 1, ptr::null(), 1, sync_ptr)
+            };
+            assert_eq!(seq, 0);
+            // SAFETY: The same exclusive access and input guards apply to DMA.
+            let dma = unsafe { lg1xx_rs_submit_xdma(handle, ptr::null(), 1, ptr::null(), 1) };
+            assert_eq!(dma, 0);
+            // SAFETY: The handle is NULL or still live with no concurrent access.
+            assert_eq!(unsafe { lg1xx_rs_submit_read_fence(handle, 0) }, 0);
+            // SAFETY: The same handle remains valid for reading.
+            assert_eq!(unsafe { lg1xx_rs_submit_last_seq(handle) }, 0);
+            // SAFETY: NULL is allowed and the sole allocation is released once.
+            unsafe { lg1xx_rs_submit_destroy(handle) };
+        }
     }
 
     /// The two submit helpers return empty at a zero count without reading their

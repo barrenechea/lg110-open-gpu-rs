@@ -4,14 +4,14 @@
 #include "lg1xx_rs.h"
 #include "lg1xx_winsys.h"
 
-#define SAME_DEVICE_INFO_FIELD(field)                                         \
-   _Static_assert(offsetof(struct lg1xx_device_info, field) ==               \
-                     offsetof(struct lg1xx_rs_device_info, field),           \
+#define SAME_FIELD(type, field)                                               \
+   _Static_assert(offsetof(struct lg1xx_##type, field) ==                     \
+                     offsetof(struct lg1xx_rs_##type, field),                 \
                   "offsetof " #field);                                       \
    _Static_assert(                                                            \
       __builtin_types_compatible_p(                                           \
-         __typeof__(((struct lg1xx_device_info *)0)->field),                 \
-         __typeof__(((struct lg1xx_rs_device_info *)0)->field)),             \
+         __typeof__(((struct lg1xx_##type *)0)->field),                       \
+         __typeof__(((struct lg1xx_rs_##type *)0)->field)),                   \
       "type " #field)
 
 _Static_assert(sizeof(struct lg1xx_device_info) ==
@@ -20,9 +20,21 @@ _Static_assert(sizeof(struct lg1xx_device_info) ==
 _Static_assert(_Alignof(struct lg1xx_device_info) ==
                   _Alignof(struct lg1xx_rs_device_info),
                "alignof device info");
-#define DEVICE_INFO_FIELD(field) SAME_DEVICE_INFO_FIELD(field);
+#define DEVICE_INFO_FIELD(field) SAME_FIELD(device_info, field);
 #include "winsys_device_info_fields.h"
 #undef DEVICE_INFO_FIELD
+
+_Static_assert(sizeof(struct lg1xx_submit_sync) ==
+                  sizeof(struct lg1xx_rs_submit_sync),
+               "sizeof submit sync");
+_Static_assert(_Alignof(struct lg1xx_submit_sync) ==
+                  _Alignof(struct lg1xx_rs_submit_sync),
+               "alignof submit sync");
+SAME_FIELD(submit_sync, syncobj_in);
+SAME_FIELD(submit_sync, num_syncobj_in);
+SAME_FIELD(submit_sync, syncobj_out);
+SAME_FIELD(submit_sync, num_syncobj_out);
+#undef SAME_FIELD
 
 struct lg1xx_winsys *
 lg1xx_winsys_create(int fd)
@@ -288,4 +300,54 @@ uint64_t
 lg1xx_cs_read_fence(struct lg1xx_cs *cs)
 {
    return lg1xx_rs_cs_read_fence((const lg1xx_rs_cs *)cs);
+}
+
+struct lg1xx_submit *
+lg1xx_submit_create(struct lg1xx_ctx *ctx)
+{
+   return (struct lg1xx_submit *)lg1xx_rs_submit_create((const lg1xx_rs_ctx *)ctx);
+}
+
+void
+lg1xx_submit_destroy(struct lg1xx_submit *submit)
+{
+   lg1xx_rs_submit_destroy((lg1xx_rs_submit *)submit);
+}
+
+uint64_t
+lg1xx_submit_gfx(struct lg1xx_submit *submit, const uint32_t *ib, unsigned num_dw,
+                 struct lg1xx_bo *const *bos, unsigned num_bos)
+{
+   return lg1xx_rs_submit_gfx((lg1xx_rs_submit *)submit, ib, num_dw,
+                              (lg1xx_rs_bo *const *)bos, num_bos);
+}
+
+uint64_t
+lg1xx_submit_gfx_sync(struct lg1xx_submit *submit, const uint32_t *ib,
+                      unsigned num_dw, struct lg1xx_bo *const *bos,
+                      unsigned num_bos, const struct lg1xx_submit_sync *sync)
+{
+   return lg1xx_rs_submit_gfx_sync((lg1xx_rs_submit *)submit, ib, num_dw,
+                                   (lg1xx_rs_bo *const *)bos, num_bos,
+                                   (const struct lg1xx_rs_submit_sync *)sync);
+}
+
+uint64_t
+lg1xx_submit_xdma(struct lg1xx_submit *submit, const uint32_t *ib, unsigned num_dw,
+                  struct lg1xx_bo *const *bos, unsigned num_bos)
+{
+   return lg1xx_rs_submit_xdma((lg1xx_rs_submit *)submit, ib, num_dw,
+                               (lg1xx_rs_bo *const *)bos, num_bos);
+}
+
+uint64_t
+lg1xx_submit_read_fence(struct lg1xx_submit *submit, uint32_t ip_type)
+{
+   return lg1xx_rs_submit_read_fence((const lg1xx_rs_submit *)submit, ip_type);
+}
+
+uint64_t
+lg1xx_submit_last_seq(struct lg1xx_submit *submit)
+{
+   return lg1xx_rs_submit_last_seq((const lg1xx_rs_submit *)submit);
 }

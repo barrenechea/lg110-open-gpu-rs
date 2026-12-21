@@ -212,6 +212,7 @@ const CS_RING: &str = "cs_ring";
 const CS_BOS: &str = "cs_bos";
 const CS_CREATE_RETRY: &str = "cs_create_retry";
 const CS_DMA_RETRY: &str = "cs_dma_retry";
+const SUBMIT_LIVE: &str = "submit_live";
 
 const fn map_scenario(
     name: &'static str,
@@ -719,6 +720,48 @@ const SCENARIOS: &[Scenario] = &[
         20,
         &["ctx_id", "switch_failed_reset", "recovered"],
     ),
+    Scenario {
+        name: "submit_null_ctx",
+        fault: None,
+        ioctl_lines: 0,
+        creates_winsys: false,
+        observes_device_info: false,
+        observations: &[
+            "empty_handles",
+            "empty_gfx",
+            "empty_sync",
+            "empty_dma",
+            "empty_fence",
+            "empty_seq",
+        ],
+        failed_lines: &[],
+        expect_zero: &[
+            "empty_gfx",
+            "empty_sync",
+            "empty_dma",
+            "empty_fence",
+            "empty_seq",
+        ],
+        expect_nonzero: &["empty_handles"],
+    },
+    Scenario {
+        name: SUBMIT_LIVE,
+        fault: Some("MMAP:*:2:5"),
+        ioctl_lines: 18,
+        creates_winsys: true,
+        observes_device_info: false,
+        observations: &[
+            "ctx_id",
+            "gfx_fence",
+            "dma_fence",
+            "initial_seq",
+            "map_failed_seq",
+            "final_seq",
+        ],
+        failed_lines: &[(11, 5)],
+        expect_zero: &["initial_seq", "map_failed_seq", "final_seq"],
+        expect_nonzero: &["ctx_id", "gfx_fence", "dma_fence"],
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -1478,7 +1521,8 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         | "ctx_exhausted"
         | "ctx_list"
         | "ctx_list_retry"
-        | "ctx_list_destroy_fail" => &[Map("1"), Unmap("1")],
+        | "ctx_list_destroy_fail"
+        | SUBMIT_LIVE => &[Map("1"), Unmap("1")],
         CS_RING | CS_BOS => &[
             Map("1"),
             Map("2"),
@@ -1499,6 +1543,10 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         ],
         _ => &[],
     }
+}
+
+fn uses_context(name: &str) -> bool {
+    name.starts_with("ctx_") || name.starts_with("cs_") || name == SUBMIT_LIVE
 }
 
 fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
@@ -1660,7 +1708,7 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     }
     let values = observation_values(record);
     check_bo_inputs(record, scenario, &values)?;
-    if scenario.name.starts_with("ctx_") || scenario.name.starts_with("cs_") {
+    if uses_context(scenario.name) {
         check_ctx_inputs(record, scenario.name)?;
     }
     if scenario.name == EQUAL_MAX_SCENARIO {
@@ -1707,18 +1755,18 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
             "{count} va-unmap-failed traces on C stderr, expected {expected}"
         ));
     }
-    if scenario.name.starts_with("ctx_") || scenario.name.starts_with("cs_") {
+    if uses_context(scenario.name) {
         let rings = match scenario.name {
             "ctx_lifetime" => 4,
             "ctx_free_fail" | "ctx_list" | "ctx_list_retry" | "ctx_list_destroy_fail" => 1,
-            name => usize::from(name.starts_with("cs_")),
+            name => usize::from(name.starts_with("cs_") || name == SUBMIT_LIVE),
         };
         let stderr = String::from_utf8_lossy(&c.stderr);
         let alloc_fail = usize::from(scenario.name == "ctx_alloc_fail");
         let list_fail = usize::from(scenario.name == "ctx_list_retry");
         let map_fail = usize::from(matches!(
             scenario.name,
-            "ctx_cpu_fail" | "ctx_mmap_fail" | CS_CREATE_RETRY | CS_DMA_RETRY
+            "ctx_cpu_fail" | "ctx_mmap_fail" | CS_CREATE_RETRY | CS_DMA_RETRY | SUBMIT_LIVE
         ));
         for (tag, wanted) in [
             (" ring: gfx=", rings),
