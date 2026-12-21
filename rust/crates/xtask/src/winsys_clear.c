@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "pipe/p_screen.h"
@@ -8,6 +9,7 @@
 #include "winsys_fake_kernel.h"
 
 int __wrap_drmGetCap(int fd, uint64_t cap, uint64_t *value);
+int run_corner(struct pipe_screen *screen);
 
 int
 __wrap_drmGetCap(int fd, uint64_t cap, uint64_t *value)
@@ -37,6 +39,11 @@ main(int argc, char **argv)
       lg1xx_winsys_destroy(ws);
       close(fd);
       return 4;
+   }
+   if (strcmp(argv[1], "corner") == 0) {
+      int result = run_corner(screen);
+      screen->destroy(screen);
+      return close(fd) == 0 ? result : 6;
    }
    struct pipe_context *ctx = screen->context_create(screen, NULL, 0);
    if (!ctx) {

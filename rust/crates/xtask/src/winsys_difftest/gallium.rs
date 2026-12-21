@@ -13,6 +13,8 @@ use super::{
 use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
 
+mod corner;
+
 // lg1xx_state.c:208-229 puts two preamble and two DRAW words before the slots.
 const RED: usize = SLOT_DRAW1_CLEAR_R + 4;
 const TARGET: Target = Target::LoongArch;
@@ -74,14 +76,36 @@ pub(super) fn run(
     let target = work.join(TARGET.name());
     let obj = target.join("obj");
     let main = obj.join("winsys_clear.o");
+    let gl = obj.join("winsys_corner.o");
+    corner::prepare(sources)?;
     let mut flags = flags.to_vec();
-    for dir in [DRV_DIR, "src/gallium/include", "src/gallium/auxiliary"] {
+    for dir in [
+        DRV_DIR,
+        "src/gallium/include",
+        "src/gallium/auxiliary",
+        "src/mesa",
+        "src/compiler",
+        "src/mesa/glapi",
+    ] {
         flags.push(format!(
             "-I{}",
             paths.repo.join(MESA_SRC).join(dir).display()
         ));
     }
     compile(paths, TARGET, &flags, NO_EXTRA_FLAGS, &source, &main)?;
+    compile(
+        paths,
+        TARGET,
+        &flags,
+        &[
+            "-Isrc/mesa",
+            "-Isrc/mesa/glapi",
+            "-Isrc/compiler",
+            "-Isrc/compiler/nir",
+        ],
+        &sources.join("winsys_corner.c"),
+        &gl,
+    )?;
 
     let c = target.join("bin/clear-c");
     let rust = target.join("bin/clear-mesa");
@@ -98,12 +122,20 @@ pub(super) fn run(
         link.current_dir(paths.repo.join(MESA_BUILD))
             .args(["-pthread", MAP_WRAP_FLAG, "-Wl,--wrap=drmGetCap"])
             .arg(&main)
+            .arg("-Wl,--wrap=lg1xx_draw_state_emit_ib")
+            .arg(&gl)
             .arg(obj.join("winsys_fake_kernel.o"))
             .arg("-Wl,--start-group")
             .arg(Path::new(DRV_DIR).join("liblg1xx.a"))
             .args(winsys)
             .args([
                 "src/gallium/auxiliary/libgallium.a",
+                "src/mesa/libmesa.a",
+                "src/mesa/glapi/glapi/libglapi_bridge.a",
+                "src/mesa/glapi/shared-glapi/libglapi.a",
+                "src/compiler/glsl/libglsl.a",
+                "src/compiler/glsl/glcpp/libglcpp.a",
+                "src/compiler/spirv/libvtn.a",
                 "src/compiler/nir/libnir.a",
                 "src/compiler/libcompiler.a",
                 "src/util/blake3/libblake3.a",
@@ -122,10 +154,14 @@ pub(super) fn run(
         capture_stdout(link).map_err(|err| format!("{}: {err}", source.display()))?;
         check_side(paths, TARGET, binary, defines, lacks)?;
     }
+    compare_direct(paths, work, &c, &rust)?;
+    corner::run(paths, work, &c, &rust)
+}
 
+fn compare_direct(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(), Box<dyn Error>> {
     let compare = |red| -> Result<String, Box<dyn Error>> {
-        let (record, dump) = clear(paths, work, &c, red)?;
-        let (other_record, other_dump) = clear(paths, work, &rust, red)?;
+        let (record, dump) = clear(paths, work, c, red)?;
+        let (other_record, other_dump) = clear(paths, work, rust, red)?;
         if record != other_record {
             return Err(format!("Gallium clear records differ for red {red}").into());
         }

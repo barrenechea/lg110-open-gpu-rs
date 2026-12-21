@@ -75,7 +75,15 @@ is bound, so the driver uses its fallback color buffer. The fake kernel supplies
 the device and the test reports no optional DRM capabilities. Each clear must
 produce the same indirect buffer (IB) and kernel records on both sides without
 submitting work. Changing red must change only its designated word.
-These checks do not replay GL or compare arena and buffer contents.
+
+A separate LoongArch case runs the 256 by 256 framebuffer sequence from
+[`CORNER.c`](../demos/CORNER.c) through Mesa's OpenGL ES 2.0 state tracker.
+It clears the full texture red and then clears its upper half blue with
+`LG1XX_SCISSOR_CLEAR=1`. For each clear the harness compares the IB and the
+six CPU-backed buffers, including the arena and both shaders. It also compares
+the fake kernel records and checks the framebuffer address, colors and scissor.
+The attached texture and the four command rings have no CPU backing in this
+case. Submission stays off, so the test stops before pixel readback.
 
 `winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
 
