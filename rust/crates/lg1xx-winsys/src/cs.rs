@@ -266,25 +266,27 @@ impl Cs {
     /// Mirror of the C `lg1xx_cs_flush` (`lg1xx_winsys.c:2003`): run the submit
     /// core on the command stream, then reset the IB. The C guards `!cs` at
     /// `:2007`, the port carries cs as a reference and the guard collapses. The
-    /// C passes `cs->ib_map`, the ring BO CPU mapping, as `ib`, so inside the
-    /// submit core `ib == ring_map` and its memmove self-copy is the no-op the C
-    /// comment at `:1917` to `:1918` states. The port derives the same map
-    /// through `Bo::map`, the cached mapping, no new ioctl, the `ib_map` field
-    /// decision above. The C passes `cs->ip_type`, `cs->fence_offset`,
+    /// C passes `cs->ib_map` as `ib`. For a nonempty IB the port retrieves
+    /// the cached map. Both skip the copy because `ib == ring_map` (`:1922`).
+    /// For an empty IB the core ignores the source, even after a failed map,
+    /// and writes a NOP (`:1919`). Only the core retries a failed map (`:1913`).
+    /// The C passes `cs->ip_type`, `cs->fence_offset`,
     /// `cs->ib_dw`, `cs->bos`/`num_bos` and `cs->ib_flags` (`:2010` to `:2013`)
     /// with no sync chunks, the port does. The C resets `cs->ib_dw` to 0 on both
     /// arms (`:2015`) and returns the seq, the port does.
     pub fn flush(&mut self) -> u64 {
-        // A failed remap at lg1xx_winsys.c:1833 can leave the C IB invalid.
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "the ring BO map is page-aligned from mmap, so the *mut u8 to *mut u32 cast keeps u32 alignment"
         )]
-        let ib: *const u32 = self
-            .ib_bo
-            .map()
-            .unwrap_or(core::ptr::null_mut())
-            .cast::<u32>();
+        let ib: *const u32 = if self.ib_dw == 0 {
+            core::ptr::null()
+        } else {
+            self.ib_bo
+                .map()
+                .unwrap_or(core::ptr::null_mut())
+                .cast::<u32>()
+        };
         // SAFETY: The cached ring holds ib_dw dwords or ib is null. Creation
         // requires serialized ring access for the lifetime of this stream.
         let seq = unsafe {

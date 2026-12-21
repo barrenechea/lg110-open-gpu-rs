@@ -1174,9 +1174,11 @@ scenario_cs_dma_retry(void)
    struct lg1xx_cs *cs = create_cs(ws, ctx);
    write_first(cs, GFX_HANDLE, 0x12345678);
    set_map_retry("1");
-   fake_kernel_fail_maps(1);
+   fake_kernel_fail_maps(2);
    lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
    observe_expected("switch_failed_reset", !lg1xx_cs_used_dw(cs), 1);
+   observe_expected("flush_failed", !lg1xx_cs_flush(cs), 1);
+   check_cs("empty after failed flush", !lg1xx_cs_used_dw(cs));
    lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
    check_ring(DMA_HANDLE, 0, 0);
    check_cs("DMA retry reset", !lg1xx_cs_used_dw(cs));

@@ -717,8 +717,8 @@ const SCENARIOS: &[Scenario] = &[
     ),
     map_scenario(
         CS_DMA_RETRY,
-        20,
-        &["ctx_id", "switch_failed_reset", "recovered"],
+        21,
+        &["ctx_id", "switch_failed_reset", "flush_failed", "recovered"],
     ),
     Scenario {
         name: "submit_null_ctx",
@@ -1536,6 +1536,7 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
             Map("1"),
             Map("2"),
             FAIL,
+            FAIL,
             Map("3"),
             Unmap("1"),
             Unmap("2"),
@@ -1764,10 +1765,11 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&c.stderr);
         let alloc_fail = usize::from(scenario.name == "ctx_alloc_fail");
         let list_fail = usize::from(scenario.name == "ctx_list_retry");
-        let map_fail = usize::from(matches!(
-            scenario.name,
-            "ctx_cpu_fail" | "ctx_mmap_fail" | CS_CREATE_RETRY | CS_DMA_RETRY | SUBMIT_LIVE
-        ));
+        let map_fail = match scenario.name {
+            CS_DMA_RETRY => 2,
+            "ctx_cpu_fail" | "ctx_mmap_fail" | CS_CREATE_RETRY | SUBMIT_LIVE => 1,
+            _ => 0,
+        };
         for (tag, wanted) in [
             (" ring: gfx=", rings),
             ("S4 bo map FAILED", map_fail),

@@ -297,6 +297,12 @@ lg1xx_cs_used_dw(struct lg1xx_cs *cs)
 }
 
 uint64_t
+lg1xx_cs_flush(struct lg1xx_cs *cs)
+{
+   return lg1xx_rs_cs_flush((lg1xx_rs_cs *)cs);
+}
+
+uint64_t
 lg1xx_cs_read_fence(struct lg1xx_cs *cs)
 {
    return lg1xx_rs_cs_read_fence((const lg1xx_rs_cs *)cs);
