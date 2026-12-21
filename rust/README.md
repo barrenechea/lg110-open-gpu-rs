@@ -22,6 +22,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 
 - `rustup`. It installs the toolchain pinned in `rust-toolchain.toml`, with clippy, rustfmt and the `loongarch64-unknown-linux-gnu` target.
 - The `mesa` profile toolchain (see Rules), with the `loongarch64-unknown-linux-gnu` target. `ci` tests the profile crates on the host and type-checks them for LoongArch on that toolchain. `build/recipes/dev-env/setup.sh` builds the capi chain for LoongArch on it under meson. `build/recipes/mesa-rust-probe/probe.sh` is run once on that toolchain and once on the one `rust-toolchain.toml` pins. Today the `mesa` toolchain is 1.85.0: `rustup toolchain install 1.85.0 --target loongarch64-unknown-linux-gnu`.
+- The dated nightly with Miri and `rust-src` for host CI. See [Miri](#miri) for setup.
 - `bindgen` on `PATH` (`cargo install bindgen-cli`), which Mesa needs whenever Rust is on.
 - `qemu-user`, for `qemu-loongarch64`.
 - A host C compiler named `cc` with pthreads and support for ThreadSanitizer and the UndefinedBehaviorSanitizer null check. Both sanitizers must report source file names.
@@ -35,7 +36,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 Run them on the build host from this directory:
 
 ```bash
-cargo xtask ci                  # fmt, clippy, tests, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, winsys differential test (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
+cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, winsys differential test (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
 cargo xtask uapi-layout         # check the Rust uAPI against both C copies of gsgpu_drm.h
 cargo xtask encoder-difftest    # compare the Rust lg1xx-isa family encoders against the C lg1xx_encoder.c, word for word, on the host
 cargo xtask srd-difftest        # compare the Rust SRD encoders against the C lg1xx_state_map.c SRD encoders, word for word, on the host
@@ -111,18 +112,24 @@ word and register records. The two seed shaders cover only trivial vertex
 and fragment programs. The winsys gate uses a fake kernel. Neither result
 establishes parity for a full application on the GPU.
 
-## Isolated winsys tests
+## Miri
 
-Run these commands on the build host from `rust/`. The dated nightly is only for Miri.
+From `rust/` on the build host, install the Miri toolchain and prepare its sysroot once.
 
 ```bash
 rustup toolchain install nightly-2026-12-19 --profile minimal --component miri,rust-src
 cargo +nightly-2026-12-19 miri setup
+```
+
+`cargo xtask ci` runs the following command on the host.
+
+```bash
 MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-12-19 miri test --locked --lib \
+  -p lg1xx-isa -p lg1xx-compiler-core -p lg1xx-hw \
   -p lg1xx-winsys -p lg1xx-capi -- --test-threads=1
 ```
 
-The tests keep Miri isolation on. They duplicate standard input without reading it.
+Miri keeps isolation on. The device tests duplicate standard input without reading it.
 Under Miri the winsys ioctl wrapper returns `ENOTTY`, as on `/dev/null`.
 Run one test at a time to keep independent devices out of the Linux file comparison path.
 The context test wraps buffer handles to check that the borrowed device survives
@@ -131,6 +138,12 @@ a fence lookup with its reference count unchanged.
 Native CI still runs the Linux file identity, shared VA, ioctl and post-unmap checks,
 the source scan and the C layout probes. Miri skips these tests because they require
 system calls, files or a compiler outside the isolated test environment.
+
+Three compiler stress tests take minutes each under Miri. They cover the 32,768-word
+branch offset and register pressure with 103 and 104 live values. CI runs them on
+the host, the Mesa minimum and LoongArch under QEMU. To run just those tests under
+Miri, use the command above with only `-p lg1xx-compiler-core` and add `--ignored`
+after `--test-threads=1`.
 
 ## Rules
 

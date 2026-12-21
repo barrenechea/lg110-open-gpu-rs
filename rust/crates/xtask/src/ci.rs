@@ -11,6 +11,7 @@ use crate::{
 
 const PROFILE_EDITION: &str = "2024";
 const MESA_RUST_VERSION: &str = "1.85";
+const MIRI_TOOLCHAIN: &str = "nightly-2026-12-19";
 
 /// Crates Mesa vendors, so a mesa-profile crate may depend on one and meson
 /// builds it as a wrap (`RUST_PORT.md` 13.4 and 13.6).
@@ -55,6 +56,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
         &clippy_args(&["--manifest-path", "parity/Cargo.toml", "--all-targets"]),
     ))?;
     run_command(cargo(ws, None, &["test", "--workspace", "--locked"]))?;
+    run_command(miri_command(ws))?;
     // The parity crate is a standalone workspace root outside --workspace, so
     // its pure lib tests run here on the host without the C link.
     run_command(cargo(
@@ -128,6 +130,33 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     apply_difftest::run(paths)?;
     winsys_difftest::run(paths)?;
     parity::run(paths)
+}
+
+fn miri_command(ws: &Path) -> Command {
+    let mut miri = cargo(
+        ws,
+        Some(MIRI_TOOLCHAIN),
+        &[
+            "miri",
+            "test",
+            "--locked",
+            "--lib",
+            "-p",
+            "lg1xx-isa",
+            "-p",
+            "lg1xx-compiler-core",
+            "-p",
+            "lg1xx-hw",
+            "-p",
+            "lg1xx-winsys",
+            "-p",
+            "lg1xx-capi",
+            "--",
+            "--test-threads=1",
+        ],
+    );
+    miri.env("MIRIFLAGS", "-Zmiri-strict-provenance");
+    miri
 }
 
 fn clippy_args<'a>(scope: &[&'a str]) -> Vec<&'a str> {
@@ -320,6 +349,42 @@ mod tests {
             actual,
             "a sets rust-version 1.88.0 and the mesa profile needs 1.85.0"
         );
+    }
+
+    #[test]
+    fn readme_names_the_miri_toolchain() {
+        let readme = include_str!("../../../README.md");
+        for expected in [
+            format!(
+                "rustup toolchain install {MIRI_TOOLCHAIN} --profile minimal --component miri,rust-src"
+            ),
+            format!("cargo +{MIRI_TOOLCHAIN} miri setup"),
+        ] {
+            assert!(
+                readme.lines().any(|line| line == expected),
+                "rust/README.md lacks {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn readme_matches_the_miri_command() {
+        let readme = include_str!("../../../README.md").replace("\\\n", "");
+        let mut words = readme
+            .lines()
+            .find(|line| line.starts_with("MIRIFLAGS="))
+            .expect("Miri command in rust/README.md")
+            .split([' ', '\t'])
+            .filter(|word| !word.is_empty());
+        let flags = words
+            .next()
+            .and_then(|word| word.strip_prefix("MIRIFLAGS="))
+            .expect("MIRIFLAGS assignment");
+        let command = miri_command(Path::new("."));
+        let env = ("MIRIFLAGS".as_ref(), Some(flags.as_ref()));
+        assert!(command.get_envs().eq([env]));
+        assert_eq!(command.get_program(), words.next().expect("cargo"));
+        assert!(command.get_args().eq(words));
     }
 
     #[test]

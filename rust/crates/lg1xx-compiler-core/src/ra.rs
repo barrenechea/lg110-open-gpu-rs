@@ -1998,6 +1998,7 @@ mod tests {
     // true CFG liveness sees the temp dead across the back edge, so interference
     // colouring fits the clique of 103 pressure temps under the cap.
     #[test]
+    #[cfg_attr(miri, ignore = "colouring 103 live temps takes minutes under Miri")]
     fn the_colouring_fallback_wins_a_loop_carried_hole() {
         let mut prog = Program::default();
         let b0 = prog.add_block();
@@ -2128,6 +2129,7 @@ mod tests {
     // The liveness allocator rejects a 104-temp simultaneous-live clique, and
     // unlike the identity allocator it carries the widest live set in the error.
     #[test]
+    #[cfg_attr(miri, ignore = "colouring 104 live temps takes minutes under Miri")]
     fn liveness_overflow_records_the_live_set() {
         let mut prog = Program::default();
         let b = prog.add_block();

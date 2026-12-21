@@ -826,6 +826,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "assembling 32768 instructions takes minutes under Miri"
+    )]
     fn a_branch_offset_beyond_the_signed_imm16_is_rejected() {
         // The imm16 backfill is a signed 16-bit offset, so a forward branch whose
         // target sits more than 32767 words away cannot be encoded. Block 1 holds
