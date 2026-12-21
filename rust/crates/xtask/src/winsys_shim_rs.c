@@ -34,6 +34,15 @@ SAME_FIELD(submit_sync, syncobj_in);
 SAME_FIELD(submit_sync, num_syncobj_in);
 SAME_FIELD(submit_sync, syncobj_out);
 SAME_FIELD(submit_sync, num_syncobj_out);
+
+_Static_assert(sizeof(struct lg1xx_bo_info) == sizeof(struct lg1xx_rs_bo_info),
+               "sizeof bo info");
+_Static_assert(_Alignof(struct lg1xx_bo_info) == _Alignof(struct lg1xx_rs_bo_info),
+               "alignof bo info");
+SAME_FIELD(bo_info, size);
+SAME_FIELD(bo_info, alignment);
+SAME_FIELD(bo_info, domains);
+SAME_FIELD(bo_info, flags);
 #undef SAME_FIELD
 
 struct lg1xx_winsys *
@@ -175,6 +184,26 @@ void
 lg1xx_bo_unmap(struct lg1xx_bo *bo)
 {
    lg1xx_rs_bo_unmap((const lg1xx_rs_bo *)bo);
+}
+
+int
+lg1xx_bo_export_fd(struct lg1xx_bo *bo)
+{
+   return lg1xx_rs_bo_export_fd((const lg1xx_rs_bo *)bo);
+}
+
+struct lg1xx_bo *
+lg1xx_bo_import_fd(struct lg1xx_winsys *ws, int fd)
+{
+   return (struct lg1xx_bo *)lg1xx_rs_bo_import_fd(
+      (const lg1xx_rs_device *)ws, fd);
+}
+
+int
+lg1xx_bo_query_info(struct lg1xx_bo *bo, struct lg1xx_bo_info *info)
+{
+   return lg1xx_rs_bo_query_info((const lg1xx_rs_bo *)bo,
+                                 (struct lg1xx_rs_bo_info *)info);
 }
 
 int

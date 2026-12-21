@@ -21,6 +21,8 @@
 
 #define MAX_FAKE_CALLS 10000ul
 #define MAX_FAKE_BOS 64
+#define PRIME_INDEX (MAX_FAKE_BOS - 1)
+#define PRIME_HANDLE (FIRST_BO_HANDLE + PRIME_INDEX)
 #define MAX_MAP_ADDRESSES 64
 #define BO_STRIDE 0x1000000ULL
 
@@ -193,6 +195,12 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_VM;
    else if (len[0] == 6 && memcmp(field[0], "CREATE", 6) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_CREATE;
+   else if (len[0] == 8 && memcmp(field[0], "PRIME_IN", 8) == 0)
+      fault.request = DRM_IOCTL_PRIME_FD_TO_HANDLE;
+   else if (len[0] == 9 && memcmp(field[0], "PRIME_OUT", 9) == 0)
+      fault.request = DRM_IOCTL_PRIME_HANDLE_TO_FD;
+   else if (len[0] == 6 && memcmp(field[0], "GEM_OP", 6) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_GEM_OP;
    else if (len[0] == 4 && memcmp(field[0], "MMAP", 4) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_MMAP;
    else if (len[0] == 2 && memcmp(field[0], "VA", 2) == 0)
@@ -662,13 +670,58 @@ fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
             create->in.alignment, create->in.domains, create->in.domain_flags);
    if (!err) {
       unsigned index = next_handle - FIRST_BO_HANDLE;
-      if (index >= MAX_FAKE_BOS)
+      if (index >= PRIME_INDEX)
          fail("too many fake BOs", "");
       bos[index].size = create->in.bo_size;
       create->out.handle = next_handle++;
       line_add(" handle=%u", create->out.handle);
    }
    return finish_ioctl(err);
+}
+
+static int
+fake_prime(const char *fd_name, struct drm_prime_handle *arg, unsigned long request)
+{
+   bool importing = request == DRM_IOCTL_PRIME_FD_TO_HANDLE;
+
+   line_add("ioctl %s fd=%s handle=%u flags=%u prime_fd=%d",
+            importing ? "PRIME_IN" : "PRIME_OUT", fd_name, arg->handle,
+            arg->flags, arg->fd);
+   if (fault_fires(request, 0))
+      return finish_ioctl(fault.err);
+   if (importing) {
+      bos[PRIME_INDEX].size = arg->fd == 904 ? 0x300010000ULL : 65536;
+      arg->handle = PRIME_HANDLE;
+      line_add(" out=%u", arg->handle);
+   } else {
+      arg->fd = 901;
+      line_add(" out=%d", arg->fd);
+   }
+   return finish_ioctl(0);
+}
+
+static int
+fake_gem_op(const char *fd_name, const struct drm_loonggpu_gem_op *arg)
+{
+   bool imported = arg->handle == PRIME_HANDLE;
+   struct drm_loonggpu_gem_create_in info = {
+      .bo_size = imported ? bos[PRIME_INDEX].size : 0x100004000ULL,
+      .alignment = imported ? 16384 : 0x200000000ULL,
+      .domains = 0x100000002ULL,
+      .domain_flags = 0x200000004ULL,
+   };
+
+   line_add("ioctl GEM_OP fd=%s handle=%u op=%u ptr=%d", fd_name, arg->handle,
+            arg->op, arg->value != 0);
+   if (arg->op != LOONGGPU_GEM_OP_GET_GEM_CREATE_INFO || !arg->value ||
+       (!imported && arg->handle != 77) || !info.bo_size)
+      fail("invalid GEM_OP request", "");
+   if (fault_fires(DRM_IOCTL_LOONGGPU_GEM_OP, arg->op))
+      return finish_ioctl(fault.err);
+   memcpy((void *)(uintptr_t)arg->value, &info, sizeof(info));
+   line_add(" size=%llu alignment=%llu domains=%llu flags=%llu", info.bo_size,
+            info.alignment, info.domains, info.domain_flags);
+   return finish_ioctl(0);
 }
 
 static int
@@ -835,6 +888,11 @@ fake_ioctl(int fd, const char *fd_name, unsigned long request, void *arg)
       return fake_fence_export(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
       return fake_create(fd_name, arg);
+   if (request == DRM_IOCTL_PRIME_FD_TO_HANDLE ||
+       request == DRM_IOCTL_PRIME_HANDLE_TO_FD)
+      return fake_prime(fd_name, arg, request);
+   if (request == DRM_IOCTL_LOONGGPU_GEM_OP)
+      return fake_gem_op(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)
       return fake_gem_mmap(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_VA)

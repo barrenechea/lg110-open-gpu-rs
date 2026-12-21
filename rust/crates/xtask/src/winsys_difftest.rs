@@ -234,6 +234,13 @@ const FENCE_EXPORTS: &str = "fence_exports";
 const FENCE_FILE_FAIL: &str = "fence_file_fail";
 const FENCE_OBJ_FAIL: &str = "fence_obj_fail";
 const FENCE_FD_FAIL: &str = "fence_fd_fail";
+const PRIME_IO: &str = "prime_io";
+const PRIME_IMPORT_FAIL: &str = "prime_import_fail";
+const PRIME_EXPORT_FAIL: &str = "prime_export_fail";
+const PRIME_INFO: &str = "prime_info";
+const PRIME_BACKFILL_FAIL: &str = "prime_backfill_fail";
+const PRIME_PROBE: &str = "prime_probe";
+const PRIME_PROBE_FAIL: &str = "prime_probe_fail";
 const EXPORT_RESULTS: &[&str] = &["ctx_id", "file", "obj", "obj_fd"];
 const FAILED_EXPORT: Scenario = Scenario {
     fault: Some("FENCE_EXPORT:0x2:1:5"),
@@ -931,6 +938,49 @@ const SCENARIOS: &[Scenario] = &[
         name: FENCE_FD_FAIL,
         fault: Some("FENCE_EXPORT:0x1:1:5"),
         ..FAILED_EXPORT
+    },
+    map_scenario(
+        PRIME_IO,
+        9,
+        &[
+            "handle",
+            "size",
+            "query_size",
+            "alignment",
+            "domains",
+            "flags",
+            "exported",
+        ],
+    ),
+    Scenario {
+        fault: Some("PRIME_IN:*:1:9"),
+        failed_lines: &[(4, 9)],
+        ..map_scenario(PRIME_IMPORT_FAIL, 5, &["failed"])
+    },
+    Scenario {
+        fault: Some("PRIME_OUT:*:1:5"),
+        failed_lines: &[(4, 5)],
+        ..map_scenario(PRIME_EXPORT_FAIL, 6, &["failed"])
+    },
+    Scenario {
+        fault: Some("GEM_OP:0x0:2:5"),
+        failed_lines: &[(5, 5)],
+        ..map_scenario(
+            PRIME_INFO,
+            7,
+            &["guards", "wide_size", "wide_alignment", "preserved"],
+        )
+    },
+    Scenario {
+        fault: Some("GEM_OP:*:1:5"),
+        failed_lines: &[(5, 5)],
+        ..map_scenario(PRIME_BACKFILL_FAIL, 7, &["handle", "empty"])
+    },
+    map_scenario(PRIME_PROBE, 9, &["handle", "size"]),
+    Scenario {
+        fault: Some("MMAP:*:1:5"),
+        failed_lines: &[(6, 5)],
+        ..map_scenario(PRIME_PROBE_FAIL, 8, &["handle", "size"])
     },
 ];
 
@@ -1671,6 +1721,7 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         ],
         MAP_IOCTL_RETRY => &[Map("1"), Unmap("1"), Close],
         MAP_FRESH_FAIL => &[FAIL, Map("1"), Unmap("1"), Close],
+        PRIME_PROBE => &[Map("1"), Unmap("1"), Map("2"), Unmap("2"), Close],
         VA_DROP => &[Map("1"), VaUnmap, Unmap("1"), Close],
         "ctx_lifetime" => &[
             Map("1"),
@@ -2085,6 +2136,7 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
 
 fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
     const TRACE: &[u8] = b"[lg1xx-reject] va-unmap-failed:";
+    check_prime(c, scenario.name)?;
     if scenario.creates_winsys && !c.stdout.windows(DEV_INFO.len()).any(|s| s == DEV_INFO) {
         return Err("missing DEV_INFO VA on C stdout".to_owned());
     }
@@ -2141,6 +2193,89 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
                     "{seen} occurrences of {tag:?} on C stderr, expected {wanted}"
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+fn check_prime(c: &Record, name: &str) -> Result<(), String> {
+    const IMPORTED: u32 = 0x8123_0501 + 63;
+    const OFFSET: u64 = 0x1_0001_0000 + 63 * 0x0100_0000;
+    const OK: &str = "ret=0 errno=0";
+    const FAIL: &str = "ret=-1 errno=5";
+    let import =
+        |fd, result: &str| format!("ioctl PRIME_IN fd=dup handle=0 flags=0 prime_fd={fd} {result}");
+    let imported = |fd| import(fd, &format!("out={IMPORTED} {OK}"));
+    let export = |handle: u32, result: &str| {
+        format!("ioctl PRIME_OUT fd=dup handle={handle} flags=524288 prime_fd=0 {result}")
+    };
+    let query = |handle: u32, result: &str| {
+        format!("ioctl GEM_OP fd=dup handle={handle} op=0 ptr=1 {result}")
+    };
+    let info = |handle, size: u64, alignment: u64| {
+        query(
+            handle,
+            &format!("size={size} alignment={alignment} domains=4294967298 flags=8589934596 {OK}"),
+        )
+    };
+    let mmap = |offset: u64, result: &str| {
+        format!("ioctl MMAP fd=dup handle={IMPORTED} pad=0 offset={offset} {result}")
+    };
+    let close = |handle: u32| format!("ioctl CLOSE fd=dup handle={handle} pad=0 {OK}");
+    let expected = match name {
+        PRIME_IO => vec![
+            imported(904),
+            info(IMPORTED, 0x3_0001_0000, 16_384),
+            info(IMPORTED, 0x3_0001_0000, 16_384),
+            export(IMPORTED, &format!("out=901 {OK}")),
+            close(IMPORTED),
+        ],
+        PRIME_IMPORT_FAIL => vec![import(-1, "ret=-1 errno=9")],
+        PRIME_EXPORT_FAIL => vec![export(77, FAIL), close(77)],
+        PRIME_INFO => vec![
+            info(77, 0x1_0000_4000, 0x2_0000_0000),
+            query(77, FAIL),
+            close(77),
+        ],
+        PRIME_BACKFILL_FAIL => vec![imported(903), query(IMPORTED, FAIL), close(IMPORTED)],
+        PRIME_PROBE => vec![
+            imported(0),
+            info(IMPORTED, 65_536, 16_384),
+            mmap(OFFSET, OK),
+            mmap(OFFSET, OK),
+            close(IMPORTED),
+        ],
+        PRIME_PROBE_FAIL => vec![
+            imported(903),
+            info(IMPORTED, 65_536, 16_384),
+            mmap(0, FAIL),
+            close(IMPORTED),
+        ],
+        _ => return Ok(()),
+    };
+    let actual: Vec<_> = c
+        .text
+        .lines()
+        .filter(|line| line.starts_with("ioctl ") && !line.starts_with("ioctl INFO "))
+        .collect();
+    if actual != expected {
+        return Err(format!("expected PRIME calls {expected:?}, got {actual:?}"));
+    }
+    let stderr = String::from_utf8_lossy(&c.stderr);
+    let probe = format!("S4 imported BO handle={IMPORTED} CPU map probe OK");
+    let failed = format!("S4 imported BO handle={IMPORTED} has NO CPU mapping");
+    for (tag, wanted) in [
+        ("PRIME_HANDLE_TO_FD failed:", PRIME_EXPORT_FAIL),
+        (probe.as_str(), PRIME_PROBE),
+        ("GEM_MMAP(fresh) failed:", PRIME_PROBE_FAIL),
+        (failed.as_str(), PRIME_PROBE_FAIL),
+    ] {
+        let seen = stderr.matches(tag).count();
+        let count = usize::from(name == wanted);
+        if seen != count {
+            return Err(format!(
+                "saw {tag:?} {seen} times on C stderr, expected {count}"
+            ));
         }
     }
     Ok(())

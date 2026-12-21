@@ -1668,6 +1668,114 @@ scenario_fence_fd_fail(void)
    run_fence_exports(false, lg1xx_fence_export_syncobj_fd);
 }
 
+static struct lg1xx_bo *
+import_prime(struct lg1xx_winsys *ws, int fd, uint64_t size)
+{
+   struct lg1xx_bo *bo = lg1xx_bo_import_fd(ws, fd);
+
+   require_value("PRIME import", bo != NULL, 1);
+   observe_expected("handle", lg1xx_bo_handle(bo), FIRST_BO_HANDLE + 63);
+   if (size)
+      observe_expected("size", lg1xx_bo_size(bo), size);
+   else
+      observe_expected("empty", !lg1xx_bo_size(bo), 1);
+   return bo;
+}
+
+static void
+scenario_prime_io(void)
+{
+   set_option("LG1XX_IMPORT_MAP_CHK", "0");
+   struct lg1xx_winsys *ws = create_or_exit();
+   const uint64_t size = 0x300010000ull;
+   struct lg1xx_bo *bo = import_prime(ws, 904, size);
+   struct lg1xx_bo_info info = {0};
+
+   require_value("import query", lg1xx_bo_query_info(bo, &info), 0);
+   observe_expected("query_size", info.size, size);
+   observe_expected("alignment", info.alignment, 16384);
+   observe_expected("domains", info.domains, 0x100000002ull);
+   observe_expected("flags", info.flags, 0x200000004ull);
+   observe_expected("exported", lg1xx_bo_export_fd(bo), 901);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_import_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   observe_expected("failed", lg1xx_bo_import_fd(ws, -1) == NULL, 1);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_export_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = wrap_or_exit(ws, 77);
+   observe_expected("failed", lg1xx_bo_export_fd(bo) == -1, 1);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_info(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = wrap_or_exit(ws, 77);
+   struct lg1xx_bo *zero = wrap_or_exit(ws, 0);
+   struct lg1xx_bo_info info = {0};
+
+   observe_expected("guards",
+                    lg1xx_bo_export_fd(NULL) == -1 &&
+                    lg1xx_bo_export_fd(zero) == -1 &&
+                    lg1xx_bo_query_info(NULL, &info) == -EINVAL &&
+                    lg1xx_bo_query_info(bo, NULL) == -EINVAL &&
+                    lg1xx_bo_query_info(zero, &info) == -EINVAL, 1);
+   require_value("wrapped query", lg1xx_bo_query_info(bo, &info), 0);
+   observe_expected("wide_size", info.size, 0x100004000ull);
+   observe_expected("wide_alignment", info.alignment, 0x200000000ull);
+   const struct lg1xx_bo_info seed = {
+      0xa00000011ull, 0xb00000022ull, 0xc00000033ull, 0xd00000044ull,
+   };
+   info = seed;
+   observe_expected("preserved", lg1xx_bo_query_info(bo, &info) == -EIO &&
+                    info.size == seed.size && info.alignment == seed.alignment &&
+                    info.domains == seed.domains && info.flags == seed.flags, 1);
+   lg1xx_bo_destroy(zero);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_backfill_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   lg1xx_bo_destroy(import_prime(ws, 903, 0));
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_probe(void)
+{
+   set_option("LG1XX_IMPORT_MAP_CHK", "00");
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = import_prime(ws, 0, 65536);
+   require_map_id(lg1xx_bo_map(bo), 2);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_probe_fail(void)
+{
+   set_option("LG1XX_IMPORT_MAP_CHK", "1");
+   struct lg1xx_winsys *ws = create_or_exit();
+   lg1xx_bo_destroy(import_prime(ws, 903, 65536));
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1758,6 +1866,13 @@ static const struct {
    { "fence_file_fail", scenario_fence_file_fail },
    { "fence_obj_fail", scenario_fence_obj_fail },
    { "fence_fd_fail", scenario_fence_fd_fail },
+   { "prime_io", scenario_prime_io },
+   { "prime_import_fail", scenario_prime_import_fail },
+   { "prime_export_fail", scenario_prime_export_fail },
+   { "prime_info", scenario_prime_info },
+   { "prime_backfill_fail", scenario_prime_backfill_fail },
+   { "prime_probe", scenario_prime_probe },
+   { "prime_probe_fail", scenario_prime_probe_fail },
 };
 
 int
