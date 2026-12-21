@@ -11,6 +11,7 @@ mod gen_nir;
 mod header_scan;
 mod parity;
 mod srd_difftest;
+mod texture_difftest;
 mod tile_difftest;
 mod uapi_layout;
 mod winsys_difftest;
@@ -129,6 +130,7 @@ fn main() -> ExitCode {
         Some("detile-difftest") => detile_difftest::run(&paths),
         Some("cb-surface-difftest") => cb_surface_difftest::run(&paths),
         Some("apply-difftest") => apply_difftest::run(&paths),
+        Some("texture-difftest") => texture_difftest::run(&paths),
         Some("winsys-difftest") => winsys_difftest::run(&paths),
         Some("parity-corpus") => parity::run(&paths),
         Some("corpus-capture") => parity::capture(&paths),
@@ -141,8 +143,8 @@ fn main() -> ExitCode {
         Some("gen-nir") => gen_nir::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
         _ => Err(
             "usage: cargo xtask <ci | encoder-difftest | srd-difftest | tile-difftest | \
-             detile-difftest | cb-surface-difftest | apply-difftest | winsys-difftest | \
-             parity-corpus | corpus-capture | uapi-layout | gen-isa [--check] | \
+             detile-difftest | cb-surface-difftest | apply-difftest | texture-difftest | \
+             winsys-difftest | parity-corpus | corpus-capture | uapi-layout | gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts is internal to uapi-layout)"
                 .into(),

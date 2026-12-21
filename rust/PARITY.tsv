@@ -76,3 +76,13 @@ gem-op-query	Winsys	src/userspace/mesa-lg1xx/src/gallium/winsys/lg1xx/drm/lg1xx_
 fence-wait-no-device	Winsys	src/userspace/mesa-lg1xx/src/gallium/winsys/lg1xx/drm/lg1xx_winsys.c:1456	rust/crates/lg1xx-winsys/src/fence.rs:123	intentional-diff	wait_rejects_nonzero_seq_without_device		A nonzero sequence without a device returns false. C would dereference a NULL device.
 bo-metadata-null	Winsys	src/userspace/mesa-lg1xx/src/gallium/winsys/lg1xx/drm/lg1xx_winsys.c:873	rust/crates/lg1xx-capi/src/lib.rs:926	intentional-diff	bo_ioctls_over_dev_null_return_the_c_error_values		Positive in-range size with a NULL source returns -EINVAL before the ioctl. C would copy from NULL.
 submit-ib-bounds	Winsys	src/userspace/mesa-lg1xx/src/gallium/winsys/lg1xx/drm/lg1xx_winsys.c:1923	rust/crates/lg1xx-winsys/src/submit.rs:276	intentional-diff	submit_checks_ring_capacity_and_null_ib		Nonempty NULL or oversized IB returns sequence zero. C can read an invalid source or write past the ring.
+tex-format-mapped	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:109	rust/crates/lg1xx-hw/src/texture.rs:293	parity-green	texture-difftest		format_mapped
+tex-format-spec-note	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:117	rust/crates/lg1xx-hw/src/texture.rs:302	parity-green	texture-difftest		format_spec_note
+tex-image-format	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:125	rust/crates/lg1xx-hw/src/texture.rs:319	parity-green	texture-difftest		image_format
+tex-srd-format	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:140	rust/crates/lg1xx-hw/src/texture.rs:339	parity-green	texture-difftest		srd_format
+tex-wrap	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:162	rust/crates/lg1xx-hw/src/texture.rs:360	parity-green	texture-difftest		wrap
+tex-filter	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:178	rust/crates/lg1xx-hw/src/texture.rs:390	parity-green	texture-difftest		filter
+tex-last-level	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:188	rust/crates/lg1xx-hw/src/texture.rs:421	parity-green	texture-difftest		last_level
+tex-mip-filter-word2	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:213	rust/crates/lg1xx-hw/src/texture.rs:456	parity-green	texture-difftest		mip_filter_word2
+tex-xy-filter-word2	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:232	rust/crates/lg1xx-hw/src/texture.rs:471	parity-green	texture-difftest		xy_filter_word2
+tex-pow2-pad	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_texture.c:243	rust/crates/lg1xx-hw/src/texture.rs:482	parity-green	texture-difftest		pow2_pad

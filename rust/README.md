@@ -36,7 +36,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 Run them on the build host from this directory:
 
 ```bash
-cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, winsys differential test (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
+cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, texture differential test, winsys differential test (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
 cargo xtask uapi-layout         # check the Rust uAPI against both C copies of gsgpu_drm.h
 cargo xtask encoder-difftest    # compare the Rust lg1xx-isa family encoders against the C lg1xx_encoder.c, word for word, on the host
 cargo xtask srd-difftest        # compare the Rust SRD encoders against the C lg1xx_state_map.c SRD encoders, word for word, on the host
@@ -44,6 +44,7 @@ cargo xtask tile-difftest       # compare the Rust tiling permutation family aga
 cargo xtask detile-difftest     # compare the Rust detile buffer functions against the C lg1xx_state_map.c detile functions, return value and dst bytes, on the host
 cargo xtask cb-surface-difftest # compare the Rust cb_surface slot writer against the C lg1xx_state_map.c cb_surface, slot for slot, on the host
 cargo xtask apply-difftest      # compare the Rust apply slot writer against the C lg1xx_state_map.c apply, slot for slot, on the host
+cargo xtask texture-difftest    # compare ten texture and sampler helpers against lg1xx_texture.c on the host
 cargo xtask winsys-difftest     # compare C and Rust winsys records and output on the host and LoongArch under QEMU, plus a threaded VA test on the host
 cargo xtask parity-corpus       # compile the Rust and C++ compilers over the same serialized NIR blobs and compare the dwords and register counts
 cargo xtask corpus-capture      # regenerate rust/corpus/ blobs and manifest.json from the seed fixtures
@@ -52,6 +53,14 @@ cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metada
 ```
 
 `ci` reads `cargo metadata`. Every crate must set `rust-version`. A crate whose `rust-version` differs from the workspace one is in a profile: `ci` tests it on that toolchain on the host and type-checks it on that toolchain for LoongArch, both with rustc warnings denied (`RUSTFLAGS=-D warnings`, which does not cover cargo's own warnings). It fails if it breaks a `mesa` profile rule (see Rules).
+
+`texture-difftest` compiles the overlay's `lg1xx_texture.c` with the Mesa source
+and generated headers from `setup.sh`. It checks the mirrored format and sampler
+constants, compares every Mesa format including the exact diagnostic text, and
+tests the filter and wrap modes. It checks every combination of the view's first
+and last levels and the resource's last level, including absent resources.
+The harness compares function results. It does not check Gallium struct layouts
+or rendering on hardware.
 
 `winsys-difftest` checks the device info field lists before building the harness. It compares names, order and types in the winsys header, C API header and Rust `DeviceInfo`. The harness and the C API layout probe must list the same names in order. This catches new fields that fit inside padding. The C shim checks layout between the headers on both targets. The C API tests check the header against Rust on the host.
 
