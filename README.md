@@ -1,10 +1,10 @@
-English | [简体中文](https://github.com/barrenechea/lg110-open-gpu/wiki/Home-zh-CN)
+English | [简体中文](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Home-zh-CN)
 
 # lg110-open-gpu: open-source GPU driver stack for the Loongson 7A2000 (LG110)
 
-This project drives the LG110 GPU of the Loongson 7A2000 with an open-source stack: the `gsgpu` kernel driver, the Mesa `lg1xx` userspace driver and the in-house `lg1xx_aco` instruction compiler. It replaces the vendor's closed-source LoongGPU driver. The only closed-source part kept is the CP firmware: `firmware/` holds every data file of Loongson's firmware package byte for byte, and the driver loads `lg100_cp.bin` from it. Its license allows unmodified redistribution on Linux, with one open question recorded in the [wiki](https://github.com/barrenechea/lg110-open-gpu/wiki/Home#firmware-and-licensing).
+This project drives the LG110 GPU of the Loongson 7A2000 with an open-source stack: the `gsgpu` kernel driver, the Mesa `lg1xx` userspace driver and the in-house `lg1xx_aco` instruction compiler. It replaces the vendor's closed-source LoongGPU driver. The only closed-source part kept is the CP firmware: `firmware/` holds every data file of Loongson's firmware package byte for byte, and the driver loads `lg100_cp.bin` from it. Its license allows unmodified redistribution on Linux, with one open question recorded in the [wiki](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Home#firmware-and-licensing).
 
-The repository is an export of an intermediate research state. Real GPU submission works, and glmark2 runs on the hardware at 100-206 fps in most scenes. The image still has known defects, such as Y mirroring and missing rows. This is not an out-of-the-box driver. Every defect is located and documented in the [Known Issues](https://github.com/barrenechea/lg110-open-gpu/wiki/Known-Issues) wiki page.
+The repository is an export of an intermediate research state. Real GPU submission works, and glmark2 runs on the hardware at 100-206 fps in most scenes. The image still has known defects, such as Y mirroring and missing rows. This is not an out-of-the-box driver. Every defect is located and documented in the [Known Issues](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Known-Issues) wiki page.
 
 ## Repository layout
 
@@ -21,7 +21,7 @@ The repository is an export of an intermediate research state. Real GPU submissi
 | `rust/` | Rust port workspace. Its [README](rust/README.md) lists the crates. |
 | `build/recipes/` | Build recipes, the dev environment script and a command archive |
 | `firmware/` | Every data file of Loongson's `firmware-loongson-graphics` package, byte for byte: `lg100_cp.bin` (in service), `lg200_cp.bin`, license text (its `copyright` file), changelog |
-| `demos/` | Real-hardware verification tools: `GLSHIM.c` · `CORNER.c` · `SHOW.c` + evidence images ([manual](https://github.com/barrenechea/lg110-open-gpu/wiki/Demos)) |
+| `demos/` | Real-hardware verification tools: `GLSHIM.c` · `CORNER.c` · `SHOW.c` + evidence images ([manual](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Demos)) |
 | `vendor/kernel-gpl/` | Vendor GPL kernel source (publicly redistributable, used with attribution) |
 | `docs/` | The internal tree's rules (`RULES.md`, `RULES.cn.md`) and the `verify.sh` gate script |
 
@@ -46,8 +46,8 @@ existing `vendor/proprietary/` directory.
 
 The narrative documents live in the wiki:
 
-- [English wiki](https://github.com/barrenechea/lg110-open-gpu/wiki)
-- [简体中文 Wiki](https://github.com/barrenechea/lg110-open-gpu/wiki/Home-zh-CN)
+- [English wiki](https://github.com/barrenechea/lg110-open-gpu-rs/wiki)
+- [简体中文 Wiki](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Home-zh-CN)
 
 ## License
 

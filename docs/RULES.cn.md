@@ -12,7 +12,7 @@
 6. **节点类事实只标 asof** —— 节点 `<testbed-node>` 的数据冻结在最后时点并显式标注；任一时刻只允许一个席位占用节点。
 7. **真机三门** —— ① 重启门必须观测到**下降沿**再判上线；② 备份必须落在「明确知道会不会被清」的路径，且 host 侧留逐字节副本；③ **回退失败 = 本轮失败**，不得记为已完成。
 8. **已废止（2026-12-03）：清单最后生成**。从未有流程生成该清单，其门 E1 实际不检查任何内容。由各门检查的固定哈希取代：G1（CP 固件）、G8（libdrm 树对上游标签）、H1 与 H3（闭源二进制）。门 E1 已删除。
-9. **闭源只作靶** —— `vendor/proprietary/` 中的专有 `.so` 文件（已被 git 忽略，由门 H1 与 H3 固定）**不进交付物、不作源码级证据**，只能作真值靶与行为解读。唯一随仓库发布的闭源部分是 CP 固件：`firmware/` 按其许可 `firmware/LOONGGPU-firmware-EULA.txt` 的 Linux Exception（第 2.1.2 节）逐字节收录龙芯 `firmware-loongson-graphics` 软件包的全部数据文件。发布全部数据文件是否满足许可的「No Separation of Components」条款尚属 `UNVERIFIED`（见[固件与许可](https://github.com/barrenechea/lg110-open-gpu/wiki/Home-zh-CN#固件与许可)）。门 G1 在工作树与索引中固定每个文件。`vendor/kernel-gpl/` 的 GPL 内核源**可读可移植**（保持 GPL + 署名）。
+9. **闭源只作靶** —— `vendor/proprietary/` 中的专有 `.so` 文件（已被 git 忽略，由门 H1 与 H3 固定）**不进交付物、不作源码级证据**，只能作真值靶与行为解读。唯一随仓库发布的闭源部分是 CP 固件：`firmware/` 按其许可 `firmware/LOONGGPU-firmware-EULA.txt` 的 Linux Exception（第 2.1.2 节）逐字节收录龙芯 `firmware-loongson-graphics` 软件包的全部数据文件。发布全部数据文件是否满足许可的「No Separation of Components」条款尚属 `UNVERIFIED`（见[固件与许可](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Home-zh-CN#固件与许可)）。门 G1 在工作树与索引中固定每个文件。`vendor/kernel-gpl/` 的 GPL 内核源**可读可移植**（保持 GPL + 署名）。
 
 10. **外源只作假设源** —— 经人类所有者授权（2026-09-14）：允许引用公开 GFX8/AMDGPU 生态（AMD 公开 ISA 文档、LLVM AMDGPU 后端、RADV/amdgpu 源码）作为**假设生成器**，用于加速差分实验的设计与命名。硬边界：① 它**不是判据**——由外源导出的任何结论，必须在本仓内用可复算命令（或真机观测）验证后才可进 `truth/`；② 与本仓 ISA 真值冲突时**以 `truth/isa/instbits.tsv` 为准**，并把分歧本身记为发现；③ `LGXX_*` 前缀助记符 = 龙芯 fork 增量，外源**不覆盖**，只能靠本仓表 + 闭源行为靶。
 

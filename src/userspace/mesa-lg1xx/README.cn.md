@@ -8,7 +8,7 @@ lg1xx 驱动以 overlay 形式叠加在上游 Mesa 上：包含它新增的文�
 
 | 路径 | 说明 |
 |---|---|
-| `base-commit.txt` | overlay 所基于的 upstream mesa 提交（Mesa 26.3.1，门 G9 检查开发环境树位于该提交）。[已知问题](https://github.com/barrenechea/lg110-open-gpu/wiki/Known-Issues-zh-CN) 与 [演示](https://github.com/barrenechea/lg110-open-gpu/wiki/Demos-zh-CN) 中的实机结果是在更早的基线 `86158b8c7467cadcd24f8a8cf02aa3bc748f7e3f`（分支 `main`，26.3.0-devel）上测得的 |
+| `base-commit.txt` | overlay 所基于的 upstream mesa 提交（Mesa 26.3.1，门 G9 检查开发环境树位于该提交）。[已知问题](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Known-Issues-zh-CN) 与 [演示](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Demos-zh-CN) 中的实机结果是在更早的基线 `86158b8c7467cadcd24f8a8cf02aa3bc748f7e3f`（分支 `main`，26.3.0-devel）上测得的 |
 | `src/gallium/drivers/lg1xx/` | Gallium 驱动主体（含 `lg1xx_aco/` 子目录） |
 | `src/gallium/winsys/lg1xx/drm/` | winsys 后端 |
 | `src/vulkan/lg1xxv/` | 实验性独立的 Vulkan 驱动。仅有源码，不参与构建（`vulkan-drivers` 保持为空，由门 C3 检查）。已剔除 `build/` 与 `*.so`/`*.o` |

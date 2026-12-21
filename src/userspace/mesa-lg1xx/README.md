@@ -8,7 +8,7 @@ The lg1xx driver as an overlay on upstream Mesa: the files it adds, plus `plumbi
 
 | Path | Description |
 |---|---|
-| `base-commit.txt` | The upstream mesa commit the overlay builds on (Mesa 26.3.1, gate G9 checks the dev env tree is at it). The hardware results in [Known Issues](https://github.com/barrenechea/lg110-open-gpu/wiki/Known-Issues) and [Demos](https://github.com/barrenechea/lg110-open-gpu/wiki/Demos) were measured on the earlier base `86158b8c7467cadcd24f8a8cf02aa3bc748f7e3f` (branch `main`, 26.3.0-devel) |
+| `base-commit.txt` | The upstream mesa commit the overlay builds on (Mesa 26.3.1, gate G9 checks the dev env tree is at it). The hardware results in [Known Issues](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Known-Issues) and [Demos](https://github.com/barrenechea/lg110-open-gpu-rs/wiki/Demos) were measured on the earlier base `86158b8c7467cadcd24f8a8cf02aa3bc748f7e3f` (branch `main`, 26.3.0-devel) |
 | `src/gallium/drivers/lg1xx/` | Gallium driver body (including the `lg1xx_aco/` subdirectory) |
 | `src/gallium/winsys/lg1xx/drm/` | winsys backend |
 | `src/vulkan/lg1xxv/` | Experimental standalone Vulkan driver. Source only: it is not built (`vulkan-drivers` stays empty, gate C3). `build/` and `*.so`/`*.o` removed |
