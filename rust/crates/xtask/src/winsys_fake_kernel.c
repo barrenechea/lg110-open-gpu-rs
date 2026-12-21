@@ -68,10 +68,12 @@ struct tracked_map {
    void *addr;
    size_t len;
    unsigned id;
+   uint32_t handle;
 };
 
 static struct tracked_map maps[MAX_MAP_ADDRESSES];
 static unsigned map_failures;
+static bool poison_maps;
 static bool check_fences;
 static int fake_fd = -1;
 static enum info_variant info_variant = INFO_NORMAL;
@@ -689,8 +691,18 @@ fake_kernel_map_id(const void *addr)
    return map ? map->id : 0;
 }
 
+void *
+fake_kernel_bo_map(uint32_t handle, size_t len)
+{
+   for (unsigned i = 0; i < MAX_MAP_ADDRESSES; i++) {
+      if (maps[i].id && maps[i].handle == handle && maps[i].len == len)
+         return maps[i].addr;
+   }
+   fail("no live fake BO mapping of requested size", "");
+}
+
 static unsigned
-track_map(void *addr, size_t len)
+track_map(void *addr, size_t len, uint32_t handle)
 {
    static unsigned next_id = 1;
 
@@ -698,37 +710,45 @@ track_map(void *addr, size_t len)
       fail("mmap ID overflow", "");
    for (unsigned i = 0; i < MAX_MAP_ADDRESSES; i++) {
       if (!maps[i].len) {
-         maps[i] = (struct tracked_map){addr, len, next_id++};
+         maps[i] = (struct tracked_map){addr, len, next_id++, handle};
          return maps[i].id;
       }
    }
    fail("too many tracked mapping addresses", "");
 }
 
-static bool
-issued_range(off64_t offset, size_t len)
+static uint32_t
+issued_handle(off64_t offset, size_t len)
 {
    for (unsigned i = 0; i < MAX_FAKE_BOS; i++) {
       if (bos[i].offset && bos[i].offset == offset && bos[i].size == len)
-         return true;
+         return FIRST_BO_HANDLE + i;
    }
-   return false;
+   return 0;
+}
+
+void
+fake_kernel_poison_maps(void)
+{
+   poison_maps = true;
 }
 
 void
 fake_kernel_check_fences(void)
 {
    check_fences = true;
+   fake_kernel_poison_maps();
 }
 
 void *
 __wrap_mmap64(void *hint, size_t len, int prot, int flags, int fd, off64_t offset)
 {
    const char *fd_name = fake_fd_name(fd);
+   uint32_t handle = fd_name ? issued_handle(offset, len) : 0;
    void *addr;
 
    if (fd_name && (hint || prot != (PROT_READ | PROT_WRITE) ||
-                   flags != MAP_SHARED || !issued_range(offset, len)))
+                   flags != MAP_SHARED || !handle))
       fail("invalid mmap arguments for fake BO", "");
    if (fd_name && map_failures) {
       map_failures--;
@@ -746,12 +766,11 @@ __wrap_mmap64(void *hint, size_t len, int prot, int flags, int fd, off64_t offse
    }
    if (fd_name) {
       int err = addr == MAP_FAILED ? errno : 0;
-      unsigned id = addr == MAP_FAILED ? 0 : track_map(addr, len);
-      if (check_fences && id) {
-         if (len != 16384)
-            fail("wrong context fence size", "");
+      unsigned id = addr == MAP_FAILED ? 0 : track_map(addr, len, handle);
+      if (check_fences && id && len != 16384)
+         fail("wrong context fence size", "");
+      if (poison_maps && id)
          memset(addr, 0xa5, len);
-      }
       line_add("mmap id=%u fd=%s len=%zu prot=%d flags=%d offset=%lld errno=%d\n",
                id, fd_name, len, prot, flags, (long long)offset, err);
       line_write();

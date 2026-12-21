@@ -208,6 +208,10 @@ const MAP_CACHE: &str = "map_cache";
 const MAP_RETRY: &str = "map_retry";
 const MAP_IOCTL_RETRY: &str = "map_ioctl_retry";
 const MAP_FRESH_FAIL: &str = "map_fresh_fail";
+const CS_RING: &str = "cs_ring";
+const CS_BOS: &str = "cs_bos";
+const CS_CREATE_RETRY: &str = "cs_create_retry";
+const CS_DMA_RETRY: &str = "cs_dma_retry";
 
 const fn map_scenario(
     name: &'static str,
@@ -686,6 +690,35 @@ const SCENARIOS: &[Scenario] = &[
             &["ctx_id", "list_handle", "cached_handle"],
         )
     },
+    map_scenario(
+        CS_RING,
+        19,
+        &[
+            "ctx_id",
+            "null_guards",
+            "full_dw",
+            "overflow_rejected",
+            "dma_reset",
+            "gfx_reset",
+            "reselected",
+            "fence_value",
+        ],
+    ),
+    map_scenario(
+        CS_BOS,
+        25,
+        &["ctx_id", "overflow_closed", "retained_released"],
+    ),
+    map_scenario(
+        CS_CREATE_RETRY,
+        19,
+        &["ctx_id", "create_failed", "recovered"],
+    ),
+    map_scenario(
+        CS_DMA_RETRY,
+        20,
+        &["ctx_id", "switch_failed_reset", "recovered"],
+    ),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -1446,6 +1479,24 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         | "ctx_list"
         | "ctx_list_retry"
         | "ctx_list_destroy_fail" => &[Map("1"), Unmap("1")],
+        CS_RING | CS_BOS => &[
+            Map("1"),
+            Map("2"),
+            Map("3"),
+            Unmap("1"),
+            Unmap("2"),
+            Unmap("3"),
+        ],
+        CS_CREATE_RETRY => &[Map("1"), FAIL, Map("2"), Unmap("1"), Unmap("2")],
+        CS_DMA_RETRY => &[
+            Map("1"),
+            Map("2"),
+            FAIL,
+            Map("3"),
+            Unmap("1"),
+            Unmap("2"),
+            Unmap("3"),
+        ],
         _ => &[],
     }
 }
@@ -1609,7 +1660,7 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     }
     let values = observation_values(record);
     check_bo_inputs(record, scenario, &values)?;
-    if scenario.name.starts_with("ctx_") {
+    if scenario.name.starts_with("ctx_") || scenario.name.starts_with("cs_") {
         check_ctx_inputs(record, scenario.name)?;
     }
     if scenario.name == EQUAL_MAX_SCENARIO {
@@ -1656,17 +1707,22 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
             "{count} va-unmap-failed traces on C stderr, expected {expected}"
         ));
     }
-    if scenario.name.starts_with("ctx_") {
+    if scenario.name.starts_with("ctx_") || scenario.name.starts_with("cs_") {
         let rings = match scenario.name {
             "ctx_lifetime" => 4,
             "ctx_free_fail" | "ctx_list" | "ctx_list_retry" | "ctx_list_destroy_fail" => 1,
-            _ => 0,
+            name => usize::from(name.starts_with("cs_")),
         };
         let stderr = String::from_utf8_lossy(&c.stderr);
         let alloc_fail = usize::from(scenario.name == "ctx_alloc_fail");
         let list_fail = usize::from(scenario.name == "ctx_list_retry");
+        let map_fail = usize::from(matches!(
+            scenario.name,
+            "ctx_cpu_fail" | "ctx_mmap_fail" | CS_CREATE_RETRY | CS_DMA_RETRY
+        ));
         for (tag, wanted) in [
             (" ring: gfx=", rings),
+            ("S4 bo map FAILED", map_fail),
             ("lg1xx: CTX(ALLOC) failed:", alloc_fail),
             ("lg1xx: ctx BO_LIST(CREATE) failed:", list_fail),
         ] {

@@ -1,6 +1,7 @@
 #ifndef WINSYS_FAKE_KERNEL_H
 #define WINSYS_FAKE_KERNEL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define FIRST_BO_HANDLE 0x81230501u
@@ -35,6 +36,8 @@ int fake_kernel_info_fd(void);
 unsigned fake_kernel_close_count(void);
 uint32_t fake_kernel_last_close(void);
 void fake_kernel_fail_maps(unsigned count);
+void fake_kernel_poison_maps(void);
+void *fake_kernel_bo_map(uint32_t handle, size_t len);
 void fake_kernel_check_fences(void);
 unsigned fake_kernel_map_id(const void *addr);
 int fake_kernel_open(void);

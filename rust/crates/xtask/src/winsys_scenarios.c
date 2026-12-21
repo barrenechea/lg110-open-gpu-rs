@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "drm-uapi/loonggpu_drm.h"
 #include "lg1xx_winsys.h"
 #include "winsys_fake_kernel.h"
 
@@ -608,7 +609,7 @@ scenario_map_fresh_fail(void)
 }
 
 static void
-require_va(const char *name, uint64_t actual, uint64_t expected)
+require_value(const char *name, uint64_t actual, uint64_t expected)
 {
    if (actual != expected) {
       fprintf(stderr, "%s expected 0x%llx, got 0x%llx\n", name,
@@ -618,9 +619,9 @@ require_va(const char *name, uint64_t actual, uint64_t expected)
 }
 
 static void
-observe_va(const char *name, uint64_t actual, uint64_t expected)
+observe_expected(const char *name, uint64_t actual, uint64_t expected)
 {
-   require_va(name, actual, expected);
+   require_value(name, actual, expected);
    fake_kernel_observe(name, actual);
 }
 
@@ -635,16 +636,16 @@ scenario_gem_va(void)
    const uint64_t length = 0x200010000ull;
    const uint32_t flags = 0x80000005u;
 
-   observe_va("va_mapped", lg1xx_bo_va_map(bo, base, offset, length, flags), base);
-   observe_va("va_stored", lg1xx_bo_va(bo), base);
-   observe_va("va_failed", lg1xx_bo_va_map(bo, other, offset, length, flags), 0);
-   observe_va("va_preserved", lg1xx_bo_va(bo), base);
+   observe_expected("va_mapped", lg1xx_bo_va_map(bo, base, offset, length, flags), base);
+   observe_expected("va_stored", lg1xx_bo_va(bo), base);
+   observe_expected("va_failed", lg1xx_bo_va_map(bo, other, offset, length, flags), 0);
+   observe_expected("va_preserved", lg1xx_bo_va(bo), base);
    lg1xx_bo_va_unmap(bo, 0);
-   observe_va("va_after_zero", lg1xx_bo_va(bo), base);
+   observe_expected("va_after_zero", lg1xx_bo_va(bo), base);
    lg1xx_bo_va_unmap(bo, other);
-   observe_va("va_after_other", lg1xx_bo_va(bo), base);
+   observe_expected("va_after_other", lg1xx_bo_va(bo), base);
    lg1xx_bo_va_unmap(bo, base);
-   observe_va("va_cleared", lg1xx_bo_va(bo), 0);
+   observe_expected("va_cleared", lg1xx_bo_va(bo), 0);
    lg1xx_bo_destroy(bo);
    destroy_and_observe(ws);
 }
@@ -664,8 +665,8 @@ map_va_bo(struct lg1xx_winsys *ws)
    struct lg1xx_bo *bo = create_map_bo(ws, MAP_SIZE_A);
    uint64_t va = lg1xx_winsys_va_alloc(ws, MAP_SIZE_A);
 
-   observe_va("allocated", va, HIGH_VA_OFFSET_ANSWER);
-   observe_va("mapped", lg1xx_bo_va_map(bo, va, 0, MAP_SIZE_A, 3), va);
+   observe_expected("allocated", va, HIGH_VA_OFFSET_ANSWER);
+   observe_expected("mapped", lg1xx_bo_va_map(bo, va, 0, MAP_SIZE_A, 3), va);
    return bo;
 }
 
@@ -679,10 +680,10 @@ run_va_unmap(const char *free_va, const char *trace)
    const uint64_t va = HIGH_VA_OFFSET_ANSWER;
 
    lg1xx_bo_va_unmap(bo, va);
-   observe_va("after_unmap", lg1xx_bo_va(bo), 0);
+   observe_expected("after_unmap", lg1xx_bo_va(bo), 0);
    uint64_t reserved = lg1xx_winsys_va_reserve(ws, va, MAP_SIZE_A);
    if (reserved)
-      require_va("reserved_again", reserved, va);
+      require_value("reserved_again", reserved, va);
    fake_kernel_observe("reserved_again", reserved);
    lg1xx_bo_destroy(bo);
    destroy_and_observe(ws);
@@ -727,11 +728,11 @@ scenario_va_free_other(void)
    const uint64_t a = HIGH_VA_OFFSET_ANSWER;
    uint64_t b = lg1xx_winsys_va_alloc(ws, MAP_SIZE_A);
 
-   require_va("second allocation", b, a + MAP_SIZE_A);
+   require_value("second allocation", b, a + MAP_SIZE_A);
    lg1xx_bo_va_unmap(bo, b);
-   observe_va("after_other", lg1xx_bo_va(bo), a);
-   observe_va("busy_a", lg1xx_winsys_va_reserve(ws, a, MAP_SIZE_A), 0);
-   observe_va("free_b", lg1xx_winsys_va_reserve(ws, b, MAP_SIZE_A), b);
+   observe_expected("after_other", lg1xx_bo_va(bo), a);
+   observe_expected("busy_a", lg1xx_winsys_va_reserve(ws, a, MAP_SIZE_A), 0);
+   observe_expected("free_b", lg1xx_winsys_va_reserve(ws, b, MAP_SIZE_A), b);
    lg1xx_bo_destroy(bo);
    destroy_and_observe(ws);
 }
@@ -746,7 +747,7 @@ scenario_va_drop(void)
 
    require_map_id(lg1xx_bo_map(bo), 1);
    lg1xx_bo_destroy(bo);
-   observe_va("reserved_again", lg1xx_winsys_va_reserve(ws, va, MAP_SIZE_A), va);
+   observe_expected("reserved_again", lg1xx_winsys_va_reserve(ws, va, MAP_SIZE_A), va);
    destroy_and_observe(ws);
 }
 
@@ -765,9 +766,9 @@ run_va_managers(bool shared)
       exit(2);
    }
    struct lg1xx_winsys *third = create_with_fd(extra_fd);
-   observe_va("first_va", lg1xx_winsys_va_alloc(first, size), base);
-   observe_va("second_va", lg1xx_winsys_va_alloc(second, size), base + step);
-   observe_va("dup_va", lg1xx_winsys_va_alloc(third, size), base);
+   observe_expected("first_va", lg1xx_winsys_va_alloc(first, size), base);
+   observe_expected("second_va", lg1xx_winsys_va_alloc(second, size), base + step);
+   observe_expected("dup_va", lg1xx_winsys_va_alloc(third, size), base);
    lg1xx_winsys_destroy(third);
    if (close(extra_fd) != 0) {
       perror("close duplicate");
@@ -775,12 +776,12 @@ run_va_managers(bool shared)
    }
    lg1xx_winsys_destroy(second);
    struct lg1xx_winsys *next = create_with_fd(passed_fd);
-   observe_va("surviving_va", lg1xx_winsys_va_alloc(next, size), base + 2 * step);
+   observe_expected("surviving_va", lg1xx_winsys_va_alloc(next, size), base + 2 * step);
    lg1xx_winsys_destroy(next);
    destroy_and_observe(first);
 
    struct lg1xx_winsys *fresh = create_with_fd(passed_fd);
-   require_va("fresh manager", lg1xx_winsys_va_alloc(fresh, size), base);
+   require_value("fresh manager", lg1xx_winsys_va_alloc(fresh, size), base);
    lg1xx_winsys_destroy(fresh);
 }
 
@@ -897,7 +898,7 @@ scenario_ctx_exhausted(void)
 {
    struct lg1xx_winsys *ws = ctx_winsys();
    const uint64_t base = HIGH_VA_OFFSET_FALLBACK;
-   require_va("full window",
+   require_value("full window",
               lg1xx_winsys_va_reserve(ws, base, VAMGR_HIGH_END(base) - base),
               base);
    observe_ctx_failure(ws);
@@ -924,8 +925,8 @@ run_ctx_dma_fail(bool map_failed)
 {
    struct lg1xx_winsys *ws = ctx_winsys();
    observe_ctx_failure(ws);
-   observe_va("gfx_reused",
-              lg1xx_winsys_va_reserve(ws, CTX_GFX_VA, CTX_RING_SIZE), CTX_GFX_VA);
+   observe_expected("gfx_reused",
+                    lg1xx_winsys_va_reserve(ws, CTX_GFX_VA, CTX_RING_SIZE), CTX_GFX_VA);
    if (map_failed)
       fake_kernel_observe("dma_held",
                           !lg1xx_winsys_va_reserve(ws, CTX_DMA_VA, CTX_RING_SIZE));
@@ -1013,6 +1014,185 @@ scenario_ctx_list_destroy_fail(void)
    run_ctx_list_fail(false);
 }
 
+/* LG1XX_IB_SIZE / 4 and LG1XX_MAX_BOS in lg1xx_winsys.c. */
+enum { CS_MAX_DW = 4096, CS_MAX_BOS = 64 };
+#define GFX_HANDLE (FIRST_BO_HANDLE + 1)
+#define DMA_HANDLE (FIRST_BO_HANDLE + 2)
+
+static struct lg1xx_ctx *
+cs_context(struct lg1xx_winsys **ws)
+{
+   fake_kernel_set_info(INFO_ZERO_FIELDS);
+   fake_kernel_poison_maps();
+   *ws = create_or_exit();
+   return create_ctx(*ws, false, "ctx_id");
+}
+
+static void
+check_cs(const char *name, bool ok)
+{
+   if (!ok) {
+      fprintf(stderr, "CS check failed: %s\n", name);
+      exit(2);
+   }
+}
+
+static unsigned char *
+check_ring(uint32_t handle, unsigned count, uint32_t first)
+{
+   unsigned char *ring = fake_kernel_bo_map(handle, CTX_RING_SIZE);
+   for (unsigned i = 0; i < CTX_RING_SIZE / sizeof(uint32_t); i++) {
+      uint32_t word;
+      memcpy(&word, ring + i * sizeof(word), sizeof(word));
+      uint32_t expected = i < count ? first + i : 0;
+      if (word != expected) {
+         fprintf(stderr, "ring %x word %u expected %x, got %x\n",
+                 handle, i, expected, word);
+         exit(2);
+      }
+   }
+   return ring;
+}
+
+static struct lg1xx_cs *
+create_cs(struct lg1xx_winsys *ws, struct lg1xx_ctx *ctx)
+{
+   struct lg1xx_cs *cs = lg1xx_cs_create(ws, ctx);
+   check_cs("create", cs && !lg1xx_cs_used_dw(cs));
+   check_ring(GFX_HANDLE, 0, 0);
+   return cs;
+}
+
+static unsigned char *
+write_first(struct lg1xx_cs *cs, uint32_t handle, uint32_t word)
+{
+   check_cs("first dword", lg1xx_cs_add_dword(cs, word) &&
+            lg1xx_cs_used_dw(cs) == 1);
+   return check_ring(handle, 1, word);
+}
+
+static void
+scenario_cs_ring(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   lg1xx_cs_destroy(NULL);
+   lg1xx_cs_set_ip_type(NULL, LOONGGPU_HW_IP_DMA);
+   lg1xx_cs_set_fence_offset(NULL, 16);
+   lg1xx_cs_set_ib_flags(NULL, 1);
+   observe_expected("null_guards", !lg1xx_cs_add_dword(NULL, 1) &&
+                    !lg1xx_cs_used_dw(NULL) && !lg1xx_cs_read_fence(NULL), 1);
+
+   struct lg1xx_cs *cs = create_cs(ws, ctx);
+   const uint32_t first = 0x81000001u;
+   for (unsigned i = 0; i < CS_MAX_DW; i++)
+      check_cs("fill IB", lg1xx_cs_add_dword(cs, first + i));
+   observe_expected("full_dw", lg1xx_cs_used_dw(cs), CS_MAX_DW);
+   observe_expected("overflow_rejected", !lg1xx_cs_add_dword(cs, 0xffffffffu) &&
+                    lg1xx_cs_used_dw(cs) == CS_MAX_DW, 1);
+   check_ring(GFX_HANDLE, CS_MAX_DW, first);
+
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
+   check_ring(DMA_HANDLE, 0, 0);
+   observe_expected("dma_reset", !lg1xx_cs_used_dw(cs), 1);
+   write_first(cs, DMA_HANDLE, 0xdeadbeefu);
+   check_ring(GFX_HANDLE, CS_MAX_DW, first)[CTX_RING_SIZE - 1] = 1;
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DPIPE);
+   check_ring(GFX_HANDLE, 0, 0);
+   check_ring(DMA_HANDLE, 1, 0xdeadbeefu);
+   observe_expected("gfx_reset", !lg1xx_cs_used_dw(cs), 1);
+   write_first(cs, GFX_HANDLE, first)[CTX_RING_SIZE - 1] = 1;
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DPIPE);
+   check_ring(GFX_HANDLE, 0, 0);
+   observe_expected("reselected", !lg1xx_cs_used_dw(cs), 1);
+
+   check_cs("initial fence", !lg1xx_cs_read_fence(cs));
+   unsigned char *fence = fake_kernel_bo_map(FIRST_BO_HANDLE, 16384);
+   const uint64_t value = 0x8123456789abcdefull;
+   const uint64_t bytes = 0x123456789ull, index = 0x23456789aull;
+   memcpy(fence, &value, sizeof(value));
+   memcpy(fence + 16, &bytes, sizeof(bytes));
+   memcpy(fence + 16 * sizeof(index), &index, sizeof(index));
+   check_cs("default fence", lg1xx_cs_read_fence(cs) == value);
+   lg1xx_cs_set_fence_offset(cs, 16);
+   lg1xx_cs_set_ib_flags(cs, 1);
+   observe_expected("fence_value", lg1xx_cs_read_fence(cs), value);
+   lg1xx_cs_destroy(cs);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_cs_bos(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_cs *cs = create_cs(ws, ctx);
+   struct lg1xx_bo *a = create_map_bo(ws, 0x4000);
+   struct lg1xx_bo *b = create_map_bo(ws, 0x4000);
+   struct lg1xx_bo *c = create_map_bo(ws, 0x4000);
+
+   for (unsigned i = 1; i < CS_MAX_BOS; i++)
+      lg1xx_cs_add_bo(cs, a);
+   lg1xx_cs_add_bo(cs, b);
+   lg1xx_cs_add_bo(cs, c);
+   lg1xx_bo_destroy(a);
+   lg1xx_bo_destroy(b);
+   lg1xx_bo_destroy(c);
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_GFX);
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
+   observe_expected("overflow_closed", fake_kernel_close_count() == 1 &&
+                    fake_kernel_last_close() == FIRST_BO_HANDLE + 5, 1);
+   lg1xx_cs_destroy(cs);
+   observe_expected("retained_released", fake_kernel_close_count() == 3 &&
+                    fake_kernel_last_close() == FIRST_BO_HANDLE + 4, 1);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_cs_create_retry(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   set_map_retry("1");
+   fake_kernel_fail_maps(1);
+   observe_expected("create_failed", !lg1xx_cs_create(ws, ctx), 1);
+   struct lg1xx_cs *cs = create_cs(ws, ctx);
+   write_first(cs, GFX_HANDLE, 0x12345678);
+   fake_kernel_observe("recovered", lg1xx_cs_used_dw(cs));
+   lg1xx_cs_destroy(cs);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_cs_dma_retry(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_cs *cs = create_cs(ws, ctx);
+   write_first(cs, GFX_HANDLE, 0x12345678);
+   set_map_retry("1");
+   fake_kernel_fail_maps(1);
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
+   observe_expected("switch_failed_reset", !lg1xx_cs_used_dw(cs), 1);
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
+   check_ring(DMA_HANDLE, 0, 0);
+   check_cs("DMA retry reset", !lg1xx_cs_used_dw(cs));
+   write_first(cs, DMA_HANDLE, 0xdeadbeefu);
+   check_ring(GFX_HANDLE, 1, 0x12345678);
+   fake_kernel_observe("recovered", lg1xx_cs_used_dw(cs));
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_GFX);
+   check_cs("GFX reset", !lg1xx_cs_used_dw(cs));
+   check_ring(GFX_HANDLE, 0, 0);
+   write_first(cs, GFX_HANDLE, 0x31415926);
+   check_ring(DMA_HANDLE, 1, 0xdeadbeefu);
+   lg1xx_cs_destroy(cs);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1077,6 +1257,10 @@ static const struct {
    { "ctx_list", scenario_ctx_list },
    { "ctx_list_retry", scenario_ctx_list_retry },
    { "ctx_list_destroy_fail", scenario_ctx_list_destroy_fail },
+   { "cs_ring", scenario_cs_ring },
+   { "cs_bos", scenario_cs_bos },
+   { "cs_create_retry", scenario_cs_create_retry },
+   { "cs_dma_retry", scenario_cs_dma_retry },
 };
 
 int

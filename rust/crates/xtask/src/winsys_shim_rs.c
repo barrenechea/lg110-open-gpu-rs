@@ -234,3 +234,58 @@ lg1xx_ctx_bo_list_create(struct lg1xx_ctx *ctx)
 {
    return lg1xx_rs_ctx_bo_list_create((lg1xx_rs_ctx *)ctx);
 }
+
+struct lg1xx_cs *
+lg1xx_cs_create(struct lg1xx_winsys *ws, struct lg1xx_ctx *ctx)
+{
+   return (struct lg1xx_cs *)lg1xx_rs_cs_create(
+      (const lg1xx_rs_device *)ws, (const lg1xx_rs_ctx *)ctx);
+}
+
+void
+lg1xx_cs_destroy(struct lg1xx_cs *cs)
+{
+   lg1xx_rs_cs_destroy((lg1xx_rs_cs *)cs);
+}
+
+bool
+lg1xx_cs_add_dword(struct lg1xx_cs *cs, uint32_t dword)
+{
+   return lg1xx_rs_cs_add_dword((lg1xx_rs_cs *)cs, dword);
+}
+
+void
+lg1xx_cs_add_bo(struct lg1xx_cs *cs, struct lg1xx_bo *bo)
+{
+   lg1xx_rs_cs_add_bo((lg1xx_rs_cs *)cs, (lg1xx_rs_bo *)bo);
+}
+
+void
+lg1xx_cs_set_ip_type(struct lg1xx_cs *cs, uint32_t ip_type)
+{
+   lg1xx_rs_cs_set_ip_type((lg1xx_rs_cs *)cs, ip_type);
+}
+
+void
+lg1xx_cs_set_fence_offset(struct lg1xx_cs *cs, uint32_t offset)
+{
+   lg1xx_rs_cs_set_fence_offset((lg1xx_rs_cs *)cs, offset);
+}
+
+void
+lg1xx_cs_set_ib_flags(struct lg1xx_cs *cs, uint32_t flags)
+{
+   lg1xx_rs_cs_set_ib_flags((lg1xx_rs_cs *)cs, flags);
+}
+
+unsigned
+lg1xx_cs_used_dw(struct lg1xx_cs *cs)
+{
+   return lg1xx_rs_cs_used_dw((const lg1xx_rs_cs *)cs);
+}
+
+uint64_t
+lg1xx_cs_read_fence(struct lg1xx_cs *cs)
+{
+   return lg1xx_rs_cs_read_fence((const lg1xx_rs_cs *)cs);
+}
