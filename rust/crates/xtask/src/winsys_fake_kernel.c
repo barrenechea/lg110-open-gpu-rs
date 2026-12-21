@@ -86,7 +86,7 @@ static bool fault_parsed;
 static struct fault_rule fault;
 static unsigned close_count;
 static uint32_t last_close;
-static char line_buf[1024];
+static char line_buf[4096];
 static size_t line_len;
 
 static _Noreturn void
@@ -205,6 +205,8 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_CTX;
    else if (len[0] == 7 && memcmp(field[0], "BO_LIST", 7) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_BO_LIST;
+   else if (len[0] == 2 && memcmp(field[0], "CS", 2) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_CS;
    else
       fail("malformed " FAULT_ENV " rule: ", rule);
    if (!parse_selector(field[1], len[1]) ||
@@ -291,7 +293,8 @@ answer_dev_info(struct drm_loonggpu_info_device *dev)
       dev->high_va_max = 0;
    } else if (info_variant == INFO_ZERO_VGPRS) {
       dev->num_shader_visible_vgprs = 0;
-   } else if (info_variant == INFO_ZERO_FIELDS) {
+   } else if (info_variant == INFO_ZERO_FIELDS || info_variant == INFO_IB_4 ||
+              info_variant == INFO_IB_32) {
       dev->virtual_address_offset = 0;
       dev->virtual_address_alignment = 0;
       dev->wave_front_size = 0;
@@ -316,6 +319,8 @@ answer_hw_ip(struct drm_loonggpu_info_hw_ip *hw_ip)
       hw_ip->ib_start_alignment = 0;
       hw_ip->ib_size_alignment = 0;
       hw_ip->available_rings = 0;
+   } else if (info_variant == INFO_IB_4 || info_variant == INFO_IB_32) {
+      hw_ip->ib_size_alignment = info_variant == INFO_IB_4 ? 4 : 32;
    }
 }
 
@@ -446,11 +451,12 @@ fake_bo_list(const char *fd_name, union drm_loonggpu_bo_list *list)
    const struct drm_loonggpu_bo_list_entry *entries =
       (const struct drm_loonggpu_bo_list_entry *)(uintptr_t)in->bo_info_ptr;
    bool create = in->operation == LOONGGPU_BO_LIST_OP_CREATE;
+   bool upload = create || in->operation == LOONGGPU_BO_LIST_OP_UPDATE;
 
-   if ((!create && in->operation != LOONGGPU_BO_LIST_OP_DESTROY) ||
-       in->bo_number > MAX_CTX_GLOBAL_BOS + 3 ||
+   if ((!upload && in->operation != LOONGGPU_BO_LIST_OP_DESTROY) ||
+       in->bo_number > MAX_CTX_GLOBAL_BOS + CS_MAX_BOS + 3 ||
        in->bo_info_size != sizeof(*entries) ||
-       (entries != NULL) != create || (in->bo_number != 0) != create)
+       (entries != NULL) != upload || (in->bo_number != 0) != upload)
       fail("invalid BO_LIST request", "");
    line_add("ioctl BO_LIST fd=%s op=%u handle=%u count=%u size=%u ptr=%d entries=",
             fd_name, in->operation, in->list_handle, in->bo_number,
@@ -460,10 +466,68 @@ fake_bo_list(const char *fd_name, union drm_loonggpu_bo_list *list)
                entries[i].bo_priority);
    if (fault_fires(DRM_IOCTL_LOONGGPU_BO_LIST, in->operation))
       return finish_ioctl(fault.err);
-   if (create) {
-      list->out.list_handle = next_handle++;
+   if (upload) {
+      list->out.list_handle = create ? next_handle++ : in->list_handle;
       line_add(" out=%u", list->out.list_handle);
    }
+   return finish_ioctl(0);
+}
+
+static int
+fake_cs(const char *fd_name, union drm_loonggpu_cs *cs)
+{
+   static unsigned long long next_seq = FIRST_CS_SEQ;
+   const struct drm_loonggpu_cs_in *in = &cs->in;
+   uint64_t ptrs[4];
+
+   if (!in->chunks || in->num_chunks < 2 ||
+       in->num_chunks > sizeof(ptrs) / sizeof(ptrs[0]))
+      fail("invalid CS chunk array", "");
+   memcpy(ptrs, (const void *)(uintptr_t)in->chunks,
+          in->num_chunks * sizeof(ptrs[0]));
+   line_add("ioctl CS fd=%s ctx=%u list=%u n=%u pad=%u", fd_name, in->ctx_id,
+            in->bo_list_handle, in->num_chunks, in->_pad);
+   for (uint32_t i = 0; i < in->num_chunks; i++) {
+      struct drm_loonggpu_cs_chunk chunk;
+      if (!ptrs[i])
+         fail("null CS chunk", "");
+      memcpy(&chunk, (const void *)(uintptr_t)ptrs[i], sizeof(chunk));
+      const void *data = (const void *)(uintptr_t)chunk.chunk_data;
+      uint32_t id = chunk.chunk_id;
+      uint32_t len = chunk.length_dw;
+      if (!data)
+         fail("null CS payload", "");
+      if (i == 0) {
+         struct drm_loonggpu_cs_chunk_ib ib;
+         if (id != LOONGGPU_CHUNK_ID_IB || len != sizeof(ib) / 4)
+            fail("invalid CS IB chunk", "");
+         memcpy(&ib, data, sizeof(ib));
+         line_add(" ib=%u:%u:%u:%u:%llu:%u:%u:%u:%u", id, len, ib._pad,
+                  ib.flags, ib.va_start, ib.ib_bytes, ib.ip_type, ib.ip_instance,
+                  ib.ring);
+      } else if (i == 1) {
+         struct drm_loonggpu_cs_chunk_fence fence;
+         if (id != LOONGGPU_CHUNK_ID_FENCE || len != sizeof(fence) / 4)
+            fail("invalid CS fence chunk", "");
+         memcpy(&fence, data, sizeof(fence));
+         line_add(" fence=%u:%u:%u:%u", id, len, fence.handle, fence.offset);
+      } else {
+         uint32_t words[3];
+         bool input = i == 2 && id == LOONGGPU_CHUNK_ID_SYNCOBJ_IN;
+         bool output = i + 1 == in->num_chunks &&
+                       id == LOONGGPU_CHUNK_ID_SYNCOBJ_OUT;
+         if ((!input && !output) || !len || len > (input ? 2u : 3u))
+            fail("invalid CS sync chunk", "");
+         memcpy(words, data, len * sizeof(words[0]));
+         line_add(" %s=%u:%u:", input ? "in" : "out_sync", id, len);
+         for (uint32_t j = 0; j < len; j++)
+            line_add("%s%u", j ? "," : "", words[j]);
+      }
+   }
+   if (fault_fires(DRM_IOCTL_LOONGGPU_CS, 0))
+      return finish_ioctl(fault.err);
+   cs->out.handle = next_seq++;
+   line_add(" seq=%llu", cs->out.handle);
    return finish_ioctl(0);
 }
 
@@ -633,6 +697,8 @@ fake_ioctl(int fd, const char *fd_name, unsigned long request, void *arg)
       return fake_ctx(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_BO_LIST)
       return fake_bo_list(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_CS)
+      return fake_cs(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
       return fake_create(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)

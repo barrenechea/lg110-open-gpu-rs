@@ -1014,18 +1014,24 @@ scenario_ctx_list_destroy_fail(void)
    run_ctx_list_fail(false);
 }
 
-/* LG1XX_IB_SIZE / 4 and LG1XX_MAX_BOS in lg1xx_winsys.c. */
-enum { CS_MAX_DW = 4096, CS_MAX_BOS = 64 };
+/* LG1XX_IB_SIZE / 4 in lg1xx_winsys.c. */
+enum { CS_MAX_DW = 4096 };
 #define GFX_HANDLE (FIRST_BO_HANDLE + 1)
 #define DMA_HANDLE (FIRST_BO_HANDLE + 2)
 
 static struct lg1xx_ctx *
-cs_context(struct lg1xx_winsys **ws)
+cs_context_info(struct lg1xx_winsys **ws, enum info_variant info)
 {
-   fake_kernel_set_info(INFO_ZERO_FIELDS);
+   fake_kernel_set_info(info);
    fake_kernel_poison_maps();
    *ws = create_or_exit();
    return create_ctx(*ws, false, "ctx_id");
+}
+
+static struct lg1xx_ctx *
+cs_context(struct lg1xx_winsys **ws)
+{
+   return cs_context_info(ws, INFO_ZERO_FIELDS);
 }
 
 static void
@@ -1038,13 +1044,14 @@ check_cs(const char *name, bool ok)
 }
 
 static unsigned char *
-check_ring(uint32_t handle, unsigned count, uint32_t first)
+check_ring_words(uint32_t handle, unsigned count, const uint32_t *words,
+                 uint32_t first, uint32_t tail)
 {
    unsigned char *ring = fake_kernel_bo_map(handle, CTX_RING_SIZE);
    for (unsigned i = 0; i < CTX_RING_SIZE / sizeof(uint32_t); i++) {
       uint32_t word;
       memcpy(&word, ring + i * sizeof(word), sizeof(word));
-      uint32_t expected = i < count ? first + i : 0;
+      uint32_t expected = i < count ? (words ? words[i] : first + i) : tail;
       if (word != expected) {
          fprintf(stderr, "ring %x word %u expected %x, got %x\n",
                  handle, i, expected, word);
@@ -1052,6 +1059,12 @@ check_ring(uint32_t handle, unsigned count, uint32_t first)
       }
    }
    return ring;
+}
+
+static unsigned char *
+check_ring(uint32_t handle, unsigned count, uint32_t first)
+{
+   return check_ring_words(handle, count, NULL, first, 0);
 }
 
 static struct lg1xx_cs *
@@ -1245,6 +1258,178 @@ scenario_submit_live(void)
    destroy_and_observe(ws);
 }
 
+static void
+check_flush(struct lg1xx_cs *cs, const char *name, uint64_t expected)
+{
+   observe_expected(name, lg1xx_cs_flush(cs), expected);
+   check_cs("empty after flush", !lg1xx_cs_used_dw(cs));
+}
+
+static void
+scenario_cs_flush(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_cs *cs = create_cs(ws, ctx);
+   struct lg1xx_bo *bo = wrap_or_exit(ws, 75);
+   struct lg1xx_bo *other = wrap_or_exit(ws, 74);
+   uint32_t gfx[] = { 0x81000001u, 0x12345678u, 0xabcdef01u };
+
+   lg1xx_cs_add_bo(cs, bo);
+   lg1xx_cs_add_bo(cs, bo);
+   lg1xx_cs_add_bo(cs, other);
+   lg1xx_bo_destroy(bo);
+   lg1xx_bo_destroy(other);
+   lg1xx_cs_set_ib_flags(cs, 3);
+   lg1xx_cs_set_fence_offset(cs, 32);
+   for (unsigned i = 0; i < 3; i++)
+      check_cs("write gfx", lg1xx_cs_add_dword(cs, gfx[i]));
+   check_flush(cs, "gfx_seq", FIRST_CS_SEQ);
+   check_ring_words(GFX_HANDLE, 3, gfx, 0, 0);
+   check_flush(cs, "nop_seq", FIRST_CS_SEQ + 1);
+   gfx[0] = 0x80;
+   check_ring_words(GFX_HANDLE, 3, gfx, 0, 0);
+   lg1xx_cs_set_ip_type(cs, LOONGGPU_HW_IP_DMA);
+   write_first(cs, DMA_HANDLE, 0xdeadbeefu);
+   check_flush(cs, "dma_seq", FIRST_CS_SEQ + 2);
+   check_ring(DMA_HANDLE, 1, 0xdeadbeefu);
+   check_ring_words(GFX_HANDLE, 3, gfx, 0, 0);
+   lg1xx_cs_destroy(cs);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+check_submit(struct lg1xx_submit *submit, const char *name, uint64_t seq,
+             uint64_t expected)
+{
+   observe_expected(name, seq, expected);
+   check_cs("last_seq", lg1xx_submit_last_seq(submit) == expected);
+}
+
+static void
+check_external_ring(uint32_t handle, const uint32_t *words, unsigned count)
+{
+   check_ring_words(handle, count, words, 0, 0xa5a5a5a5u);
+}
+
+static void
+scenario_submit_sync(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context_info(&ws, INFO_IB_32);
+   struct lg1xx_bo *global = wrap_or_exit(ws, 72);
+   struct lg1xx_bo *local = wrap_or_exit(ws, 73);
+   struct lg1xx_bo *bos[] = { NULL, local, global, local, NULL };
+   const uint32_t in[] = { 101, 102 }, out[] = { 201, 202, 203 };
+   const struct lg1xx_submit_sync sync[] = {
+      { in, 2, out, 3 }, { in, 2, out, 0 },
+      { in, 0, out, 3 }, { in, 0, out, 0 },
+   };
+   const char *names[] = { "both_seq", "in_seq", "out_seq", "empty_seq" };
+   uint32_t gfx[] = { 0x81234567u, 0x12345678u, 0x2468ace0u };
+   const uint32_t dma[] = {
+      0x76543210u, 1, 2, 3, 4, 5, 6, 7, 0xf0102030u,
+   };
+
+   lg1xx_ctx_bo_list_add(ctx, global);
+   struct lg1xx_submit *submit = lg1xx_submit_create(ctx);
+   check_cs("submit create", submit != NULL);
+   uint64_t seq = lg1xx_submit_gfx(submit, gfx, 3, bos, 5);
+   check_submit(submit, "gfx_seq", seq, FIRST_CS_SEQ);
+   check_external_ring(GFX_HANDLE, gfx, 3);
+   for (unsigned i = 0; i < 4; i++) {
+      const uint32_t ib[] = { 0x90000001u + i, 0xbeef0110u };
+      bool with_local = i == 1;
+      unsigned count = with_local ? 2 : 1;
+      seq = lg1xx_submit_gfx_sync(submit, ib, count, with_local ? &local : NULL,
+                                  with_local ? 1 : 0, &sync[i]);
+      check_submit(submit, names[i], seq, FIRST_CS_SEQ + 1 + i);
+      memcpy(gfx, ib, count * sizeof(*ib));
+      check_external_ring(GFX_HANDLE, gfx, 3);
+   }
+   seq = lg1xx_submit_xdma(submit, dma, 9, &local, 1);
+   check_submit(submit, "dma_seq", seq, FIRST_CS_SEQ + 5);
+   check_external_ring(DMA_HANDLE, dma, 9);
+   check_external_ring(GFX_HANDLE, gfx, 3);
+   lg1xx_submit_destroy(submit);
+   lg1xx_bo_destroy(local);
+   lg1xx_bo_destroy(global);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_submit_capacity(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context_info(&ws, INFO_IB_4);
+   enum {
+      globals = MAX_CTX_GLOBAL_BOS - 1,
+      count = MAX_CTX_GLOBAL_BOS + CS_MAX_BOS + 1,
+   };
+   struct lg1xx_bo *bos[count];
+   const uint32_t ib = 0x31415926u;
+
+   for (unsigned i = 0; i < count; i++) {
+      bos[i] = wrap_or_exit(ws, 1000 + i);
+      if (i < globals)
+         lg1xx_ctx_bo_list_add(ctx, bos[i]);
+   }
+   struct lg1xx_submit *submit = lg1xx_submit_create(ctx);
+   check_cs("submit create", submit != NULL);
+   uint64_t seq = lg1xx_submit_gfx(submit, &ib, 1, bos + globals, count - globals);
+   check_submit(submit, "full_seq", seq, FIRST_CS_SEQ);
+   check_external_ring(GFX_HANDLE, &ib, 1);
+   lg1xx_submit_destroy(submit);
+   for (unsigned i = 0; i < count; i++)
+      lg1xx_bo_destroy(bos[i]);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static const char *const retry_names[] = { "first_seq", "failed_seq", "retry_seq" };
+static const uint64_t retry_seqs[] = { FIRST_CS_SEQ, 0, FIRST_CS_SEQ + 1 };
+
+static void
+scenario_submit_update_fail(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_submit *submit = lg1xx_submit_create(ctx);
+
+   check_cs("submit create", submit != NULL);
+   for (unsigned i = 0; i < 3; i++) {
+      const uint32_t ib = 0x82100001u + i;
+      uint64_t seq = lg1xx_submit_gfx(submit, &ib, 1, NULL, 0);
+      check_submit(submit, retry_names[i], seq, retry_seqs[i]);
+      check_external_ring(GFX_HANDLE, &ib, 1);
+   }
+   lg1xx_submit_destroy(submit);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_cs_submit_fail(void)
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_cs *cs = create_cs(ws, ctx);
+
+   for (unsigned i = 0; i < 3; i++) {
+      const uint32_t ib = 0x83100001u + i;
+      write_first(cs, GFX_HANDLE, ib);
+      if (i == 2)
+         check_cs("aligned retry", lg1xx_cs_add_dword(cs, ib + 1));
+      check_flush(cs, retry_names[i], retry_seqs[i]);
+      check_ring(GFX_HANDLE, i == 2 ? 2 : 1, ib);
+   }
+   lg1xx_cs_destroy(cs);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1315,6 +1500,11 @@ static const struct {
    { "cs_dma_retry", scenario_cs_dma_retry },
    { "submit_null_ctx", scenario_submit_null_ctx },
    { "submit_live", scenario_submit_live },
+   { "cs_flush", scenario_cs_flush },
+   { "submit_sync", scenario_submit_sync },
+   { "submit_capacity", scenario_submit_capacity },
+   { "submit_update_fail", scenario_submit_update_fail },
+   { "cs_submit_fail", scenario_cs_submit_fail },
 };
 
 int

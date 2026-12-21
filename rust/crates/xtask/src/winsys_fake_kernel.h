@@ -6,7 +6,9 @@
 
 #define FIRST_BO_HANDLE 0x81230501u
 #define FIRST_CTX_ID 71u
+#define FIRST_CS_SEQ 0x100000011ULL
 #define MAX_CTX_GLOBAL_BOS 32u
+#define CS_MAX_BOS 64u
 #define TILING_ANSWER 0x12345678abcdefffULL
 #define FAKE_NOW_NS 42000000123ULL
 #define VA_OFFSET_ANSWER 0x200000ull
@@ -29,6 +31,8 @@ enum info_variant {
    INFO_ZERO_FIELDS,
    INFO_ZERO_VGPRS,
    INFO_EQUAL_MAX,
+   INFO_IB_4,
+   INFO_IB_32,
 };
 
 void fake_kernel_set_info(enum info_variant variant);

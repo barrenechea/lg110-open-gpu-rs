@@ -213,6 +213,23 @@ const CS_BOS: &str = "cs_bos";
 const CS_CREATE_RETRY: &str = "cs_create_retry";
 const CS_DMA_RETRY: &str = "cs_dma_retry";
 const SUBMIT_LIVE: &str = "submit_live";
+const CS_FLUSH: &str = "cs_flush";
+const SUBMIT_SYNC: &str = "submit_sync";
+const SUBMIT_CAPACITY: &str = "submit_capacity";
+const SUBMIT_UPDATE_FAIL: &str = "submit_update_fail";
+const CS_SUBMIT_FAIL: &str = "cs_submit_fail";
+
+const UPDATE_FAIL: Scenario = Scenario {
+    name: SUBMIT_UPDATE_FAIL,
+    fault: Some("BO_LIST:0x2:1:5"),
+    ioctl_lines: 24,
+    observations: &["ctx_id", "first_seq", "failed_seq", "retry_seq"],
+    failed_lines: &[(14, 5)],
+    expect_zero: &["failed_seq"],
+    expect_nonzero: &["ctx_id", "first_seq", "retry_seq"],
+    observes_device_info: false,
+    ..CREATE_DESTROY
+};
 
 const fn map_scenario(
     name: &'static str,
@@ -761,6 +778,29 @@ const SCENARIOS: &[Scenario] = &[
         failed_lines: &[(11, 5)],
         expect_zero: &["initial_seq", "map_failed_seq", "final_seq"],
         expect_nonzero: &["ctx_id", "gfx_fence", "dma_fence"],
+    },
+    map_scenario(CS_FLUSH, 28, &["ctx_id", "gfx_seq", "nop_seq", "dma_seq"]),
+    map_scenario(
+        SUBMIT_SYNC,
+        34,
+        &[
+            "ctx_id",
+            "gfx_seq",
+            "both_seq",
+            "in_seq",
+            "out_seq",
+            "empty_seq",
+            "dma_seq",
+        ],
+    ),
+    map_scenario(SUBMIT_CAPACITY, 118, &["ctx_id", "full_seq"]),
+    UPDATE_FAIL,
+    Scenario {
+        name: CS_SUBMIT_FAIL,
+        fault: Some("CS:*:2:5"),
+        ioctl_lines: 25,
+        failed_lines: &[(15, 5)],
+        ..UPDATE_FAIL
     },
 ];
 
@@ -1523,7 +1563,7 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         | "ctx_list_retry"
         | "ctx_list_destroy_fail"
         | SUBMIT_LIVE => &[Map("1"), Unmap("1")],
-        CS_RING | CS_BOS => &[
+        CS_RING | CS_BOS | CS_FLUSH | SUBMIT_SYNC => &[
             Map("1"),
             Map("2"),
             Map("3"),
@@ -1531,6 +1571,9 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
             Unmap("2"),
             Unmap("3"),
         ],
+        SUBMIT_CAPACITY | SUBMIT_UPDATE_FAIL | CS_SUBMIT_FAIL => {
+            &[Map("1"), Map("2"), Unmap("1"), Unmap("2")]
+        }
         CS_CREATE_RETRY => &[Map("1"), FAIL, Map("2"), Unmap("1"), Unmap("2")],
         CS_DMA_RETRY => &[
             Map("1"),
@@ -1547,14 +1590,20 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
 }
 
 fn uses_context(name: &str) -> bool {
-    name.starts_with("ctx_") || name.starts_with("cs_") || name == SUBMIT_LIVE
+    name.starts_with("ctx_")
+        || name.starts_with("cs_")
+        || matches!(
+            name,
+            SUBMIT_LIVE | SUBMIT_SYNC | SUBMIT_CAPACITY | SUBMIT_UPDATE_FAIL
+        )
 }
+
+const GFX: u64 = 0x1_0106_0000;
+const DMA: u64 = 0x1_0109_0000;
 
 fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
     const BASE: u64 = 1 << 32;
     const SIZE: u64 = 196_608;
-    const GFX: u64 = 0x1_0106_0000;
-    const DMA: u64 = 0x1_0109_0000;
     let expected: &[u64] = match name {
         "ctx_lifetime" => &[
             BASE,
@@ -1583,7 +1632,91 @@ fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
     if addresses != expected {
         return Err(format!("ring VAs {addresses:#x?}, expected {expected:#x?}"));
     }
-    check_ctx_lists(record, name)
+    let submissions = match name {
+        CS_FLUSH | SUBMIT_UPDATE_FAIL | CS_SUBMIT_FAIL => 3,
+        SUBMIT_SYNC => 6,
+        SUBMIT_CAPACITY => 1,
+        _ => return check_ctx_lists(record, name),
+    };
+    check_submissions(record, name, submissions)
+}
+
+fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(), String> {
+    const FENCE: u32 = 0x8123_0501;
+    const OK: &str = " ret=0 errno=0";
+    const FAIL: &str = " ret=-1 errno=5";
+    let alloc = record
+        .lines()
+        .find(|line| line.starts_with("ioctl CTX fd=dup op=1 "))
+        .ok_or("missing CTX allocation")?;
+    let ctx = token(alloc, "out=")?;
+    let mut calls = record
+        .lines()
+        .filter(|line| line.starts_with("ioctl BO_LIST ") || line.starts_with("ioctl CS "));
+    let mut check = |expected: &str| {
+        let actual = calls.next().ok_or_else(|| format!("missing {expected}"))?;
+        if actual != expected {
+            return Err(format!("expected {expected}, got {actual}"));
+        }
+        Ok(())
+    };
+    let mut seq = 0x1_0000_0011_u64;
+    for i in 0..submissions {
+        let mut handles = vec![FENCE + 1, FENCE + 2, FENCE];
+        match (name, i) {
+            (CS_FLUSH, _) => handles.extend([75, 74]),
+            (SUBMIT_SYNC, 0 | 2 | 5) => handles.extend([72, 73]),
+            (SUBMIT_SYNC, _) => handles.push(72),
+            (SUBMIT_CAPACITY, _) => handles.extend(1000..1096),
+            _ => {}
+        }
+        let entries = handles
+            .iter()
+            .map(|handle| format!("{handle}:0"))
+            .collect::<Vec<_>>();
+        let (op, handle) = if i == 0 { (0, 0) } else { (2, 301) };
+        let list = format!(
+            "ioctl BO_LIST fd=dup op={op} handle={handle} count={} size=8 ptr=1 entries={}",
+            entries.len(),
+            entries.join(",")
+        );
+        if name == SUBMIT_UPDATE_FAIL && i == 1 {
+            check(&format!("{list}{FAIL}"))?;
+            continue;
+        }
+        check(&format!("{list} out=301{OK}"))?;
+        let (va, ip) = match (name, i) {
+            (CS_FLUSH, 2) | (SUBMIT_SYNC, 5) => (DMA, 2),
+            _ => (GFX, 0),
+        };
+        let (flags, offset, bytes) = match name {
+            CS_FLUSH => (3, 32, if i == 0 { 16 } else { 8 }),
+            SUBMIT_SYNC if va == DMA => (0, 16, 64),
+            SUBMIT_SYNC => (0, 0, 32),
+            _ => (0, 0, 8),
+        };
+        let (n, sync) = match (name, i) {
+            (SUBMIT_SYNC, 1) => (4, " in=4:2:101,102 out_sync=5:3:201,202,203"),
+            (SUBMIT_SYNC, 2) => (3, " in=4:2:101,102"),
+            (SUBMIT_SYNC, 3) => (3, " out_sync=5:3:201,202,203"),
+            _ => (2, ""),
+        };
+        let cs = format!(
+            "ioctl CS fd=dup ctx={ctx} list=301 n={n} pad=0 ib=1:8:0:{flags}:{va}:{bytes}:{ip}:0:0 \
+             fence=2:2:{FENCE}:{offset}{sync}"
+        );
+        if name == CS_SUBMIT_FAIL && i == 1 {
+            check(&format!("{cs}{FAIL}"))?;
+        } else {
+            check(&format!("{cs} seq={seq}{OK}"))?;
+            seq += 1;
+        }
+    }
+    check("ioctl BO_LIST fd=dup op=1 handle=301 count=0 size=8 ptr=0 entries= ret=0 errno=0")?;
+    if let Some(extra) = calls.next() {
+        return Err(format!("unexpected call after BO_LIST destroy: {extra}"));
+    }
+    Ok(())
 }
 
 fn check_ctx_lists(record: &str, name: &str) -> Result<(), String> {
@@ -1760,7 +1893,7 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
         let rings = match scenario.name {
             "ctx_lifetime" => 4,
             "ctx_free_fail" | "ctx_list" | "ctx_list_retry" | "ctx_list_destroy_fail" => 1,
-            name => usize::from(name.starts_with("cs_") || name == SUBMIT_LIVE),
+            name => usize::from(!name.starts_with("ctx_")),
         };
         let stderr = String::from_utf8_lossy(&c.stderr);
         let alloc_fail = usize::from(scenario.name == "ctx_alloc_fail");
@@ -1775,6 +1908,14 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
             ("S4 bo map FAILED", map_fail),
             ("lg1xx: CTX(ALLOC) failed:", alloc_fail),
             ("lg1xx: ctx BO_LIST(CREATE) failed:", list_fail),
+            (
+                "lg1xx: ctx BO_LIST(UPDATE) failed:",
+                usize::from(scenario.name == SUBMIT_UPDATE_FAIL),
+            ),
+            (
+                "lg1xx: CS failed:",
+                usize::from(scenario.name == CS_SUBMIT_FAIL),
+            ),
         ] {
             let seen = stderr.matches(tag).count();
             if seen != wanted {
