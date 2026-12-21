@@ -570,64 +570,42 @@ pub fn oracle_timeout_ms(env: Option<&[u8]>) -> u64 {
     }
 }
 
-/// The C `lg1xx_cb_read_parse_dw` (`lg1xx_readback.c:30` to `:43`): a `strtoul`
-/// whose base is 16 only for a `0x` or `0X` prefix and 10 otherwise, never the
-/// base-0 octal detection, so a leading zero is decimal. The whole string must be
-/// consumed and the value must fit u32, and the caller falls to the carried
-/// default on an empty digit run, a trailing character or a past-u32 value
-/// (`lg1xx_readback.c:142` to `:149`). The C `strtoul` saturates at `ULONG_MAX`
-/// on overflow while this rule wraps in u64, so a value past u64 saturates in the
-/// C above u32 and gives the default while the wrapped u64 can land at or below
-/// u32 and be accepted, a divergence that matters only for a value past u64,
-/// which this knob never carries.
+/// Parse a readback dword as in `lg1xx_readback.c:30-43` on LP64.
+#[must_use]
+pub fn parse_dword(bytes: &[u8]) -> Option<u32> {
+    // The C picks base 16 only at byte zero, before strtoul skips whitespace.
+    let (base, negative, digits) = if let [b'0', b'x' | b'X', digits @ ..] = bytes {
+        (16, false, digits)
+    } else {
+        let start = bytes.iter().position(|&byte| !is_c_space(byte))?;
+        match &bytes[start..] {
+            [sign @ (b'-' | b'+'), digits @ ..] => (10, *sign == b'-', digits),
+            digits => (10, false, digits),
+        }
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut magnitude = 0_u64;
+    for &byte in digits {
+        let digit = digit_value(byte, base)?;
+        magnitude = magnitude
+            .checked_mul(u64::from(base))?
+            .checked_add(u64::from(digit))?;
+    }
+    // strtoul negates in unsigned long only if the magnitude fits.
+    let value = if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    };
+    u32::try_from(value).ok()
+}
+
+/// Return the caller's default when the readback dword is missing or invalid.
 #[must_use]
 pub fn strict_dword(env: Option<&[u8]>, default: u64) -> u64 {
-    let bytes = match env {
-        Some(b) if !b.is_empty() => b,
-        _ => return default,
-    };
-    // The C base pick reads the raw first two bytes (lg1xx_readback.c:36): a 0x or
-    // 0X prefix is hex, otherwise decimal, no octal detection. It reads s[0] and
-    // s[1] before any whitespace skip, so a leading space forces base 10.
-    let base: u32 = if bytes.len() >= 2 && bytes[0] == b'0' && matches!(bytes[1], b'x' | b'X') {
-        16
-    } else {
-        10
-    };
-    let mut i = 0;
-    while i < bytes.len() && is_c_space(bytes[i]) {
-        i += 1;
-    }
-    // strtoul accepts an optional sign (C standard), a '-' negating the unsigned
-    // result.
-    let negative = i < bytes.len() && bytes[i] == b'-';
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    // strtoul consumes a 0x prefix only when the base is 16, so a leading space
-    // (base 10) leaves the 0x as a trailing character and the value is rejected.
-    if base == 16 && i + 1 < bytes.len() && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X')
-    {
-        i += 2;
-    }
-    let digits_start = i;
-    let mut acc: u64 = 0;
-    while i < bytes.len() {
-        let Some(digit) = digit_value(bytes[i], base) else {
-            break;
-        };
-        acc = acc
-            .wrapping_mul(u64::from(base))
-            .wrapping_add(u64::from(digit));
-        i += 1;
-    }
-    let value = if negative { acc.wrapping_neg() } else { acc };
-    // The C rejects an empty digit run (end == s), a trailing character
-    // (*end != '\0') and a value past u32 (v > 0xffffffff) (lg1xx_readback.c:39).
-    if i == digits_start || i != bytes.len() || value > 0xffff_ffff {
-        return default;
-    }
-    value
+    env.and_then(parse_dword).map_or(default, u64::from)
 }
 
 /// The C guarded range read (`lg1xx_screen.c:222` to `:228`): a first-byte-not-
@@ -2396,11 +2374,7 @@ mod tests {
     /// and 10 otherwise, the whole string consumed and the value fitting u32, the
     /// carried default on any failure, the C `lg1xx_cb_read_parse_dw`. The base
     /// pick reads the raw first two bytes, so a leading space forces base 10 and
-    /// rejects a `0x` as a trailing character. Negative control: reading it base-0
-    /// makes `"010"` give 8 instead of 10, dropping the whole-string check makes
-    /// `"5abc"` give 5 instead of the default, dropping the range check makes
-    /// `"4294967296"` give itself, and picking the base after a whitespace skip
-    /// makes `" 0x10"` give 16 instead of the default.
+    /// rejects a `0x` as a trailing character.
     #[test]
     fn strict_dword_follows_the_c_parse() {
         assert_eq!(strict_dword(None, 65536), 65536);
@@ -2419,6 +2393,14 @@ mod tests {
         // strtoul accepts an optional sign, a '-' negating the unsigned result.
         assert_eq!(strict_dword(Some(b"+5"), 65536), 5);
         assert_eq!(strict_dword(Some(b"-5"), 65536), 65536);
+        assert_eq!(strict_dword(Some(b"-18446744073709551615"), 99), 1);
+        for input in [
+            &b"18446744073709551616"[..],
+            b"-18446744073709551616",
+            b"0x10000000000000001",
+        ] {
+            assert_eq!(strict_dword(Some(input), u64::MAX), u64::MAX);
+        }
     }
 
     /// The guarded range read: a first-byte-not-zero guard skips the parse for an

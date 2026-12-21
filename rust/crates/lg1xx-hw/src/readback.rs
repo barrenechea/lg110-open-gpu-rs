@@ -66,28 +66,10 @@ pub fn cb_gate_on(opt: Option<&[u8]>) -> bool {
     lg1xx_knobs::truthy_first_char(opt)
 }
 
-/// Parse a decimal or `0x`-prefixed hex dword. C: `lg1xx_readback.c:30`
-/// `lg1xx_cb_read_parse_dw`. Strict: the whole string must be consumed with no
-/// trailing character and the value must fit a `u32`, else `None` and the
-/// caller falls back to the default full-frame path. A `0x` or `0X` prefix
-/// selects base 16, otherwise base 10, matching the C base selection at `:36`.
-///
-/// The C runs `strtoul`, which is lenient in two ways the port is not. It
-/// skips leading whitespace, which the port rejects, and it reads `-0` as 0,
-/// which the port rejects through `from_str_radix`. The hex arm rejects a sign
-/// after the `0x` prefix, matching `strtoul`. The environment values this
-/// parses are clean, so these arms are not reached.
+/// Parse a readback offset using the same rule as the region knob.
 #[must_use]
 pub fn cb_read_parse_dw(s: &str) -> Option<u32> {
-    let bytes = s.as_bytes();
-    let hex = bytes.len() >= 2 && bytes[0] == b'0' && (bytes[1] == b'x' || bytes[1] == b'X');
-    let (base, digits) = if hex { (16, &s[2..]) } else { (10, s) };
-    // from_str_radix accepts a leading '+' that strtoul base 16 rejects after
-    // the 0x prefix, so the hex arm rejects it to match the C.
-    if hex && digits.starts_with('+') {
-        return None;
-    }
-    u32::from_str_radix(digits, base).ok()
+    lg1xx_knobs::parse_dword(s.as_bytes())
 }
 
 /// The sentinel convergence truth table. C: `lg1xx_readback.c:58`
@@ -227,15 +209,14 @@ mod tests {
         assert_eq!(cb_read_parse_dw("0o17"), None);
     }
 
-    /// `cb_read_parse_dw` diverges from `strtoul` on leading whitespace and
-    /// `-0`, which the port rejects and `strtoul` reads. C: `lg1xx_readback.c:30`
-    /// `lg1xx_cb_read_parse_dw`.
     #[test]
-    fn cb_read_parse_dw_diverges_on_whitespace_and_negative_zero() {
-        // Leading whitespace diverges, strtoul skips it and reads 10.
-        assert_eq!(cb_read_parse_dw(" 10"), None);
-        // Negative zero diverges, strtoul reads it as 0.
-        assert_eq!(cb_read_parse_dw("-0"), None);
+    fn cb_read_parse_dw_matches_unsigned_decimal_conversion() {
+        assert_eq!(cb_read_parse_dw(" 10"), Some(10));
+        assert_eq!(cb_read_parse_dw("\t+5"), Some(5));
+        assert_eq!(cb_read_parse_dw("-0"), Some(0));
+        assert_eq!(cb_read_parse_dw("-18446744073709551615"), Some(1));
+        assert_eq!(cb_read_parse_dw(" 0xF"), None);
+        assert_eq!(cb_read_parse_dw("18446744073709551616"), None);
     }
 
     /// `cb_sentinel_settled` returns true only when the sentinel count, covered
