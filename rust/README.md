@@ -26,6 +26,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 - `qemu-user`, for `qemu-loongarch64`.
 - A host C compiler named `cc` with pthreads and ThreadSanitizer. The sanitizer must report source file names.
 - A host `nm` (binutils), which `winsys-difftest` uses.
+- Python 3 on `PATH` for splitting the quoted compiler commands in `winsys-difftest`.
 - `build/recipes/dev-env/setup.sh`, run once. It provides the LoongArch cross compiler and `nm` wrappers in `build/env/bin`, the sysroot in `build/env/sysroot`, libdrm's `drm.h` in that sysroot, and the Mesa source and build trees in `build/trees`.
 
 ## Commands
@@ -51,6 +52,8 @@ cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metada
 `ci` reads `cargo metadata`. Every crate must set `rust-version`. A crate whose `rust-version` differs from the workspace one is in a profile: `ci` tests it on that toolchain on the host and type-checks it on that toolchain for LoongArch, both with rustc warnings denied (`RUSTFLAGS=-D warnings`, which does not cover cargo's own warnings). It fails if it breaks a `mesa` profile rule (see Rules).
 
 `winsys-difftest` checks the device info field lists before building the harness. It compares names, order and types in the winsys header, C API header and Rust `DeviceInfo`. The harness and the C API layout probe must list the same names in order. This catches new fields that fit inside padding. The C shim checks layout between the headers on both targets. The C API tests check the header against Rust on the host.
+
+`winsys-difftest` reads the C reference flags from Mesa’s `compile_commands.json`. The winsys and VA manager commands must agree. Run `setup.sh` again if the winsys build file or headers differ from the generated Mesa tree. Both targets use the recorded include order. The host drops LoongArch sysroot directories. Test helpers replace Mesa’s warning flags and add their own test defines and C API include path as needed. The host thread test adds sanitizer flags and uses `-O1` for its instrumented C build.
 
 `winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
 

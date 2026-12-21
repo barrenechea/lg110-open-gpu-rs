@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::{HOST_CC, HOST_NM, Paths, capture_stdout, cargo, parity};
 
 mod device_info;
+mod mesa;
 
 pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
 const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
@@ -35,10 +36,7 @@ const POSITIVE_DEV_SCENARIO: &str = "info_positive_dev";
 const EQUAL_MAX_SCENARIO: &str = "info_equal_max";
 const NEG_FIRST_DIFFERENCE: &str = "va_0_alloc_1";
 
-const C_LANGUAGE_FLAGS: &[&str] = &["-std=c11", "-D_GNU_SOURCE"];
-const WINSYS_MESA_DEFINES: &[&str] = &["-DHAVE_LINUX_FUTEX_H"];
-const REFERENCE_FLAGS: &[&str] = &["-O2", "-g"];
-const HARNESS_FLAGS: &[&str] = &["-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"];
+const NO_EXTRA_FLAGS: &[&str] = &[];
 const TSAN_FLAGS: &[&str] = &["-O1", "-g", "-fsanitize=thread", "-pthread"];
 const WORKERS: usize = 8;
 const ROUNDS: usize = 32;
@@ -1183,44 +1181,36 @@ fn parse_native_static_libs(stderr: &str) -> Option<Vec<String>> {
         .map(|(_, libs)| libs.split_whitespace().map(str::to_owned).collect())
 }
 
-/// Returns the include dirs the C winsys and the harness compile against.
-fn include_dirs(paths: &Paths) -> Vec<PathBuf> {
-    let overlay = paths.repo.join(OVERLAY_DIR);
-    let mesa_src = paths.repo.join(parity::MESA_SRC);
-    let mesa_build = paths.repo.join(parity::MESA_BUILD);
-    vec![
-        overlay.join("include"),
-        mesa_src.join("include/drm-uapi"),
-        overlay.join(WINSYS_DIR),
-        mesa_src.join("include"),
-        mesa_src.join("src"),
-        mesa_src.join("src/util"),
-        mesa_build.join("src"),
-        mesa_build.join("src/util"),
-        mesa_build.join("src/c11"),
-        mesa_build.join("include"),
-    ]
+fn harness_flags(flags: &[String]) -> Vec<String> {
+    let mut harness: Vec<_> = flags
+        .iter()
+        .filter(|flag| !flag.starts_with("-W"))
+        .cloned()
+        .collect();
+    harness.extend(["-Wall", "-Wextra", "-Werror"].map(String::from));
+    harness
 }
 
 /// Compiles one C source into an object.
 fn compile<S: AsRef<OsStr>>(
-    cc: &Path,
-    flags: &[S],
-    includes: &[PathBuf],
+    paths: &Paths,
+    target: Target,
+    flags: &[String],
+    extra: &[S],
     source: &Path,
     object: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let mut command = Command::new(cc);
+    let mut command = Command::new(target.cc(paths));
     command
-        .args(C_LANGUAGE_FLAGS)
-        .args(parity::MESA_C_DEFINES)
-        .args(WINSYS_MESA_DEFINES)
-        .args(flags);
-    for include in includes {
-        command.arg("-I").arg(include);
-    }
-    command.arg("-c").arg(source).arg("-o").arg(object);
-    capture_stdout(command).map(drop)
+        .current_dir(paths.repo.join(parity::MESA_BUILD))
+        .args(flags)
+        .args(extra)
+        .arg("-c")
+        .arg(source)
+        .arg("-o")
+        .arg(object);
+    capture_stdout(command).map_err(|err| format!("{}: {err}", source.display()))?;
+    Ok(())
 }
 
 /// Links the scenarios against the Rust capi, with the negative wrap when given.
@@ -1245,21 +1235,22 @@ fn build_va_threads(
     paths: &Paths,
     work: &Path,
     sources: &Path,
-    mut flags: Vec<String>,
+    flags: &[String],
+    mut harness_flags: Vec<String>,
     capi: &(PathBuf, Vec<String>),
 ) -> Result<(), Box<dyn Error>> {
     let host = work.join(Target::Host.name());
     let objects = host.join("obj");
     let bin = host.join("bin");
     let cc = Target::Host.cc(paths);
-    let includes = include_dirs(paths);
     let winsys = paths.repo.join(OVERLAY_DIR).join(WINSYS_DIR);
-    flags.extend([format!("-DWORKERS={WORKERS}"), format!("-DROUNDS={ROUNDS}")]);
+    harness_flags.extend([format!("-DWORKERS={WORKERS}"), format!("-DROUNDS={ROUNDS}")]);
     let main = objects.join("winsys_va_threads.o");
     compile(
-        &cc,
-        &flags,
-        &includes,
+        paths,
+        Target::Host,
+        &harness_flags,
+        NO_EXTRA_FLAGS,
         &sources.join("winsys_va_threads.c"),
         &main,
     )?;
@@ -1274,7 +1265,6 @@ fn build_va_threads(
     let c = bin.join("winsys-va-tsan");
     let mut command = Command::new(&cc);
     command.args(TSAN_FLAGS).arg(MAP_WRAP_FLAG);
-    flags.extend(TSAN_FLAGS.iter().copied().map(str::to_owned));
     for unit in [
         "winsys_va_threads",
         "winsys_fake_kernel",
@@ -1282,20 +1272,22 @@ fn build_va_threads(
     ] {
         let object = objects.join(format!("{unit}-tsan.o"));
         compile(
-            &cc,
-            &flags,
-            &includes,
+            paths,
+            Target::Host,
+            &harness_flags,
+            TSAN_FLAGS,
             &sources.join(format!("{unit}.c")),
             &object,
         )?;
         command.arg(object);
     }
-    for unit in ["lg1xx_winsys", "lg1xx_vamgr"] {
+    for unit in mesa::UNITS {
         let object = objects.join(format!("{unit}-tsan.o"));
         compile(
-            &cc,
+            paths,
+            Target::Host,
+            flags,
             TSAN_FLAGS,
-            &includes,
             &winsys.join(format!("{unit}.c")),
             &object,
         )?;
@@ -1311,6 +1303,7 @@ fn build_va_threads(
 fn build_binaries(
     paths: &Paths,
     target: Target,
+    flags: &[String],
     work: &Path,
     sources: &Path,
 ) -> Result<Binaries, Box<dyn Error>> {
@@ -1319,37 +1312,37 @@ fn build_binaries(
     std::fs::create_dir_all(&objects)?;
     std::fs::create_dir_all(&bin)?;
     let cc = target.cc(paths);
-    let includes = include_dirs(paths);
-    let mut shim_includes = includes.clone();
-    shim_includes.push(paths.workspace.join(CAPI_INCLUDE_DIR));
+    let capi_include = paths.workspace.join(CAPI_INCLUDE_DIR);
+    let shim_includes = [OsStr::new("-I"), capi_include.as_os_str()];
     let winsys_dir = paths.repo.join(OVERLAY_DIR).join(WINSYS_DIR);
 
     let object = |name: &str| objects.join(format!("{name}.o"));
-    let mut harness_flags: Vec<String> =
-        HARNESS_FLAGS.iter().map(|&flag| flag.to_owned()).collect();
+    let mut harness_flags = harness_flags(flags);
     harness_flags.push(format!("-DRECORD_ENV=\"{RECORD_ENV}\""));
     harness_flags.push(format!("-DFAULT_ENV=\"{FAULT_ENV}\""));
-    let harness_units = [
-        ("winsys_fake_kernel", &includes),
-        ("winsys_util_stub", &includes),
-        ("winsys_scenarios", &includes),
+    let harness_units: &[(&str, &[&OsStr])] = &[
+        ("winsys_fake_kernel", &[]),
+        ("winsys_util_stub", &[]),
+        ("winsys_scenarios", &[]),
         ("winsys_shim_rs", &shim_includes),
         ("winsys_neg_wrap", &shim_includes),
     ];
-    for (unit, unit_includes) in harness_units {
+    for &(unit, unit_includes) in harness_units {
         compile(
-            &cc,
+            paths,
+            target,
             &harness_flags,
             unit_includes,
             &sources.join(format!("{unit}.c")),
             &object(unit),
         )?;
     }
-    for unit in ["lg1xx_winsys", "lg1xx_vamgr"] {
+    for unit in mesa::UNITS {
         compile(
-            &cc,
-            REFERENCE_FLAGS,
-            &includes,
+            paths,
+            target,
+            flags,
+            NO_EXTRA_FLAGS,
             &winsys_dir.join(format!("{unit}.c")),
             &object(unit),
         )?;
@@ -1364,16 +1357,15 @@ fn build_binaries(
             object("winsys_scenarios"),
             object("winsys_fake_kernel"),
             object("winsys_util_stub"),
-            object("lg1xx_winsys"),
-            object("lg1xx_vamgr"),
         ])
+        .args(mesa::UNITS.map(object))
         .arg("-o")
         .arg(&c);
     capture_stdout(command)?;
 
     let capi = build_capi(paths, target)?;
     if matches!(target, Target::Host) {
-        build_va_threads(paths, work, sources, harness_flags, &capi)?;
+        build_va_threads(paths, work, sources, flags, harness_flags, &capi)?;
     }
     let harness = [
         object("winsys_scenarios"),
@@ -2705,6 +2697,7 @@ fn check_answers_differ_from_fallbacks(
 fn check_generated_records(
     paths: &Paths,
     target: Target,
+    flags: &[String],
     work: &Path,
     source: &Path,
 ) -> Result<(), Box<dyn Error>> {
@@ -2713,7 +2706,14 @@ fn check_generated_records(
     let object = dir.join("obj/winsys_records.o");
     let binary = dir.join("bin/winsys-records");
     let cc = target.cc(paths);
-    compile(&cc, HARNESS_FLAGS, &include_dirs(paths), source, &object)?;
+    compile(
+        paths,
+        target,
+        &harness_flags(flags),
+        NO_EXTRA_FLAGS,
+        source,
+        &object,
+    )?;
     let mut link = Command::new(cc);
     link.arg("-pthread").arg(object).arg("-o").arg(&binary);
     capture_stdout(link)?;
@@ -2730,12 +2730,13 @@ fn check_generated_records(
 fn run_target(
     paths: &Paths,
     target: Target,
+    flags: &[String],
     work: &Path,
     sources: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    let binaries = build_binaries(paths, target, work, sources)?;
+    let binaries = build_binaries(paths, target, flags, work, sources)?;
     let source = sources.join("winsys_records.c");
-    check_generated_records(paths, target, work, &source)
+    check_generated_records(paths, target, flags, work, &source)
         .map_err(|err| format!("{} on {}: {err}", source.display(), target.name()))?;
     check_side(paths, target, &binaries.c, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL)?;
     for rust in [&binaries.rust, &binaries.rust_neg] {
@@ -2822,8 +2823,10 @@ fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
         let source = sources.join(name);
         std::fs::write(&source, text).map_err(|err| format!("{}: {err}", source.display()))?;
     }
+    let common = mesa::flags(paths)?;
     for target in [Target::Host, Target::LoongArch] {
-        run_target(paths, target, work, &sources)?;
+        let flags = mesa::for_target(paths, target, &common)?;
+        run_target(paths, target, &flags, work, &sources)?;
     }
     Ok(())
 }
