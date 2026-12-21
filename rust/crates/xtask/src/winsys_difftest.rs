@@ -241,6 +241,8 @@ const PRIME_INFO: &str = "prime_info";
 const PRIME_BACKFILL_FAIL: &str = "prime_backfill_fail";
 const PRIME_PROBE: &str = "prime_probe";
 const PRIME_PROBE_FAIL: &str = "prime_probe_fail";
+const PRIME_ZERO: &str = "prime_zero";
+const IMPORTED: u32 = 0x8123_0501 + 63;
 const EXPORT_RESULTS: &[&str] = &["ctx_id", "file", "obj", "obj_fd"];
 const FAILED_EXPORT: Scenario = Scenario {
     fault: Some("FENCE_EXPORT:0x2:1:5"),
@@ -981,6 +983,14 @@ const SCENARIOS: &[Scenario] = &[
         fault: Some("MMAP:*:1:5"),
         failed_lines: &[(6, 5)],
         ..map_scenario(PRIME_PROBE_FAIL, 8, &["handle", "size"])
+    },
+    Scenario {
+        failed_lines: &[(6, 22), (7, 22), (8, 22)],
+        ..map_scenario(
+            PRIME_ZERO,
+            10,
+            &["handle", "empty", "cached_failed", "fresh_failed"],
+        )
     },
 ];
 
@@ -2199,7 +2209,6 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
 }
 
 fn check_prime(c: &Record, name: &str) -> Result<(), String> {
-    const IMPORTED: u32 = 0x8123_0501 + 63;
     const OFFSET: u64 = 0x1_0001_0000 + 63 * 0x0100_0000;
     const OK: &str = "ret=0 errno=0";
     const FAIL: &str = "ret=-1 errno=5";
@@ -2251,6 +2260,24 @@ fn check_prime(c: &Record, name: &str) -> Result<(), String> {
             mmap(0, FAIL),
             close(IMPORTED),
         ],
+        PRIME_ZERO => {
+            let invalid = mmap(0, "ret=-1 errno=22");
+            let attempts = format!(
+                "{invalid}\nobs handle {IMPORTED:#x}\nobs empty 0x1\n\
+                 {invalid}\nobs cached_failed 0x1\n{invalid}\nobs fresh_failed 0x1\n"
+            );
+            if !c.text.contains(&attempts) {
+                return Err(format!("expected C map sequence {attempts:?}"));
+            }
+            vec![
+                imported(905),
+                info(IMPORTED, 0, 16_384),
+                invalid.clone(),
+                invalid.clone(),
+                invalid,
+                close(IMPORTED),
+            ]
+        }
         _ => return Ok(()),
     };
     let actual: Vec<_> = c
@@ -2260,6 +2287,9 @@ fn check_prime(c: &Record, name: &str) -> Result<(), String> {
         .collect();
     if actual != expected {
         return Err(format!("expected PRIME calls {expected:?}, got {actual:?}"));
+    }
+    if name == PRIME_ZERO {
+        return Ok(());
     }
     let stderr = String::from_utf8_lossy(&c.stderr);
     let probe = format!("S4 imported BO handle={IMPORTED} CPU map probe OK");
@@ -2344,6 +2374,14 @@ fn sync_calls(name: &str) -> Vec<String> {
 }
 
 fn expected_record<'a>(c: &'a Record, name: &str) -> Result<Cow<'a, str>, String> {
+    if name == PRIME_ZERO {
+        let expected = c
+            .text
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("ioctl MMAP "))
+            .collect();
+        return Ok(Cow::Owned(expected));
+    }
     let calls = sync_calls(name);
     if calls.is_empty() {
         return Ok(Cow::Borrowed(&c.text));
@@ -2400,6 +2438,25 @@ fn expected_record<'a>(c: &'a Record, name: &str) -> Result<Cow<'a, str>, String
     Ok(Cow::Owned(expected))
 }
 
+fn zero_map_stderr(c: &Record) -> Result<Vec<u8>, String> {
+    let fresh = "lg1xx: GEM_MMAP(fresh) failed: Invalid argument\n";
+    let probe = format!(
+        "lg1xx: S4 imported BO handle={IMPORTED} has NO CPU mapping (GEM_MMAP/mmap failed)\n"
+    );
+    let expected = format!(
+        "{fresh}{probe}lg1xx: S4 bo map FAILED after 1 attempt(s): handle={IMPORTED} size=0x0 \
+         errno=22 (Invalid argument); self-check: caller must not use this BO without a \
+         valid CPU mapping\n{fresh}"
+    );
+    if c.stderr != expected.as_bytes() {
+        return Err(format!(
+            "expected C stderr {expected:?}, got {:?}",
+            String::from_utf8_lossy(&c.stderr)
+        ));
+    }
+    Ok(probe.into_bytes())
+}
+
 /// Checks the C scenario's reach and compares the records and both output streams.
 fn compare_records(
     target: Target,
@@ -2415,6 +2472,8 @@ fn compare_records(
             c.path.display()
         )
     })?;
+    check_output(c, scenario)
+        .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
     let expected = expected_record(c, scenario.name)
         .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
     let skew = expected.as_ref() != c.text;
@@ -2438,13 +2497,20 @@ fn compare_records(
         )
         .into());
     }
-    for (stream, left, right) in [
-        ("stdout", &c.stdout, &rust.stdout),
-        ("stderr", &c.stderr, &rust.stderr),
+    let (stderr, stderr_label) = if scenario.name == PRIME_ZERO {
+        let probe = zero_map_stderr(c)
+            .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
+        (Cow::Owned(probe), "expected Rust")
+    } else {
+        (Cow::Borrowed(c.stderr.as_slice()), "C")
+    };
+    for (stream, left, right, source) in [
+        ("stdout", c.stdout.as_slice(), &rust.stdout, "C"),
+        ("stderr", stderr.as_ref(), &rust.stderr, stderr_label),
     ] {
-        if left != right {
+        if left != right.as_slice() {
             return Err(format!(
-                "{} on {}: {stream} differs: C {:?}, Rust {:?}",
+                "{} on {}: {stream} differs: {source} {:?}, Rust {:?}",
                 scenario.name,
                 target.name(),
                 String::from_utf8_lossy(left),
@@ -2453,9 +2519,9 @@ fn compare_records(
             .into());
         }
     }
-    check_output(c, scenario)
-        .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
-    let note = if skew {
+    let note = if scenario.name == PRIME_ZERO {
+        " with expected early rejection of zero-size maps"
+    } else if skew {
         " with expected syncobj size and point"
     } else {
         ""

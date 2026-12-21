@@ -1776,6 +1776,20 @@ scenario_prime_probe_fail(void)
    destroy_and_observe(ws);
 }
 
+static void
+scenario_prime_zero(void)
+{
+   set_option("LG1XX_IMPORT_MAP_CHK", "1");
+   set_map_retry("1");
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *bo = import_prime(ws, 905, 0);
+
+   observe_expected("cached_failed", lg1xx_bo_map(bo) == MAP_FAILED, 1);
+   observe_expected("fresh_failed", lg1xx_bo_map_fresh(bo) == MAP_FAILED, 1);
+   lg1xx_bo_destroy(bo);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1873,6 +1887,7 @@ static const struct {
    { "prime_backfill_fail", scenario_prime_backfill_fail },
    { "prime_probe", scenario_prime_probe },
    { "prime_probe_fail", scenario_prime_probe_fail },
+   { "prime_zero", scenario_prime_zero },
 };
 
 int

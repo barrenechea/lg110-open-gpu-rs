@@ -75,6 +75,7 @@ struct tracked_map {
 
 static struct tracked_map maps[MAX_MAP_ADDRESSES];
 static unsigned map_failures;
+static bool prime_imported;
 static bool poison_maps;
 static bool override_seq;
 static uint64_t forced_seq;
@@ -690,7 +691,11 @@ fake_prime(const char *fd_name, struct drm_prime_handle *arg, unsigned long requ
    if (fault_fires(request, 0))
       return finish_ioctl(fault.err);
    if (importing) {
-      bos[PRIME_INDEX].size = arg->fd == 904 ? 0x300010000ULL : 65536;
+      prime_imported = true;
+      if (arg->fd == 905)
+         bos[PRIME_INDEX].size = 0;
+      else
+         bos[PRIME_INDEX].size = arg->fd == 904 ? 0x300010000ULL : 65536;
       arg->handle = PRIME_HANDLE;
       line_add(" out=%u", arg->handle);
    } else {
@@ -703,7 +708,7 @@ fake_prime(const char *fd_name, struct drm_prime_handle *arg, unsigned long requ
 static int
 fake_gem_op(const char *fd_name, const struct drm_loonggpu_gem_op *arg)
 {
-   bool imported = arg->handle == PRIME_HANDLE;
+   bool imported = prime_imported && arg->handle == PRIME_HANDLE;
    struct drm_loonggpu_gem_create_in info = {
       .bo_size = imported ? bos[PRIME_INDEX].size : 0x100004000ULL,
       .alignment = imported ? 16384 : 0x200000000ULL,
@@ -714,7 +719,7 @@ fake_gem_op(const char *fd_name, const struct drm_loonggpu_gem_op *arg)
    line_add("ioctl GEM_OP fd=%s handle=%u op=%u ptr=%d", fd_name, arg->handle,
             arg->op, arg->value != 0);
    if (arg->op != LOONGGPU_GEM_OP_GET_GEM_CREATE_INFO || !arg->value ||
-       (!imported && arg->handle != 77) || !info.bo_size)
+       (!imported && arg->handle != 77))
       fail("invalid GEM_OP request", "");
    if (fault_fires(DRM_IOCTL_LOONGGPU_GEM_OP, arg->op))
       return finish_ioctl(fault.err);

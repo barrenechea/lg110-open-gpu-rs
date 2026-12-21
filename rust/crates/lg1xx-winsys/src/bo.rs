@@ -299,6 +299,13 @@ impl Bo {
         Ok(())
     }
 
+    fn map_len(&self) -> std::io::Result<usize> {
+        if self.size == 0 {
+            return Err(Errno::INVAL.into());
+        }
+        usize::try_from(self.size).map_err(|_| Errno::INVAL.into())
+    }
+
     /// Mirror of the C `lg1xx_bo_map` (`lg1xx_winsys.c:648`): map the BO into
     /// the CPU address space and cache the mapping, returning the byte view of
     /// the C `void *` return, which the C callers assign to the `uint32_t *`
@@ -318,13 +325,15 @@ impl Bo {
     /// C gates each attempt on the ioctl return (`r == 0`, `:677`). `lg1xx_ioctl`
     /// returns `Ok` only for a non-negative kernel return and `GEM_MMAP` returns 0
     /// on success, so the `Ok` arm is that gate. The C failure `fprintf` (`:689`)
-    /// prints through the log sink before the error return.
+    /// prints through the log sink only after all attempts fail.
     ///
     /// # Errors
     ///
+    /// A zero or unrepresentable size returns `EINVAL` before any map attempt.
     /// Returns `Err` when every attempt fails, carrying the errno of the last
     /// failure, matching the C `MAP_FAILED` return with `errno` set.
     pub fn map(&self) -> std::io::Result<*mut u8> {
+        let len = self.map_len()?;
         // The poison recovery keeps the guard on a poisoned lock instead of
         // panicking, the house rule for a fallible path.
         let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
@@ -333,11 +342,6 @@ impl Bo {
         }
 
         let attempts = map_retry_attempts();
-
-        // The C passes bo->size straight to mmap as a size_t (lg1xx_winsys.c:678).
-        // On the 64-bit targets usize and u64 are the same width, so the try is
-        // lossless and the error arm is defensive.
-        let len = usize::try_from(self.size).map_err(|_| std::io::Error::from(Errno::INVAL))?;
 
         // The C leaves errno from the last failed attempt (lg1xx_winsys.c:674).
         let mut last_err: Option<Errno> = None;
@@ -422,9 +426,11 @@ impl Bo {
     ///
     /// # Errors
     ///
+    /// A zero or unrepresentable size returns `EINVAL` before any map attempt.
     /// Returns `Err` when the `GEM_MMAP` or the `mmap` fails, matching the C
     /// `MAP_FAILED` return.
     pub fn map_fresh(&self) -> std::io::Result<CpuMap> {
+        let len = self.map_len()?;
         // SAFETY: GemMmap is a union of zeroable integer fields, so the zeroed
         // value is valid, matching the C `= {0}` at :701.
         let mut mm = unsafe { mem::zeroed::<GemMmap>() };
@@ -451,10 +457,6 @@ impl Bo {
 
         // SAFETY: the GEM_MMAP ioctl wrote the address into the union's out arm.
         let addr = unsafe { mm.out.addr_ptr };
-        // The C passes bo->size straight to mmap as a size_t (lg1xx_winsys.c:715).
-        // On the 64-bit targets usize and u64 are the same width, so the try is
-        // lossless and the error arm is defensive.
-        let len = usize::try_from(self.size).map_err(|_| std::io::Error::from(Errno::INVAL))?;
         // SAFETY: a null pointer lets the kernel pick the address, the descriptor
         // is the device fd and the offset is the GEM address the ioctl returned,
         // matching the C mmap at :715. The C prints the `fprintf` diagnostic
@@ -842,8 +844,8 @@ impl Bo {
         // fresh probe and munmaps it. The port drops the owned CpuMap, whose
         // Drop munmaps. The C fprintf diagnostics (`:955`, `:958`) print through
         // the log sink: the probe-failure line when `map_fresh` fails and the
-        // probe-OK line when it succeeds. `map_fresh` itself prints the
-        // GEM_MMAP/mmap failure diagnostics on its failure branches.
+        // probe-OK line when it succeeds. A zero size skips GEM_MMAP and mmap,
+        // so only the probe-failure line prints.
         if env_knob_on("LG1XX_IMPORT_MAP_CHK") {
             match bo.map_fresh() {
                 Ok(probe) => {
@@ -904,6 +906,13 @@ impl Bo {
         0
     }
 
+    #[cfg(test)]
+    pub(crate) fn sized_for_test(device: Arc<Device>, handle: u32, size: u64) -> Arc<Bo> {
+        let mut bo = Self::from_handle(device, handle);
+        Arc::get_mut(&mut bo).expect("unique bo").size = size;
+        bo
+    }
+
     /// Test-only: cache an anonymous mapping so a later `map` returns it without
     /// a kernel GEM, standing in for the real `lg1xx_bo_map` on a device without
     /// the gsgpu ioctl. The command-stream tests build a context whose ring and
@@ -911,6 +920,7 @@ impl Bo {
     /// `anon_map` shape the bo tests use.
     #[cfg(test)]
     pub(crate) fn cache_map_for_test(&self, len: usize) {
+        assert!(len >= self.map_len().expect("valid test BO size"));
         // SAFETY: a null pointer lets the kernel pick the address and a private
         // anonymous mapping needs no descriptor, so the mmap is valid.
         let ptr = unsafe {
@@ -1110,28 +1120,32 @@ mod tests {
         }
     }
 
-    /// When the kernel does not answer the `GEM_MMAP`, the map fails and the
-    /// error reaches the caller, matching the C `MAP_FAILED` return.
-    /// Negative control: returning `Ok` on the failure path instead of `Err`
-    /// fails the `is_err` assert.
-    #[test]
-    fn bo_map_rejects_when_the_gem_mmap_is_rejected() {
-        let device = Arc::new(null_device());
-        let mut bo = Bo::from_handle(device, 0x1234);
-        let result = Arc::get_mut(&mut bo).expect("unique bo").map();
-        assert!(result.is_err());
+    fn assert_map_errno<T>(result: std::io::Result<T>, expected: Errno) {
+        let Err(error) = result else {
+            panic!("map should fail");
+        };
+        assert_eq!(error.raw_os_error(), Some(expected.raw_os_error()));
     }
 
-    /// When the kernel does not answer the `GEM_MMAP`, the fresh map fails and
-    /// the error reaches the caller, matching the C `MAP_FAILED` return.
-    /// Negative control: returning `Ok` on the failure path instead of `Err`
-    /// fails the `is_err` assert.
+    #[test]
+    fn wrapped_bo_rejects_zero_length_cpu_maps_before_ioctl() {
+        let bo = Bo::from_handle(Arc::new(null_device()), 0x1234);
+        assert_map_errno(bo.map(), Errno::INVAL);
+        assert_map_errno(bo.map_fresh(), Errno::INVAL);
+    }
+
+    fn sized_bo() -> Arc<Bo> {
+        Bo::sized_for_test(Arc::new(null_device()), 0x1234, 4096)
+    }
+
+    #[test]
+    fn bo_map_rejects_when_the_gem_mmap_is_rejected() {
+        assert_map_errno(sized_bo().map(), Errno::NOTTY);
+    }
+
     #[test]
     fn bo_map_fresh_rejects_when_the_gem_mmap_is_rejected() {
-        let device = Arc::new(null_device());
-        let bo = Bo::from_handle(device, 0x1234);
-        let result = bo.map_fresh();
-        assert!(result.is_err());
+        assert_map_errno(sized_bo().map_fresh(), Errno::NOTTY);
     }
 
     /// A cached mapping is returned without a new ioctl, matching the C
@@ -1142,9 +1156,7 @@ mod tests {
     /// `is_ok` assert.
     #[test]
     fn bo_map_returns_the_cached_mapping_without_an_ioctl() {
-        let device = Arc::new(null_device());
-        let mut bo = Bo::from_handle(device, 0x1234);
-        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        let b = sized_bo();
         *b.map.lock().unwrap() = Some(anon_map(4096));
         let cached = b.map.lock().unwrap().as_ref().expect("cached").as_ptr();
         let result = b.map();
@@ -1155,19 +1167,12 @@ mod tests {
     /// `unmap` releases the cached mapping so the next `map` re-attempts the
     /// ioctl, matching the C `munmap` and the `MAP_FAILED` reset guarded by
     /// `if (bo->map != MAP_FAILED)` at `lg1xx_winsys.c:726-728`.
-    /// Negative control: an `unmap` that does not clear the cache makes the next
-    /// `map` return the cached pointer (`Ok`), which fails the `is_err` assert.
     #[test]
     fn bo_unmap_releases_the_mapping_so_the_next_map_retries() {
-        let device = Arc::new(null_device());
-        let mut bo = Bo::from_handle(device, 0x1234);
-        let b = Arc::get_mut(&mut bo).expect("unique bo");
+        let b = sized_bo();
         *b.map.lock().unwrap() = Some(anon_map(4096));
         b.unmap();
-        // The cache is gone, so the next map reaches the GEM_MMAP ioctl and
-        // fails on /dev/null.
-        let result = b.map();
-        assert!(result.is_err());
+        assert_map_errno(b.map(), Errno::NOTTY);
     }
 
     /// The `CpuMap` `Drop` releases the region with `munmap`, matching the C
@@ -1303,8 +1308,7 @@ mod tests {
     /// interval to the manager, which the live count shows. The C fires the va
     /// unmap at `:598` when the refcnt hits zero, which in Rust is the Drop. The
     /// `GEM_CLOSE` arm at `:606` finds no handler on the null device, so its
-    /// number and layout are pinned by the uapi test and its success path is
-    /// unexercised until the parity harness lands. Negative control: removing the
+    /// number and layout are pinned by the uapi test. Negative control: removing the
     /// va unmap arm from the Drop leaves the interval live, failing the zero
     /// assert.
     #[test]
@@ -1332,8 +1336,7 @@ mod tests {
 
     /// On `/dev/null` the gsgpu `GEM_WAIT_IDLE` ioctl is rejected, so
     /// `wait_idle` maps the ioctl `Err` to `-errno`, mirroring the C at
-    /// `lg1xx_winsys.c:830`. The success arm, `out.status`, lands at the P7
-    /// parity harness. Negative control: a version that returned the zeroed
+    /// `lg1xx_winsys.c:830`. Negative control: a version that returned the zeroed
     /// `out.status` (0) on the rejected ioctl fails the assert.
     #[test]
     fn wait_idle_reports_minus_errno_when_the_ioctl_is_rejected() {
@@ -1399,8 +1402,7 @@ mod tests {
     /// On `/dev/null` the core `PRIME_HANDLE_TO_FD` ioctl is rejected, so
     /// `export_fd` maps the ioctl `Err` to -1, mirroring the C at
     /// `lg1xx_winsys.c:908`. A zero handle returns -1 before the ioctl (C
-    /// `:896`), indistinguishable from the rejection on `/dev/null`. The
-    /// success arm, `ph.fd`, lands at the P7 parity harness. Negative control:
+    /// `:896`), indistinguishable from the rejection on `/dev/null`. Negative control:
     /// returning `ph.fd` (0, unwritten) instead of -1 fails the assert.
     #[test]
     fn export_fd_returns_minus_one_on_rejection() {
@@ -1436,8 +1438,7 @@ mod tests {
 
     /// On `/dev/null` the gsgpu `GEM_METADATA` ioctl is rejected, so
     /// `get_tiling` maps the ioctl `Err` to `-errno`, mirroring the C at
-    /// `lg1xx_winsys.c:1029`. The success arm writes `md.data.tiling_info`,
-    /// landing at the P7 parity harness. Negative control: returning 0 instead
+    /// `lg1xx_winsys.c:1029`. Negative control: returning 0 instead
     /// of `-errno` fails the assert.
     #[test]
     fn get_tiling_reports_minus_errno_when_the_ioctl_is_rejected() {

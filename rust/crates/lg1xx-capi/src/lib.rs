@@ -769,19 +769,18 @@ pub unsafe extern "C" fn lg1xx_rs_bo_va(bo: *const Bo) -> u64 {
 /// cached `bo->map` when set (`:657`), else fires the `GEM_MMAP` ioctl and
 /// `mmap`s the region over the device fd, caching it (`:674` to `:687`), and
 /// returns `MAP_FAILED` after the bounded S4 retries (`:695`). The port
-/// returns the [`Bo::map`] cached byte view, the `Err` the C `MAP_FAILED`. The
+/// returns `MAP_FAILED` for a zero size before any ioctl or retry. The
 /// C carries no in-function NULL-handle guard, so the port relies on the
-/// contract and a NULL handle is UB on the port side. The C `fprintf` S4
-/// self-check diagnostic (`:689`) is printed by [`Bo::map`] through the log
-/// sink. The `const` handle is the read-only convention, [`Bo::map`] being
+/// contract and a NULL handle is UB on the port side. After all attempts
+/// fail, [`Bo::map`] logs the S4 diagnostic (`:689`). A zero size skips it.
+/// The `const` handle is the read-only convention, [`Bo::map`] being
 /// `&self` over the `Mutex` cache (`bo.rs:130`).
 ///
 /// # Safety
 ///
-/// `bo` must be a valid BO handle returned by [`lg1xx_rs_bo_create`] or
-/// [`lg1xx_rs_bo_from_handle`] and not yet destroyed. The C reads `bo->map`
-/// with no NULL check. The caller owns the returned mapping, the BO caching
-/// it, released with [`lg1xx_rs_bo_unmap`] or [`lg1xx_rs_bo_destroy`].
+/// `bo` must be a live BO handle from [`lg1xx_rs_bo_create`],
+/// [`lg1xx_rs_bo_from_handle`] or [`lg1xx_rs_bo_import_fd`]. The BO caches
+/// the mapping until [`lg1xx_rs_bo_unmap`] or [`lg1xx_rs_bo_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_map(bo: *const Bo) -> *mut u8 {
     // SAFETY: bo is a valid BO handle per the contract, the deref is valid and
@@ -798,8 +797,9 @@ pub unsafe extern "C" fn lg1xx_rs_bo_map(bo: *const Bo) -> *mut u8 {
 /// Mirrors the C `lg1xx_bo_map_fresh` (`lg1xx_winsys.c:699`): the C guards
 /// `!bo` and returns `MAP_FAILED` (`:705` to `:706`), fires the `GEM_MMAP`
 /// ioctl (`:709`) and `mmap`s a fresh region the caller `munmap`s (`:715`),
-/// returning `MAP_FAILED` on either failure (`:712`, `:720`). The port guards
-/// the NULL handle like the C. The [`Bo::map_fresh`] owned `CpuMap` replaces
+/// returning `MAP_FAILED` on either failure (`:712`, `:720`). The port returns
+/// `MAP_FAILED` before any ioctl for a NULL handle or a zero size.
+/// The [`Bo::map_fresh`] owned `CpuMap` replaces
 /// the caller `munmap`, so the entry prevents the `CpuMap` `Drop` from
 /// releasing the region and hands the pointer to the C caller, which releases
 /// it, the C contract, avoiding a double `munmap`. The C `fprintf` diagnostics
@@ -2672,17 +2672,8 @@ mod tests {
         assert_eq!(fd, -1, "a NULL handle exports as -1");
     }
 
-    /// Over `/dev/null` the gsgpu ioctls are rejected, so the BO entries return
-    /// the C error values: `lg1xx_bo_map` `MAP_FAILED` (`lg1xx_winsys.c:695`),
-    /// `lg1xx_bo_va_map` 0 (`:754`), `lg1xx_bo_wait_idle` `-errno` (`:830`),
-    /// `lg1xx_bo_export_fd` -1 (`:908`) and `lg1xx_bo_query_info` `-errno`
-    /// (`:1005`). The from-handle BO carries a non-zero handle, so the entries
-    /// fire the ioctls and the null device rejects them with `ENOTTY`. The C
-    /// `fprintf` diagnostics are printed through the log sink.
-    ///
-    /// Negative control: returning a different value from any entry, such as a
-    /// null handle from the map or the mapped VA from the va map, fails the
-    /// assert.
+    /// The wrapped BO has size zero, so the CPU map fails before any ioctl.
+    /// The null device rejects the other BO ioctls with `ENOTTY`.
     #[test]
     fn bo_ioctls_over_dev_null_return_the_c_error_values() {
         let _lock = lock_fds();
@@ -2696,8 +2687,7 @@ mod tests {
         // GEM handle without an ioctl, returning a BO handle.
         let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
         assert!(!bo.is_null(), "the from-handle wrap succeeds");
-        // SAFETY: bo is the non-NULL handle, the GEM_MMAP ioctl over /dev/null
-        // fails, so the map returns MAP_FAILED like the C.
+        // SAFETY: bo is the live handle returned by lg1xx_rs_bo_from_handle.
         let map = unsafe { lg1xx_rs_bo_map(bo) };
         assert_eq!(
             map,

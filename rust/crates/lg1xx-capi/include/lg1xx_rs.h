@@ -308,7 +308,8 @@ const lg1xx_rs_device *lg1xx_rs_bo_winsys(const lg1xx_rs_bo *bo);
 uint64_t lg1xx_rs_bo_va(const lg1xx_rs_bo *bo);
 
 /* Map a buffer object into the CPU address space, mirroring the C
- * lg1xx_bo_map (lg1xx_winsys.c:648). Returns the cached mapping when set, else
+ * lg1xx_bo_map (lg1xx_winsys.c:648). A zero size returns MAP_FAILED before
+ * any ioctl or retry. Otherwise returns the cached mapping when set, else
  * fires the GEM_MMAP ioctl and mmaps the region over the device fd, caching it,
  * and returns MAP_FAILED after the bounded S4 retries (:695). The C carries no
  * NULL-handle guard, so the handle must be valid. The BO caches the mapping,
@@ -317,7 +318,8 @@ void *lg1xx_rs_bo_map(const lg1xx_rs_bo *bo);
 
 /* Map a buffer object into the CPU address space without caching, mirroring the
  * C lg1xx_bo_map_fresh (lg1xx_winsys.c:699). A NULL handle returns MAP_FAILED,
- * the C !bo arm (:705). Otherwise fires the GEM_MMAP ioctl and mmaps a fresh
+ * the C !bo arm (:705). A zero size also returns MAP_FAILED before any ioctl.
+ * Otherwise fires the GEM_MMAP ioctl and mmaps a fresh
  * region, returning MAP_FAILED on either failure (:712, :720). The caller owns
  * the returned mapping and releases it with munmap, the C contract, so the Rust
  * CpuMap Drop is prevented to avoid a double munmap. */

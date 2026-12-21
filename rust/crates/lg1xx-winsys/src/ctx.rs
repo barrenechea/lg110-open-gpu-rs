@@ -323,10 +323,10 @@ impl Ctx {
         Ctx {
             device: Arc::clone(device),
             ctx_id,
-            fence_bo: Bo::from_handle(Arc::clone(device), 0x100),
-            ring_gfx_bo: Bo::from_handle(Arc::clone(device), 0x200),
+            fence_bo: Bo::sized_for_test(Arc::clone(device), 0x100, FENCE_SZ),
+            ring_gfx_bo: Bo::sized_for_test(Arc::clone(device), 0x200, RING_SIZE),
             ring_gfx_va: 0,
-            ring_dma_bo: Bo::from_handle(Arc::clone(device), 0x300),
+            ring_dma_bo: Bo::sized_for_test(Arc::clone(device), 0x300, RING_SIZE),
             ring_dma_va: 0,
             bo_list_handle: AtomicU32::new(0),
             global_bos: Vec::new(),
