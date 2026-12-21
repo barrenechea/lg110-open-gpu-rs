@@ -10,6 +10,7 @@ mod gen_isa;
 mod gen_knobs;
 mod gen_nir;
 mod header_scan;
+mod mipgen_difftest;
 mod parity;
 mod readback_difftest;
 mod srd_difftest;
@@ -135,6 +136,7 @@ fn main() -> ExitCode {
         Some("apply-difftest") => apply_difftest::run(&paths),
         Some("texture-difftest") => texture_difftest::run(&paths),
         Some("surface-difftest") => surface_difftest::run(&paths),
+        Some("mipgen-difftest") => mipgen_difftest::run(&paths),
         Some("arena-difftest") => arena_difftest::run(&paths),
         Some("readback-difftest") => readback_difftest::run(&paths),
         Some("readback-source") => readback_difftest::print_source(),
@@ -151,9 +153,8 @@ fn main() -> ExitCode {
         _ => Err(
             "usage: cargo xtask <ci | encoder-difftest | srd-difftest | tile-difftest | \
              detile-difftest | cb-surface-difftest | apply-difftest | texture-difftest | \
-             surface-difftest | arena-difftest | readback-difftest | winsys-difftest | \
-             parity-corpus | \
-             corpus-capture | uapi-layout | \
+             surface-difftest | mipgen-difftest | arena-difftest | readback-difftest | \
+             winsys-difftest | parity-corpus | corpus-capture | uapi-layout | \
              gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts and readback-source are internal)"
