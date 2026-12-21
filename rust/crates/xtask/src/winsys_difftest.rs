@@ -45,6 +45,7 @@ const DEV_INFO: &[u8] = b"[lg1xx] DEV_INFO VA:";
 const FAKE_KERNEL_H: &str = include_str!("winsys_fake_kernel.h");
 const DEVICE_INFO_FIELDS_H: &str = include_str!("winsys_device_info_fields.h");
 const FAKE_KERNEL_C: &str = include_str!("winsys_fake_kernel.c");
+const RECORDS_C: &str = include_str!("winsys_records.c");
 const UTIL_STUB_C: &str = include_str!("winsys_util_stub.c");
 const SCENARIOS_C: &str = include_str!("winsys_scenarios.c");
 const VA_THREADS_C: &str = include_str!("winsys_va_threads.c");
@@ -2699,6 +2700,30 @@ fn check_answers_differ_from_fallbacks(
     Ok(())
 }
 
+fn check_generated_records(
+    paths: &Paths,
+    target: Target,
+    work: &Path,
+    source: &Path,
+) -> Result<(), Box<dyn Error>> {
+    const EXPECTED: &str = "winsys-records: 300 lines\n";
+    let dir = work.join(target.name());
+    let object = dir.join("obj/winsys_records.o");
+    let binary = dir.join("bin/winsys-records");
+    let cc = target.cc(paths);
+    compile(&cc, HARNESS_FLAGS, &include_dirs(paths), source, &object)?;
+    let mut link = Command::new(cc);
+    link.arg("-pthread").arg(object).arg("-o").arg(&binary);
+    capture_stdout(link)?;
+    let stdout = capture_stdout(target.run_command(&binary, paths))?;
+    if stdout != EXPECTED.as_bytes() {
+        let actual = String::from_utf8_lossy(&stdout);
+        return Err(format!("expected {EXPECTED:?}, got {actual:?}").into());
+    }
+    eprint!("  {}: {EXPECTED}", target.name());
+    Ok(())
+}
+
 /// Builds, runs and compares every scenario on one target, then the negative control.
 fn run_target(
     paths: &Paths,
@@ -2707,6 +2732,9 @@ fn run_target(
     sources: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let binaries = build_binaries(paths, target, work, sources)?;
+    let source = sources.join("winsys_records.c");
+    check_generated_records(paths, target, work, &source)
+        .map_err(|err| format!("{} on {}: {err}", source.display(), target.name()))?;
     check_side(paths, target, &binaries.c, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL)?;
     for rust in [&binaries.rust, &binaries.rust_neg] {
         check_side(paths, target, rust, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL)?;
@@ -2782,13 +2810,15 @@ fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
         ("winsys_fake_kernel.h", FAKE_KERNEL_H),
         ("winsys_device_info_fields.h", DEVICE_INFO_FIELDS_H),
         ("winsys_fake_kernel.c", FAKE_KERNEL_C),
+        ("winsys_records.c", RECORDS_C),
         ("winsys_util_stub.c", UTIL_STUB_C),
         ("winsys_scenarios.c", SCENARIOS_C),
         ("winsys_va_threads.c", VA_THREADS_C),
         ("winsys_shim_rs.c", SHIM_C),
         ("winsys_neg_wrap.c", NEG_WRAP_C),
     ] {
-        std::fs::write(sources.join(name), text)?;
+        let source = sources.join(name);
+        std::fs::write(&source, text).map_err(|err| format!("{}: {err}", source.display()))?;
     }
     for target in [Target::Host, Target::LoongArch] {
         run_target(paths, target, work, &sources)?;

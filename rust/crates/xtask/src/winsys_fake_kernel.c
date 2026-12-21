@@ -95,6 +95,8 @@ static unsigned close_count;
 static uint32_t last_close;
 static char line_buf[4096];
 static size_t line_len;
+static bool capture_record;
+static unsigned wait_successes;
 
 static _Noreturn void
 fail(const char *why, const char *detail)
@@ -121,6 +123,8 @@ line_add(const char *fmt, ...)
 static void
 line_write(void)
 {
+   if (capture_record)
+      return;
    if (record_fd < 0) {
       const char *path = getenv(RECORD_ENV);
 
@@ -567,7 +571,6 @@ fake_cs(const char *fd_name, union drm_loonggpu_cs *cs)
 static int
 fake_wait_cs(const char *fd_name, union drm_loonggpu_wait_cs *wait)
 {
-   static unsigned successes;
    const struct drm_loonggpu_wait_cs_in *in = &wait->in;
 
    line_add("ioctl WAIT_CS fd=%s handle=%llu timeout=%llu ip=%u instance=%u "
@@ -576,7 +579,7 @@ fake_wait_cs(const char *fd_name, union drm_loonggpu_wait_cs *wait)
    if (fault_fires(DRM_IOCTL_LOONGGPU_WAIT_CS, 0))
       return finish_ioctl(fault.err);
    memset(wait, 0, sizeof(*wait));
-   wait->out.status = ++successes == 2;
+   wait->out.status = ++wait_successes == 2;
    line_add(" status=%llu", wait->out.status);
    return finish_ioctl(0);
 }

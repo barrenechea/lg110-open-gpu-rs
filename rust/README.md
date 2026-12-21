@@ -52,6 +52,18 @@ cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metada
 
 `winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
 
+`winsys-difftest` also compares the fake kernel's CS, WAIT_CS and FENCE_EXPORT records to the values used to construct each request. It checks both engines, all supported sync counts and all three export modes on the host and LoongArch. The test calls the fake handlers directly with valid requests backed by local buffers.
+
+For additional generated cases, build the same record checks with Clang and libFuzzer on the host from `rust/` after CI.
+
+```bash
+clang -std=c11 -D_GNU_SOURCE -pthread -DWINSYS_LIBFUZZER \
+  -I../src/userspace/mesa-lg1xx/include -I../build/trees/mesa-lg1xx-src/include/drm-uapi \
+  -fsanitize=fuzzer crates/xtask/src/winsys_records.c -o target/winsys-records
+```
+
+Keep runs in a separate process group with a memory cap and a timeout that kills the group.
+
 `uapi-layout` has two parts:
 
 1. Completeness. It reads both C copies of `gsgpu_drm.h`: the kernel header `src/kernel/tree-stride2/kernel-staging/include/uapi/drm/gsgpu_drm.h` and the libdrm copy `bridge/libdrm-gsgpu/include/drm/gsgpu_drm.h`.
