@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use crate::{HOST_CC, HOST_NM, Paths, capture_stdout, cargo, parity};
 
+mod device_info;
+
 pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
 const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
 const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
@@ -2828,6 +2830,7 @@ fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
 
 /// Runs the winsys differential harness on the host and on `LoongArch`.
 pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    device_info::check(paths)?;
     let work = paths
         .workspace
         .join(DIFFTEST_DIR)

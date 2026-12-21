@@ -50,6 +50,8 @@ cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metada
 
 `ci` reads `cargo metadata`. Every crate must set `rust-version`. A crate whose `rust-version` differs from the workspace one is in a profile: `ci` tests it on that toolchain on the host and type-checks it on that toolchain for LoongArch, both with rustc warnings denied (`RUSTFLAGS=-D warnings`, which does not cover cargo's own warnings). It fails if it breaks a `mesa` profile rule (see Rules).
 
+`winsys-difftest` checks the device info field lists before building the harness. It compares names, order and types in the winsys header, C API header and Rust `DeviceInfo`. The harness and the C API layout probe must list the same names in order. This catches new fields that fit inside padding. The C shim checks layout between the headers on both targets. The C API tests check the header against Rust on the host.
+
 `winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
 
 `winsys-difftest` also compares the fake kernel's CS, WAIT_CS and FENCE_EXPORT records to the values used to construct each request. It checks both engines, all supported sync counts and all three export modes on the host and LoongArch. The test calls the fake handlers directly with valid requests backed by local buffers.
