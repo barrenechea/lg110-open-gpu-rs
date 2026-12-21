@@ -85,7 +85,7 @@ observe_device_info(struct lg1xx_winsys *ws)
 
 #define DEVICE_INFO_FIELD(field)                                              \
    fake_kernel_observe("info_" #field, info->field);
-#include "winsys_device_info_fields.h"
+#include <winsys_device_info_fields.h>
 #undef DEVICE_INFO_FIELD
 }
 

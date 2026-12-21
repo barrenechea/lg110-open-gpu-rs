@@ -15,6 +15,8 @@ mod mesa;
 
 pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
 const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
+const C_UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
+const SHIM: &str = "winsys_shim_rs";
 const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
 const DIFFTEST_DIR: &str = "target/winsys-difftest";
 const CROSS_CARGO_SUBDIR: &str = "cargo";
@@ -43,7 +45,9 @@ const ROUNDS: usize = 32;
 const DEV_INFO: &[u8] = b"[lg1xx] DEV_INFO VA:";
 
 const FAKE_KERNEL_H: &str = include_str!("winsys_fake_kernel.h");
-const DEVICE_INFO_FIELDS_H: &str = include_str!("winsys_device_info_fields.h");
+const DEVICE_INFO_FIELDS_H: &str = include_str!(
+    "../../../../src/userspace/mesa-lg1xx/src/gallium/winsys/lg1xx/drm/winsys_device_info_fields.h"
+);
 const FAKE_KERNEL_C: &str = include_str!("winsys_fake_kernel.c");
 const RECORDS_C: &str = include_str!("winsys_records.c");
 const UTIL_STUB_C: &str = include_str!("winsys_util_stub.c");
@@ -59,7 +63,6 @@ main(void)
    return 0;
 }
 "#;
-const SHIM_C: &str = include_str!("winsys_shim_rs.c");
 const NEG_WRAP_C: &str = include_str!("winsys_neg_wrap.c");
 
 const C_BINARY: &str = "winsys-c";
@@ -1204,11 +1207,11 @@ fn harness_flags(flags: &[String]) -> Vec<String> {
 }
 
 /// Compiles one C source into an object.
-fn compile<S: AsRef<OsStr>>(
+fn compile(
     paths: &Paths,
     target: Target,
     flags: &[String],
-    extra: &[S],
+    extra: &[&str],
     source: &Path,
     object: &Path,
 ) -> Result<(), Box<dyn Error>> {
@@ -1269,7 +1272,7 @@ fn build_va_threads(
     let harness = [
         main,
         objects.join("winsys_fake_kernel.o"),
-        objects.join("winsys_shim_rs.o"),
+        objects.join(format!("{SHIM}.o")),
     ];
     let rust = link_rust(&cc, bin.join("winsys-va-rs"), &harness, None, capi)?;
     check_side(paths, Target::Host, &rust, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL)?;
@@ -1293,7 +1296,7 @@ fn build_va_threads(
         )?;
         command.arg(object);
     }
-    for unit in mesa::UNITS {
+    for unit in C_UNITS {
         let object = objects.join(format!("{unit}-tsan.o"));
         compile(
             paths,
@@ -1398,7 +1401,7 @@ fn check_null_fd(
     let harness = [
         objects.join("winsys_null_fd.o"),
         objects.join("winsys_fake_kernel.o"),
-        objects.join("winsys_shim_rs.o"),
+        objects.join(format!("{SHIM}.o")),
     ];
     let binary = bin.join(format!("{name}-null"));
     let context = format!("{}: {}", source.display(), binary.display());
@@ -1427,33 +1430,29 @@ fn build_binaries(
     std::fs::create_dir_all(&objects)?;
     std::fs::create_dir_all(&bin)?;
     let cc = target.cc(paths);
-    let capi_include = paths.workspace.join(CAPI_INCLUDE_DIR);
-    let shim_includes = [OsStr::new("-I"), capi_include.as_os_str()];
     let winsys_dir = paths.repo.join(OVERLAY_DIR).join(WINSYS_DIR);
 
     let object = |name: &str| objects.join(format!("{name}.o"));
     let mut harness_flags = harness_flags(flags);
     harness_flags.push(format!("-DRECORD_ENV=\"{RECORD_ENV}\""));
     harness_flags.push(format!("-DFAULT_ENV=\"{FAULT_ENV}\""));
-    let harness_units: &[(&str, &[&OsStr])] = &[
-        ("winsys_fake_kernel", &[]),
-        ("winsys_util_stub", &[]),
-        ("winsys_scenarios", &[]),
-        ("winsys_null_fd", &[]),
-        ("winsys_shim_rs", &shim_includes),
-        ("winsys_neg_wrap", &shim_includes),
-    ];
-    for &(unit, unit_includes) in harness_units {
+    for unit in [
+        "winsys_fake_kernel",
+        "winsys_util_stub",
+        "winsys_scenarios",
+        "winsys_null_fd",
+        "winsys_neg_wrap",
+    ] {
         compile(
             paths,
             target,
             &harness_flags,
-            unit_includes,
+            NO_EXTRA_FLAGS,
             &sources.join(format!("{unit}.c")),
             &object(unit),
         )?;
     }
-    for unit in mesa::UNITS {
+    for unit in C_UNITS.into_iter().chain([SHIM]) {
         compile(
             paths,
             target,
@@ -1474,7 +1473,7 @@ fn build_binaries(
             object("winsys_fake_kernel"),
             object("winsys_util_stub"),
         ])
-        .args(mesa::UNITS.map(object))
+        .args(C_UNITS.map(object))
         .arg("-o")
         .arg(&c);
     capture_stdout(command)?;
@@ -1487,7 +1486,7 @@ fn build_binaries(
     let harness = [
         object("winsys_scenarios"),
         object("winsys_fake_kernel"),
-        object("winsys_shim_rs"),
+        object(SHIM),
     ];
     let rust = link_rust(&cc, bin.join(RUST_BINARY), &harness, None, &capi)?;
     let neg_wrap = object("winsys_neg_wrap");
@@ -2984,14 +2983,12 @@ fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(&sources)?;
     for (name, text) in [
         ("winsys_fake_kernel.h", FAKE_KERNEL_H),
-        ("winsys_device_info_fields.h", DEVICE_INFO_FIELDS_H),
         ("winsys_fake_kernel.c", FAKE_KERNEL_C),
         ("winsys_records.c", RECORDS_C),
         ("winsys_util_stub.c", UTIL_STUB_C),
         ("winsys_scenarios.c", SCENARIOS_C),
         ("winsys_va_threads.c", VA_THREADS_C),
         ("winsys_null_fd.c", NULL_FD_C),
-        ("winsys_shim_rs.c", SHIM_C),
         ("winsys_neg_wrap.c", NEG_WRAP_C),
     ] {
         let source = sources.join(name);

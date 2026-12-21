@@ -6,13 +6,13 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{CAPI_TARGET, OVERLAY_DIR, Target, WINSYS_DIR};
+use super::{CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, SHIM, Target, WINSYS_DIR, device_info};
 use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
 
-pub(super) const UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
-const HEADERS: [(&str, &str); 3] = [
-    (WINSYS_DIR, "lg1xx_winsys.h"),
+const HEADERS: [(&str, &str); 4] = [
+    (WINSYS_DIR, device_info::WINSYS),
+    (WINSYS_DIR, device_info::FIELDS),
     (WINSYS_DIR, "lg1xx_vamgr.h"),
     ("include", "drm-uapi/loonggpu_drm.h"),
 ];
@@ -106,7 +106,11 @@ fn check_files(current: &str, stamp: &str) -> Result<(), Box<dyn Error>> {
 }
 
 pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
-    for (dir, name) in HEADERS.into_iter().chain([(WINSYS_DIR, "meson.build")]) {
+    let shim = format!("{SHIM}.c");
+    for (dir, name) in HEADERS
+        .into_iter()
+        .chain([(WINSYS_DIR, "meson.build"), (WINSYS_DIR, shim.as_str())])
+    {
         let read = |root: &str| {
             let path = paths.repo.join(root).join(dir).join(name);
             fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -126,58 +130,49 @@ fn extract(paths: &Paths, entries: &[Value]) -> Result<Vec<String>, Box<dyn Erro
     let build = paths.repo.join(MESA_BUILD);
     let src =
         Path::new(MESA_SRC).strip_prefix(Path::new(MESA_BUILD).parent().ok_or("build path")?)?;
+    let file = format!("../{}/{WINSYS_DIR}/{SHIM}.c", src.display());
+    let prefix = format!("{WINSYS_DIR}/liblg1xxwinsys.a.p/");
+    let output = format!("{prefix}{SHIM}.c.o");
+    let mut matches = entries.iter().filter(|entry| {
+        entry["output"]
+            .as_str()
+            .is_some_and(|path| path.starts_with(&prefix))
+    });
+    let entry = matches.next().ok_or_else(|| format!("missing {output}"))?;
+    if entry["output"] != output || matches.next().is_some() {
+        return Err(format!("expected only {output} in {prefix}").into());
+    }
+    if entry["file"] != file
+        || entry["directory"].as_str() != Some(build.to_str().ok_or("non-UTF8 build directory")?)
+    {
+        return Err(format!("wrong file or directory for {output}").into());
+    }
     let mut python = Command::new("python3");
     python.args([
         "-I",
         "-c",
         "import json,shlex,sys
-print(json.dumps([shlex.split(s) for s in sys.argv[1:]]))",
+print(json.dumps(shlex.split(sys.argv[1])))",
+        entry["command"]
+            .as_str()
+            .ok_or_else(|| format!("missing command for {output}"))?,
     ]);
-    let mut inputs = Vec::new();
-    for unit in UNITS {
-        let file = format!("../{}/{WINSYS_DIR}/{unit}.c", src.display());
-        let output = format!("{WINSYS_DIR}/liblg1xxwinsys.a.p/{unit}.c.o");
-        let mut matches = entries.iter().filter(|entry| entry["output"] == output);
-        let entry = matches.next().ok_or_else(|| format!("missing {output}"))?;
-        if matches.next().is_some() {
-            return Err(format!("duplicate {output}").into());
-        }
-        if entry["file"] != file
-            || entry["directory"].as_str()
-                != Some(build.to_str().ok_or("non-UTF8 build directory")?)
-        {
-            return Err(format!("wrong file or directory for {output}").into());
-        }
-        python.arg(
-            entry["command"]
-                .as_str()
-                .ok_or_else(|| format!("missing command for {output}"))?,
-        );
-        inputs.push((file, output));
+    let args: Vec<String> = serde_json::from_slice(&capture_stdout(python)?)?;
+    let dep = format!("{output}.d");
+    let suffix = [
+        "-MD", "-MQ", &output, "-MF", &dep, "-o", &output, "-c", &file,
+    ];
+    let Some((cc, rest)) = args.split_first() else {
+        return Err(format!("empty command for {file}").into());
+    };
+    if Some(cc.as_str()) != paths.cross_gcc().to_str() {
+        return Err(format!("wrong compiler for {file}").into());
     }
-    let commands: [Vec<String>; 2] = serde_json::from_slice(&capture_stdout(python)?)?;
-    let mut common: Option<&[String]> = None;
-    for ((file, output), args) in inputs.into_iter().zip(&commands) {
-        let dep = format!("{output}.d");
-        let suffix = [
-            "-MD", "-MQ", &output, "-MF", &dep, "-o", &output, "-c", &file,
-        ];
-        let Some((cc, rest)) = args.split_first() else {
-            return Err(format!("empty command for {file}").into());
-        };
-        if Some(cc.as_str()) != paths.cross_gcc().to_str() {
-            return Err(format!("wrong compiler for {file}").into());
-        }
-        let flags = rest
-            .strip_suffix(&suffix.map(String::from))
-            .ok_or_else(|| format!("wrong command suffix for {file}"))?;
-        validate(flags).map_err(|e| format!("{file}: {e}"))?;
-        if common.is_some_and(|first| first != flags) {
-            return Err(format!("different winsys flags for {file}").into());
-        }
-        common = Some(flags);
-    }
-    Ok(common.ok_or("no winsys commands")?.to_vec())
+    let flags = rest
+        .strip_suffix(&suffix.map(String::from))
+        .ok_or_else(|| format!("wrong command suffix for {file}"))?;
+    validate(flags).map_err(|e| format!("{file}: {e}"))?;
+    Ok(flags.to_vec())
 }
 
 fn validate(flags: &[String]) -> Result<(), String> {
@@ -261,8 +256,16 @@ pub(super) fn for_target(
         target,
         common,
     )?;
-    for (dir, name) in HEADERS {
-        let expected = canonical(&paths.repo.join(MESA_SRC).join(dir).join(name))?;
+    for (dir, name) in HEADERS
+        .into_iter()
+        .chain([(CAPI_INCLUDE_DIR, device_info::CAPI)])
+    {
+        let root = if dir == CAPI_INCLUDE_DIR {
+            paths.workspace.clone()
+        } else {
+            paths.repo.join(MESA_SRC)
+        };
+        let expected = canonical(&root.join(dir).join(name))?;
         if dir != WINSYS_DIR {
             for root in [OVERLAY_DIR, MESA_SRC] {
                 let local = paths.repo.join(root).join(WINSYS_DIR).join(name);
@@ -324,18 +327,25 @@ mod tests {
         assert!(check_files(&a, &a.replace(&hash, "bad")).is_err());
     }
 
-    fn fixture(paths: &Paths) -> [Value; 2] {
-        UNITS.map(|unit| {
-            let file = format!("../mesa-lg1xx-src/{WINSYS_DIR}/{unit}.c");
-            let output = format!("{WINSYS_DIR}/liblg1xxwinsys.a.p/{unit}.c.o");
-            let command = format!(
-                "'{}' -Ione '-DVERSION=\"a b\"' '-Itwo words' -std=c11 -DHAVE_LINUX_FUTEX_H \
-                 -MD -MQ {output} -MF {output}.d -o {output} -c {file}",
-                paths.cross_gcc().to_str().unwrap().replace('\'', "'\\''")
-            );
-            json!({"directory": paths.repo.join(MESA_BUILD), "file": file,
-                   "output": output, "command": command})
-        })
+    fn fixture(paths: &Paths, unit: &str) -> Value {
+        let file = format!("../mesa-lg1xx-src/{WINSYS_DIR}/{unit}.c");
+        let output = format!("{WINSYS_DIR}/liblg1xxwinsys.a.p/{unit}.c.o");
+        let command = format!(
+            "'{}' -Ione '-DVERSION=\"a b\"' '-Itwo words' -std=c11 -DHAVE_LINUX_FUTEX_H \
+             -MD -MQ {output} -MF {output}.d -o {output} -c {file}",
+            paths.cross_gcc().to_str().unwrap().replace('\'', "'\\''")
+        );
+        json!({"directory": paths.repo.join(MESA_BUILD), "file": file,
+               "output": output, "command": command})
+    }
+
+    #[test]
+    fn setup_invalidates_the_shim_object() {
+        let setup = include_str!("../../../../../build/recipes/dev-env/setup.sh");
+        let shim = fixture(&Paths::locate().unwrap(), SHIM);
+        let output = shim["output"].as_str().unwrap();
+        let remove = format!(r#"rm -f -- "${{mesa_build:?}}/{output}""#);
+        assert!(setup.lines().any(|line| line.trim() == remove), "{remove}");
     }
 
     #[test]
@@ -343,7 +353,7 @@ mod tests {
         let mut paths = Paths::locate().unwrap();
         paths.repo.push("test user's checkout");
         assert_eq!(
-            extract(&paths, &fixture(&paths)).unwrap(),
+            extract(&paths, &[fixture(&paths, SHIM)]).unwrap(),
             [
                 "-Ione",
                 "-DVERSION=\"a b\"",
@@ -355,33 +365,28 @@ mod tests {
     }
 
     #[test]
-    fn requires_unique_matching_entries() {
+    fn requires_only_the_shim() {
         let paths = Paths::locate().unwrap();
-        let entries = fixture(&paths);
-        assert!(extract(&paths, &entries[..1]).is_err());
-        let mut duplicate = entries.to_vec();
-        duplicate.push(entries[1].clone());
-        assert!(extract(&paths, &duplicate).is_err());
+        let shim = fixture(&paths, SHIM);
+        assert!(extract(&paths, &[]).is_err());
+        for unit in [SHIM, "lg1xx_winsys", "lg1xx_vamgr"] {
+            assert!(extract(&paths, &[shim.clone(), fixture(&paths, unit)]).is_err());
+        }
         for key in ["directory", "file", "output"] {
-            let mut bad = entries.clone();
-            bad[1][key] = json!("wrong");
-            assert!(extract(&paths, &bad).is_err(), "{key}");
+            let mut bad = shim.clone();
+            bad[key] = json!("wrong");
+            assert!(extract(&paths, &[bad]).is_err(), "{key}");
         }
     }
 
     #[test]
     fn rejects_command_drift() {
         let paths = Paths::locate().unwrap();
-        for (from, to, reason) in [
-            ("gcc'", "clang'", "compiler"),
-            ("-MQ", "-MT", "suffix"),
-            ("-Ione", "-Iother", "different winsys flags"),
-        ] {
-            let mut entries = fixture(&paths);
-            entries[1]["command"] =
-                json!(entries[1]["command"].as_str().unwrap().replace(from, to));
+        for (from, to, reason) in [("gcc'", "clang'", "compiler"), ("-MQ", "-MT", "suffix")] {
+            let mut entry = fixture(&paths, SHIM);
+            entry["command"] = json!(entry["command"].as_str().unwrap().replace(from, to));
             assert!(
-                extract(&paths, &entries)
+                extract(&paths, &[entry])
                     .unwrap_err()
                     .to_string()
                     .contains(reason)

@@ -5,11 +5,11 @@ use super::{
 };
 use crate::Paths;
 
-const WINSYS: &str = "lg1xx_winsys.h";
-const CAPI: &str = "lg1xx_rs.h";
+pub(super) const WINSYS: &str = "lg1xx_winsys.h";
+pub(super) const CAPI: &str = "lg1xx_rs.h";
 const DEVICE: &str = "crates/lg1xx-winsys/src/device.rs";
 const PROBE: &str = "crates/lg1xx-capi/src/lib.rs";
-const HARNESS: &str = "winsys_device_info_fields.h";
+pub(super) const FIELDS: &str = "winsys_device_info_fields.h";
 
 pub(super) fn check(paths: &Paths) -> Result<(), String> {
     let read = |path: PathBuf| {
@@ -42,8 +42,8 @@ fn compare(
     }
     let names: Vec<_> = fields.iter().map(|&(name, _)| name).collect();
     let observations = calls(harness.lines(), DEVICE_INFO_FIELD_PREFIX, ")")
-        .map_err(|err| format!("{HARNESS}: {err}"))?;
-    check_order(HARNESS, &names, &observations)?;
+        .map_err(|err| format!("{FIELDS}: {err}"))?;
+    check_order(FIELDS, &names, &observations)?;
     let probes = probe_calls(probe).map_err(|err| format!("{PROBE}: {err}"))?;
     check_order(PROBE, &names, &probes)
 }
@@ -214,7 +214,7 @@ mod tests {
         rejects(fixture(&c, C, RUST, LIST, CALLS), WINSYS, "added");
         rejects(fixture(C, &c, RUST, LIST, CALLS), CAPI, "added");
         rejects(fixture(C, C, &rust, LIST, CALLS), DEVICE, "added");
-        rejects(fixture(&c, &c, &rust, LIST, &calls), HARNESS, "added");
+        rejects(fixture(&c, &c, &rust, LIST, &calls), FIELDS, "added");
         rejects(fixture(&c, &c, &rust, &list, CALLS), PROBE, "added");
         assert_eq!(fixture(&c, &c, &rust, &list, &calls), Ok(()));
     }
@@ -237,7 +237,7 @@ mod tests {
         rejects(fixture(C, C, "pub 9: u32,", LIST, CALLS), DEVICE, "invalid");
         rejects(
             fixture(C, C, RUST, &format!(" {LIST}"), CALLS),
-            HARNESS,
+            FIELDS,
             "invalid",
         );
         rejects(

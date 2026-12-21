@@ -3,8 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * Thin winsys wrapper: glues the self-contained ioctl layer
- * (lg1xx_winsys.c) to the gallium driver (lg1xx_screen_create()).
+ * Connects the lg1xx_winsys.h interface to Gallium's lg1xx_screen_create().
  *
  * Modeled on etnaviv's src/gallium/winsys/etnaviv/drm/etnaviv_drm_winsys.c.
  */

@@ -129,21 +129,23 @@ report "capi exports defined in liblg1xx_capi.a" "$(printf '%s\n' "$capi_exports
 lib="$(find "$build" -name 'libgallium-*.so' | head -1)"
 base="$(find "$repo/build/trees/mesa-lg1xx-build" -name 'libgallium-*.so' | head -1)"
 echo "libgallium: ${lib#"$repo"/} ($(stat -c %s "$lib") bytes, dev env build $(stat -c %s "$base"))"
-exported() { "$nm" -D --defined-only "$1" | awk '{print $2, $3}' | sort; }
-base_exported="$(exported "$base")"
-lib_exported="$(exported "$lib")"
-report "exported symbol differences vs the dev env build" "$(diff <(printf '%s\n' "$base_exported") <(printf '%s\n' "$lib_exported") | grep -c '^[<>]' || true)" 0
-needed() { "$env_dir/bin/loongarch64-linux-gnu-readelf" -d "$1" | grep -F '(NEEDED)' | sort; }
-base_needed="$(needed "$base")"
-lib_needed="$(needed "$lib")"
-dev_capi="$repo/build/trees/mesa-lg1xx-build/src/gallium/drivers/lg1xx/liblg1xx_capi.a"
-dev_capi_globals="$("$nm" -g --defined-only "$dev_capi" | awk 'NF == 3 {print $3}' | sort -u)"
-[ -n "$dev_capi_globals" ] || { echo "no global symbols in $dev_capi" >&2; exit 1; }
-base_symbols="$("$nm" --defined-only "$base" | awk 'NF == 3 {print $3}' | sort -u)"
-[ -n "$base_symbols" ] || { echo "no symbol table in $base" >&2; exit 1; }
-report "liblg1xx_capi.a symbols in ${base#"$repo"/}" "$(comm -12 <(printf '%s\n' "$dev_capi_globals") <(printf '%s\n' "$base_symbols") | grep -c . || true)" 0
-report "capi exports in ${lib#"$repo"/}" "$("$nm" "$lib" | awk '{print $NF}' | grep -cxFf <(printf '%s\n' "$capi_exports") || true)" 0
-report "new NEEDED libraries vs the dev env build" "$(comm -13 <(printf '%s\n' "$base_needed") <(printf '%s\n' "$lib_needed") | grep -c . || true)" 0
+export LC_ALL=C
+for driver in "$base" "$lib"; do
+  echo "== winsys and ABI in ${driver#"$repo"/}"
+  symbols="$("$nm" --defined-only "$driver" | awk 'NF == 3 {print $2, $3}')"
+  for name in lg1xx_rs_device_new lg1xx_rs_bo_create lg1xx_rs_cs_flush; do
+    report "local $name" "$(grep -Fxc "t $name" <<<"$symbols" || true)" 1
+  done
+  report "C VA manager" "$(grep -c ' lg1xx_vamgr_init$' <<<"$symbols" || true)" 0
+
+  {
+    "$env_dir/bin/loongarch64-linux-gnu-readelf" -d "$driver" |
+      awk -F '[][]' '/\(NEEDED\)/ {print "NEEDED", $2}' | sort
+    "$nm" -D --defined-only "$driver" | awk '{print $2, $3}' | sort
+  } >"$build/libgallium.abi"
+  diff -u "$repo/build/recipes/mesa-rust-probe/libgallium.abi" "$build/libgallium.abi" ||
+    failed+=("dependencies or exports changed in ${driver#"$repo"/}")
+done
 probe_symbols="$("$nm" "$lib" | grep -E ' (lg1xx_rs_gem_create_ioctl|lg1xx_rs_gem_create_in_size|lg1xx_rs_probe_check)$' || true)"
 printf '%s\n' "$probe_symbols"
 report "probe symbols in libgallium, by nm type" "$(printf '%s\n' "$probe_symbols" | awk 'NF {print $2}' | sort | uniq -c | awk '{print $1 $2}' | paste -sd' ')" 3t

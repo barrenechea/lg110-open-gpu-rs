@@ -3,11 +3,11 @@
 
 liblg1xxwinsys = static_library(
   'lg1xxwinsys',
-  'lg1xx_winsys.c',
-  'lg1xx_vamgr.c',
+  'winsys_shim_rs.c',
   gnu_symbol_visibility : 'hidden',
   include_directories : [
     inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys,
+    include_directories('../../../../../../../../rust/crates/lg1xx-capi/include'),
   ],
   dependencies : [idep_mesautil],
 )
