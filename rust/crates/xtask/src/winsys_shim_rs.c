@@ -254,6 +254,38 @@ lg1xx_winsys_last_submit_fence(struct lg1xx_winsys *ws)
       (const lg1xx_rs_device *)ws);
 }
 
+int
+lg1xx_winsys_export_signalled_sync_file(struct lg1xx_winsys *ws)
+{
+   return lg1xx_rs_device_export_signalled_sync_file((const lg1xx_rs_device *)ws);
+}
+
+int
+lg1xx_syncobj_create(struct lg1xx_winsys *ws, uint32_t flags)
+{
+   return lg1xx_rs_device_syncobj_create((const lg1xx_rs_device *)ws, flags);
+}
+
+void
+lg1xx_syncobj_destroy(struct lg1xx_winsys *ws, uint32_t handle)
+{
+   lg1xx_rs_device_syncobj_destroy((const lg1xx_rs_device *)ws, handle);
+}
+
+int
+lg1xx_syncobj_import_sync_file(struct lg1xx_winsys *ws, int sync_file_fd)
+{
+   return lg1xx_rs_device_syncobj_import_sync_file((const lg1xx_rs_device *)ws,
+                                                    sync_file_fd);
+}
+
+int
+lg1xx_syncobj_export_sync_file(struct lg1xx_winsys *ws, uint32_t handle)
+{
+   return lg1xx_rs_device_syncobj_export_sync_file((const lg1xx_rs_device *)ws,
+                                                    handle);
+}
+
 struct lg1xx_fence *
 lg1xx_fence_create(struct lg1xx_ctx *ctx, uint64_t seq)
 {

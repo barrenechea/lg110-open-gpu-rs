@@ -211,6 +211,16 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_CS;
    else if (len[0] == 7 && memcmp(field[0], "WAIT_CS", 7) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_WAIT_CS;
+   else if (len[0] == 11 && memcmp(field[0], "SYNC_CREATE", 11) == 0)
+      fault.request = DRM_IOCTL_SYNCOBJ_CREATE;
+   else if (len[0] == 12 && memcmp(field[0], "SYNC_DESTROY", 12) == 0)
+      fault.request = DRM_IOCTL_SYNCOBJ_DESTROY;
+   else if (len[0] == 11 && memcmp(field[0], "SYNC_EXPORT", 11) == 0)
+      fault.request = DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD;
+   else if (len[0] == 11 && memcmp(field[0], "SYNC_IMPORT", 11) == 0)
+      fault.request = DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE;
+   else if (len[0] == 12 && memcmp(field[0], "FENCE_EXPORT", 12) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_FENCE_TO_HANDLE;
    else
       fail("malformed " FAULT_ENV " rule: ", rule);
    if (!parse_selector(field[1], len[1]) ||
@@ -561,6 +571,87 @@ fake_wait_cs(const char *fd_name, union drm_loonggpu_wait_cs *wait)
 }
 
 static int
+fake_sync_create(const char *fd_name, struct drm_syncobj_create *arg)
+{
+   static uint32_t next_handle = 501;
+
+   line_add("ioctl SYNC_CREATE fd=%s handle=%u flags=%u", fd_name,
+            arg->handle, arg->flags);
+   if (fault_fires(DRM_IOCTL_SYNCOBJ_CREATE, arg->flags))
+      return finish_ioctl(fault.err);
+   arg->handle = next_handle++;
+   line_add(" out=%u", arg->handle);
+   return finish_ioctl(0);
+}
+
+static int
+fake_sync_destroy(const char *fd_name, const struct drm_syncobj_destroy *arg)
+{
+   line_add("ioctl SYNC_DESTROY fd=%s handle=%u pad=%u", fd_name,
+            arg->handle, arg->pad);
+   return finish_ioctl(fault_fires(DRM_IOCTL_SYNCOBJ_DESTROY, 0) ? fault.err : 0);
+}
+
+_Static_assert(sizeof(struct drm_syncobj_handle) == 16 &&
+               offsetof(struct drm_syncobj_handle, handle) == 0 &&
+               offsetof(struct drm_syncobj_handle, flags) == 4 &&
+               offsetof(struct drm_syncobj_handle, fd) == 8 &&
+               offsetof(struct drm_syncobj_handle, pad) == 12 &&
+               UINT_MAX == UINT32_MAX && INT_MAX == INT32_MAX,
+               "Mesa drm_syncobj_handle must match the SyncobjHandle prefix");
+
+static int
+fake_sync_handle(const char *fd_name, unsigned char *arg, unsigned long request,
+                 unsigned long core_request)
+{
+   static int next_fd = 601;
+   bool exporting = core_request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD;
+   struct drm_syncobj_handle in;
+
+   memcpy(&in, arg, sizeof(in));
+   line_add("ioctl %s fd=%s size=%zu", exporting ? "SYNC_EXPORT" : "SYNC_IMPORT",
+            fd_name, (size_t)_IOC_SIZE(request));
+   if (request != core_request) {
+      uint64_t point;
+      memcpy(&point, arg + sizeof(in), sizeof(point));
+      line_add(" point=%llu", (unsigned long long)point);
+   }
+   line_add(" handle=%u flags=%u sync_fd=%d pad=%u", in.handle, in.flags,
+            in.fd, in.pad);
+   if (fault_fires(core_request, in.flags))
+      return finish_ioctl(fault.err);
+   if (exporting) {
+      in.fd = next_fd++;
+      memcpy(arg + offsetof(struct drm_syncobj_handle, fd), &in.fd, sizeof(in.fd));
+      line_add(" out=%d", in.fd);
+   } else {
+      in.handle = 701;
+      memcpy(arg + offsetof(struct drm_syncobj_handle, handle), &in.handle,
+             sizeof(in.handle));
+      line_add(" out=%u", in.handle);
+   }
+   return finish_ioctl(0);
+}
+
+static int
+fake_fence_export(const char *fd_name, union drm_loonggpu_fence_to_handle *arg)
+{
+   const struct drm_loonggpu_fence *fence = &arg->in.fence;
+   uint32_t what = arg->in.what;
+
+   line_add("ioctl FENCE_EXPORT fd=%s ctx=%u ip=%u instance=%u ring=%u "
+            "seq=%llu what=%u pad=%u", fd_name, fence->ctx_id, fence->ip_type,
+            fence->ip_instance, fence->ring, fence->seq_no, what, arg->in.pad);
+   if (fault_fires(DRM_IOCTL_LOONGGPU_FENCE_TO_HANDLE, what))
+      return finish_ioctl(fault.err);
+   if (what > LOONGGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD)
+      fail("unexpected fence export operation", "");
+   arg->out.handle = 801 + what;
+   line_add(" out=%u", arg->out.handle);
+   return finish_ioctl(0);
+}
+
+static int
 fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
 {
    static uint32_t next_handle = FIRST_BO_HANDLE;
@@ -730,6 +821,18 @@ fake_ioctl(int fd, const char *fd_name, unsigned long request, void *arg)
       return fake_cs(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_WAIT_CS)
       return fake_wait_cs(fd_name, arg);
+   if (request == DRM_IOCTL_SYNCOBJ_CREATE)
+      return fake_sync_create(fd_name, arg);
+   if (request == DRM_IOCTL_SYNCOBJ_DESTROY)
+      return fake_sync_destroy(fd_name, arg);
+   if (request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD ||
+       request == DRM_IOWR(0xc1, uint64_t[3]))
+      return fake_sync_handle(fd_name, arg, request, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD);
+   if (request == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE ||
+       request == DRM_IOWR(0xc2, uint64_t[3]))
+      return fake_sync_handle(fd_name, arg, request, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE);
+   if (request == DRM_IOCTL_LOONGGPU_FENCE_TO_HANDLE)
+      return fake_fence_export(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
       return fake_create(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)

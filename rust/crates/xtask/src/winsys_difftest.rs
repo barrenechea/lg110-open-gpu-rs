@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::env;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -220,6 +221,25 @@ const SUBMIT_UPDATE_FAIL: &str = "submit_update_fail";
 const CS_SUBMIT_FAIL: &str = "cs_submit_fail";
 const FENCE_WAIT: &str = "fence_wait";
 const LAST_SUBMIT: &str = "last_submit";
+const SYNC_BINARY: &str = "sync_binary";
+const SYNC_SYNTHETIC: &str = "sync_synthetic";
+const SYNC_CREATE_FAIL: &str = "sync_create_fail";
+const SYNC_EXPORT_FAIL: &str = "sync_export_fail";
+const SYNC_DESTROY_FAIL: &str = "sync_destroy_fail";
+const SYNC_IMPORT_INVALID: &str = "sync_import_invalid";
+const FENCE_ZERO: &str = "fence_zero";
+const FENCE_ZERO_FAIL: &str = "fence_zero_fail";
+const FENCE_ZERO_CREATE_FAIL: &str = "fence_zero_create_fail";
+const FENCE_EXPORTS: &str = "fence_exports";
+const FENCE_FILE_FAIL: &str = "fence_file_fail";
+const FENCE_OBJ_FAIL: &str = "fence_obj_fail";
+const FENCE_FD_FAIL: &str = "fence_fd_fail";
+const EXPORT_RESULTS: &[&str] = &["ctx_id", "file", "obj", "obj_fd"];
+const FAILED_EXPORT: Scenario = Scenario {
+    fault: Some("FENCE_EXPORT:0x2:1:5"),
+    failed_lines: &[(11, 5)],
+    ..map_scenario(FENCE_FILE_FAIL, 18, &["ctx_id", "failed"])
+};
 
 const UPDATE_FAIL: Scenario = Scenario {
     name: SUBMIT_UPDATE_FAIL,
@@ -851,6 +871,66 @@ const SCENARIOS: &[Scenario] = &[
         ],
         observes_device_info: false,
         ..CREATE_DESTROY
+    },
+    Scenario {
+        fault: Some("SYNC_IMPORT:*:1:2"),
+        failed_lines: &[(9, 2)],
+        ..map_scenario(
+            SYNC_BINARY,
+            13,
+            &[
+                "guards",
+                "plain",
+                "signalled",
+                "import_missing",
+                "retry",
+                "direct",
+            ],
+        )
+    },
+    map_scenario(SYNC_SYNTHETIC, 6, &["imported"]),
+    Scenario {
+        fault: Some("SYNC_CREATE:*:1:5"),
+        failed_lines: &[(4, 5)],
+        ..map_scenario(SYNC_CREATE_FAIL, 5, &["failed"])
+    },
+    Scenario {
+        fault: Some("SYNC_EXPORT:*:1:5"),
+        failed_lines: &[(5, 5)],
+        ..map_scenario(SYNC_EXPORT_FAIL, 7, &["failed"])
+    },
+    Scenario {
+        fault: Some("SYNC_DESTROY:*:1:5"),
+        failed_lines: &[(6, 5)],
+        ..map_scenario(SYNC_DESTROY_FAIL, 7, &["exported"])
+    },
+    Scenario {
+        fault: Some("SYNC_IMPORT:*:1:22"),
+        failed_lines: &[(4, 22)],
+        ..map_scenario(SYNC_IMPORT_INVALID, 5, &["failed"])
+    },
+    map_scenario(FENCE_ZERO, 25, EXPORT_RESULTS),
+    Scenario {
+        fault: Some("SYNC_EXPORT:*:1:5"),
+        failed_lines: &[(12, 5)],
+        ..map_scenario(FENCE_ZERO_FAIL, 20, &["ctx_id", "failed"])
+    },
+    Scenario {
+        fault: Some("SYNC_CREATE:*:1:5"),
+        failed_lines: &[(11, 5)],
+        ..map_scenario(FENCE_ZERO_CREATE_FAIL, 18, &["ctx_id", "failed"])
+    },
+    map_scenario(FENCE_EXPORTS, 21, EXPORT_RESULTS),
+    FAILED_EXPORT,
+    Scenario {
+        name: FENCE_OBJ_FAIL,
+        fault: Some("FENCE_EXPORT:0x0:1:5"),
+        ..FAILED_EXPORT
+    },
+    Scenario {
+        name: FENCE_FD_FAIL,
+        fault: Some("FENCE_EXPORT:0x1:1:5"),
+        ..FAILED_EXPORT
     },
 ];
 
@@ -1622,8 +1702,8 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         | "ctx_list"
         | "ctx_list_retry"
         | "ctx_list_destroy_fail"
-        | FENCE_WAIT
         | SUBMIT_LIVE => &[Map("1"), Unmap("1")],
+        n if n.starts_with("fence_") => &[Map("1"), Unmap("1")],
         CS_RING | CS_BOS | CS_FLUSH | SUBMIT_SYNC => &[
             Map("1"),
             Map("2"),
@@ -1653,14 +1733,10 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
 fn uses_context(name: &str) -> bool {
     name.starts_with("ctx_")
         || name.starts_with("cs_")
+        || name.starts_with("fence_")
         || matches!(
             name,
-            SUBMIT_LIVE
-                | SUBMIT_SYNC
-                | SUBMIT_CAPACITY
-                | SUBMIT_UPDATE_FAIL
-                | FENCE_WAIT
-                | LAST_SUBMIT
+            SUBMIT_LIVE | SUBMIT_SYNC | SUBMIT_CAPACITY | SUBMIT_UPDATE_FAIL | LAST_SUBMIT
         )
 }
 
@@ -2070,6 +2146,125 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
     Ok(())
 }
 
+fn sync_calls(name: &str) -> Vec<String> {
+    const OK: &str = "ret=0 errno=0";
+    const FAIL: &str = "ret=-1 errno=5";
+    let create =
+        |flags, result: &str| format!("ioctl SYNC_CREATE fd=dup handle=0 flags={flags} {result}");
+    let signalled = |handle| create(1, &format!("out={handle} {OK}"));
+    let destroy =
+        |handle, result: &str| format!("ioctl SYNC_DESTROY fd=dup handle={handle} pad=0 {result}");
+    let export = |handle, result: &str| {
+        format!("ioctl SYNC_EXPORT fd=dup size=16 handle={handle} flags=1 sync_fd=0 pad=0 {result}")
+    };
+    let file = |handle, fd| export(handle, &format!("out={fd} {OK}"));
+    let import = |fd, result: &str| {
+        format!("ioctl SYNC_IMPORT fd=dup size=16 handle=0 flags=1 sync_fd={fd} pad=0 {result}")
+    };
+    let fence = |what, result: &str| {
+        format!(
+            "ioctl FENCE_EXPORT fd=dup ctx=71 ip=2 instance=0 ring=0 seq=4294967433 what={what} pad=0 {result}"
+        )
+    };
+    match name {
+        SYNC_BINARY => vec![
+            create(0, &format!("out=501 {OK}")),
+            destroy(501, OK),
+            signalled(502),
+            file(502, 601),
+            destroy(502, OK),
+            import(601, "ret=-1 errno=2"),
+            signalled(503),
+            file(503, 602),
+            destroy(503, OK),
+        ],
+        SYNC_SYNTHETIC => vec![import(0, &format!("out=701 {OK}")), destroy(701, OK)],
+        SYNC_CREATE_FAIL | FENCE_ZERO_CREATE_FAIL => vec![create(1, FAIL)],
+        SYNC_EXPORT_FAIL | FENCE_ZERO_FAIL => {
+            vec![signalled(501), export(501, FAIL), destroy(501, OK)]
+        }
+        SYNC_DESTROY_FAIL => vec![signalled(501), file(501, 601), destroy(501, FAIL)],
+        SYNC_IMPORT_INVALID => vec![import(604, "ret=-1 errno=22")],
+        FENCE_ZERO => vec![
+            signalled(501),
+            file(501, 601),
+            destroy(501, OK),
+            signalled(502),
+            destroy(502, OK),
+            signalled(503),
+            file(503, 602),
+            destroy(503, OK),
+        ],
+        FENCE_EXPORTS => vec![
+            fence(2, &format!("out=803 {OK}")),
+            fence(0, &format!("out=801 {OK}")),
+            fence(1, &format!("out=802 {OK}")),
+            destroy(801, OK),
+        ],
+        FENCE_FILE_FAIL => vec![fence(2, FAIL)],
+        FENCE_OBJ_FAIL => vec![fence(0, FAIL)],
+        FENCE_FD_FAIL => vec![fence(1, FAIL)],
+        _ => vec![],
+    }
+}
+
+fn expected_record<'a>(c: &'a Record, name: &str) -> Result<Cow<'a, str>, String> {
+    let calls = sync_calls(name);
+    if calls.is_empty() {
+        return Ok(Cow::Borrowed(&c.text));
+    }
+    let stderr = String::from_utf8_lossy(&c.stderr);
+    for (tag, wanted) in [
+        (
+            "SYNCOBJ_CREATE",
+            matches!(name, SYNC_CREATE_FAIL | FENCE_ZERO_CREATE_FAIL),
+        ),
+        (
+            "SYNCOBJ_FD_TO_HANDLE",
+            matches!(name, SYNC_BINARY | SYNC_IMPORT_INVALID),
+        ),
+        (
+            "SYNCOBJ_HANDLE_TO_FD",
+            matches!(name, SYNC_EXPORT_FAIL | FENCE_ZERO_FAIL),
+        ),
+        ("FENCE_TO_HANDLE(GET_SYNC_FILE_FD)", name == FENCE_FILE_FAIL),
+        ("FENCE_TO_HANDLE(GET_SYNCOBJ)", name == FENCE_OBJ_FAIL),
+        ("FENCE_TO_HANDLE(GET_SYNCOBJ_FD)", name == FENCE_FD_FAIL),
+    ] {
+        let seen = stderr.matches(&format!("lg1xx: {tag} failed:")).count();
+        if seen != usize::from(wanted) {
+            return Err(format!(
+                "{seen} {tag} errors on C stderr, expected {}",
+                usize::from(wanted)
+            ));
+        }
+    }
+    let mut expected = String::new();
+    let mut calls = calls.iter();
+    for line in c.text.split_inclusive('\n') {
+        if line.starts_with("ioctl SYNC_") || line.starts_with("ioctl FENCE_EXPORT ") {
+            let call = calls
+                .next()
+                .ok_or_else(|| format!("unexpected C call {line:?}"))?;
+            if line.strip_suffix('\n') != Some(call.as_str()) {
+                return Err(format!("expected C call {call:?}, got {line:?}"));
+            }
+            if let Some((prefix, rest)) = call.split_once(" size=16 ") {
+                expected.push_str(prefix);
+                expected.push_str(" size=24 point=0 ");
+                expected.push_str(rest);
+                expected.push('\n');
+                continue;
+            }
+        }
+        expected.push_str(line);
+    }
+    if let Some(missing) = calls.next() {
+        return Err(format!("missing C call {missing:?}"));
+    }
+    Ok(Cow::Owned(expected))
+}
+
 /// Checks the C scenario's reach and compares the records and both output streams.
 fn compare_records(
     target: Target,
@@ -2085,14 +2280,26 @@ fn compare_records(
             c.path.display()
         )
     })?;
-    if let Some(difference) = first_difference(&c.text, &rust.text) {
+    let expected = expected_record(c, scenario.name)
+        .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
+    let skew = expected.as_ref() != c.text;
+    let label = if skew { "expected Rust" } else { "C" };
+    if let Some(difference) = first_difference(&expected, &rust.text) {
         return Err(format!(
-            "{} on {}: the records differ at line {}: C {:?}, Rust {:?}",
+            "{} on {}: the records differ at line {}: {label} {:?}, Rust {:?}",
             scenario.name,
             target.name(),
             difference.line + 1,
             difference.left,
             difference.right
+        )
+        .into());
+    }
+    if expected.as_ref() != rust.text {
+        return Err(format!(
+            "{} on {}: record line endings differ",
+            scenario.name,
+            target.name()
         )
         .into());
     }
@@ -2113,7 +2320,16 @@ fn compare_records(
     }
     check_output(c, scenario)
         .map_err(|err| format!("{} on {}: {err}", scenario.name, target.name()))?;
-    eprintln!("  {} on {}: records match", scenario.name, target.name());
+    let note = if skew {
+        " with expected syncobj size and point"
+    } else {
+        ""
+    };
+    eprintln!(
+        "  {} on {}: records match{note}",
+        scenario.name,
+        target.name()
+    );
     Ok(())
 }
 

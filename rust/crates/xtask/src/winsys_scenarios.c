@@ -1534,6 +1534,140 @@ scenario_last_submit(void)
    destroy_and_observe(ws);
 }
 
+static void
+scenario_sync_binary(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+
+   lg1xx_syncobj_destroy(NULL, 1);
+   lg1xx_syncobj_destroy(ws, 0);
+   observe_expected("guards",
+                    lg1xx_winsys_export_signalled_sync_file(NULL) == -1 &&
+                    lg1xx_syncobj_create(NULL, 0) == -1 &&
+                    lg1xx_syncobj_import_sync_file(NULL, 601) == -1 &&
+                    lg1xx_syncobj_import_sync_file(ws, -1) == -1 &&
+                    lg1xx_syncobj_export_sync_file(NULL, 1) == -1 &&
+                    lg1xx_syncobj_export_sync_file(ws, 0) == -1 &&
+                    lg1xx_fence_export_sync_file(NULL) == -1 &&
+                    lg1xx_fence_export_syncobj(NULL) == -1 &&
+                    lg1xx_fence_export_syncobj_fd(NULL) == -1, 1);
+
+   int plain = lg1xx_syncobj_create(ws, 0);
+   observe_expected("plain", plain, 501);
+   lg1xx_syncobj_destroy(ws, plain);
+   int fd = lg1xx_winsys_export_signalled_sync_file(ws);
+   observe_expected("signalled", fd, 601);
+   observe_expected("import_missing", lg1xx_syncobj_import_sync_file(ws, fd) == -1, 1);
+   int retry = lg1xx_syncobj_create(ws, DRM_SYNCOBJ_CREATE_SIGNALED);
+   observe_expected("retry", retry, 503);
+   observe_expected("direct", lg1xx_syncobj_export_sync_file(ws, retry), 602);
+   lg1xx_syncobj_destroy(ws, retry);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_sync_synthetic(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   int imported = lg1xx_syncobj_import_sync_file(ws, 0);
+
+   observe_expected("imported", imported, 701);
+   lg1xx_syncobj_destroy(ws, imported);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_sync_signalled_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   observe_expected("failed", lg1xx_winsys_export_signalled_sync_file(ws) == -1, 1);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_sync_destroy_fail(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   observe_expected("exported", lg1xx_winsys_export_signalled_sync_file(ws), 601);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_sync_import_invalid(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   observe_expected("failed", lg1xx_syncobj_import_sync_file(ws, 604) == -1, 1);
+   destroy_and_observe(ws);
+}
+
+static void
+run_fence_exports(bool zero, int (*failed_export)(struct lg1xx_fence *))
+{
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+   struct lg1xx_fence *fence = lg1xx_fence_create(ctx, zero ? 0 : 0x100000089ull);
+   struct lg1xx_fence *slot = NULL;
+
+   require_value("export fence", fence != NULL, 1);
+   if (!zero) {
+      lg1xx_fence_reference(&slot, fence);
+      require_value("shared fence", slot == fence, 1);
+      lg1xx_fence_set_ip_type(slot, LOONGGPU_HW_IP_DMA);
+   }
+   if (failed_export) {
+      observe_expected("failed", failed_export(fence) == -1, 1);
+   } else {
+      observe_expected("file", lg1xx_fence_export_sync_file(fence), zero ? 601 : 803);
+      int obj = lg1xx_fence_export_syncobj(fence);
+      observe_expected("obj", obj, zero ? 502 : 801);
+      if (zero)
+         lg1xx_syncobj_destroy(ws, obj);
+      observe_expected("obj_fd", lg1xx_fence_export_syncobj_fd(fence), zero ? 602 : 802);
+      if (!zero)
+         lg1xx_syncobj_destroy(ws, obj);
+   }
+   lg1xx_fence_destroy(slot);
+   lg1xx_fence_destroy(fence);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_fence_zero(void)
+{
+   run_fence_exports(true, NULL);
+}
+
+static void
+scenario_fence_zero_fail(void)
+{
+   run_fence_exports(true, lg1xx_fence_export_syncobj_fd);
+}
+
+static void
+scenario_fence_exports(void)
+{
+   run_fence_exports(false, NULL);
+}
+
+static void
+scenario_fence_file_fail(void)
+{
+   run_fence_exports(false, lg1xx_fence_export_sync_file);
+}
+
+static void
+scenario_fence_obj_fail(void)
+{
+   run_fence_exports(false, lg1xx_fence_export_syncobj);
+}
+
+static void
+scenario_fence_fd_fail(void)
+{
+   run_fence_exports(false, lg1xx_fence_export_syncobj_fd);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1611,6 +1745,19 @@ static const struct {
    { "cs_submit_fail", scenario_cs_submit_fail },
    { "fence_wait", scenario_fence_wait },
    { "last_submit", scenario_last_submit },
+   { "sync_binary", scenario_sync_binary },
+   { "sync_synthetic", scenario_sync_synthetic },
+   { "sync_create_fail", scenario_sync_signalled_fail },
+   { "sync_export_fail", scenario_sync_signalled_fail },
+   { "sync_destroy_fail", scenario_sync_destroy_fail },
+   { "sync_import_invalid", scenario_sync_import_invalid },
+   { "fence_zero", scenario_fence_zero },
+   { "fence_zero_fail", scenario_fence_zero_fail },
+   { "fence_zero_create_fail", scenario_fence_zero_fail },
+   { "fence_exports", scenario_fence_exports },
+   { "fence_file_fail", scenario_fence_file_fail },
+   { "fence_obj_fail", scenario_fence_obj_fail },
+   { "fence_fd_fail", scenario_fence_fd_fail },
 };
 
 int
