@@ -651,7 +651,7 @@ scenario_gem_va(void)
 }
 
 static void
-set_va_option(const char *name, const char *value)
+set_option(const char *name, const char *value)
 {
    if (value && setenv(name, value, 1) != 0) {
       perror(name);
@@ -673,8 +673,8 @@ map_va_bo(struct lg1xx_winsys *ws)
 static void
 run_va_unmap(const char *free_va, const char *trace)
 {
-   set_va_option("LG1XX_VA_FREE", free_va);
-   set_va_option("LG1XX_VA_UNMAP_TRACE", trace);
+   set_option("LG1XX_VA_FREE", free_va);
+   set_option("LG1XX_VA_UNMAP_TRACE", trace);
    struct lg1xx_winsys *ws = create_or_exit();
    struct lg1xx_bo *bo = map_va_bo(ws);
    const uint64_t va = HIGH_VA_OFFSET_ANSWER;
@@ -722,7 +722,7 @@ scenario_va_free_fail(void)
 static void
 scenario_va_free_other(void)
 {
-   set_va_option("LG1XX_VA_FREE", "01");
+   set_option("LG1XX_VA_FREE", "01");
    struct lg1xx_winsys *ws = create_or_exit();
    struct lg1xx_bo *bo = map_va_bo(ws);
    const uint64_t a = HIGH_VA_OFFSET_ANSWER;
@@ -740,7 +740,7 @@ scenario_va_free_other(void)
 static void
 scenario_va_drop(void)
 {
-   set_va_option("LG1XX_VA_FREE", "01");
+   set_option("LG1XX_VA_FREE", "01");
    struct lg1xx_winsys *ws = create_or_exit();
    struct lg1xx_bo *bo = map_va_bo(ws);
    const uint64_t va = HIGH_VA_OFFSET_ANSWER;
@@ -794,14 +794,14 @@ scenario_va_default(void)
 static void
 scenario_va_private(void)
 {
-   set_va_option("LG1XX_VA_MGR_SHARED", "0");
+   set_option("LG1XX_VA_MGR_SHARED", "0");
    run_va_managers(false);
 }
 
 static void
 scenario_va_shared(void)
 {
-   set_va_option("LG1XX_VA_MGR_SHARED", "01");
+   set_option("LG1XX_VA_MGR_SHARED", "01");
    run_va_managers(true);
 }
 
@@ -1430,6 +1430,56 @@ scenario_cs_submit_fail(void)
    destroy_and_observe(ws);
 }
 
+static void
+scenario_fence_wait(void)
+{
+   const uint64_t seq = 0x100000077ull;
+   struct lg1xx_winsys *ws;
+   struct lg1xx_ctx *ctx = cs_context(&ws);
+
+   require_value("untraced NULL wait", lg1xx_fence_wait(NULL, 0), 1);
+   set_option("LG1XX_WAIT_TRACE", "1");
+   observe_expected("null_done", lg1xx_fence_wait(NULL, 0), 1);
+   lg1xx_fence_destroy(NULL);
+   lg1xx_fence_set_ip_type(NULL, LOONGGPU_HW_IP_DMA);
+   require_value("NULL fence sequence", lg1xx_fence_get_seq(NULL), 0);
+   for (unsigned i = 0; i < 2; i++) {
+      uint64_t value = i ? seq : 0;
+      struct lg1xx_fence *empty = lg1xx_fence_create(NULL, value);
+      require_value("contextless fence", empty != NULL, 1);
+      require_value("contextless sequence", lg1xx_fence_get_seq(empty), value);
+      require_value("sync file", lg1xx_fence_export_sync_file(empty) == -1, 1);
+      require_value("syncobj", lg1xx_fence_export_syncobj(empty) == -1, 1);
+      require_value("syncobj fd", lg1xx_fence_export_syncobj_fd(empty) == -1, 1);
+      if (!value)
+         observe_expected("empty_done", lg1xx_fence_wait(empty, 0), 1);
+      lg1xx_fence_destroy(empty);
+   }
+
+   struct lg1xx_fence *slot = lg1xx_fence_create(ctx, 0);
+   require_value("zero fence", slot != NULL, 1);
+   observe_expected("zero_done", lg1xx_fence_wait(slot, 0), 1);
+   struct lg1xx_fence *fence = lg1xx_fence_create(ctx, seq);
+   require_value("live fence", fence != NULL, 1);
+   lg1xx_fence_reference(&slot, fence);
+   require_value("replacement", slot == fence, 1);
+   lg1xx_fence_reference(&slot, slot);
+   require_value("self-assignment", slot == fence, 1);
+   observe_expected("gfx_done", lg1xx_fence_wait(slot, 0), 1);
+   lg1xx_fence_set_ip_type(fence, LOONGGPU_HW_IP_DMA);
+   observe_expected("busy", !lg1xx_fence_wait(slot, 0x200000022ull), 1);
+   lg1xx_fence_destroy(fence);
+   observe_expected("retained_seq", lg1xx_fence_get_seq(slot), seq);
+   observe_expected("failed", !lg1xx_fence_wait(slot, 0x300000033ull), 1);
+   observe_expected("recovered", lg1xx_fence_wait(slot, UINT64_MAX), 1);
+   set_option("LG1XX_WAIT_TRACE", "0");
+   observe_expected("untraced_done", lg1xx_fence_wait(slot, 1), 1);
+   lg1xx_fence_reference(&slot, NULL);
+   observe_expected("released", slot == NULL, 1);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1505,6 +1555,7 @@ static const struct {
    { "submit_capacity", scenario_submit_capacity },
    { "submit_update_fail", scenario_submit_update_fail },
    { "cs_submit_fail", scenario_cs_submit_fail },
+   { "fence_wait", scenario_fence_wait },
 };
 
 int

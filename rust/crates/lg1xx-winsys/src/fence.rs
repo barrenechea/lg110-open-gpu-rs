@@ -4,7 +4,7 @@
 //!
 //! The fence wraps a submission sequence so the screen, the readback and the
 //! queue can wait on it with `WAIT_CS`. The C `ws` (`:1338`) becomes the
-//! `Arc<Device>`, and the C `refcnt` (`:1342`) is carried by the `Arc` strong
+//! `Option<Arc<Device>>`, and the C `refcnt` (`:1342`) is carried by the `Arc` strong
 //! count, the `Bo` precedent (`lg1xx_winsys.c:547`). The C `lg1xx_fence_destroy`
 //! (`:1406`) is the `Arc` drop, the `refcnt` the strong count and the `FREE` the
 //! struct drop, and the fence holds no resource to release, so there is no
@@ -26,6 +26,7 @@
 use core::ffi::c_void;
 use core::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::time::{ClockId, clock_gettime};
 
@@ -51,32 +52,31 @@ const DEFAULT_WAIT_NS: u64 = 3_000_000_000;
 /// carries it, the `Bo` precedent (`lg1xx_winsys.c:547`).
 #[derive(Debug)]
 pub struct Fence {
-    /// The device, the C `ws` (`lg1xx_winsys.c:1338`). The wait reaches its fd.
-    device: Arc<Device>,
+    /// The C `ws` is NULL for a missing context (`lg1xx_winsys.c:1353`).
+    device: Option<Arc<Device>>,
     /// The context id, the C `ctx_id` (`lg1xx_winsys.c:1339`).
     ctx_id: u32,
     /// The IP type, the C `ip_type` (`lg1xx_winsys.c:1340`), GFX or DMA.
-    ip_type: u32,
+    ip_type: AtomicU32,
     /// The submission sequence, the C `seq` (`lg1xx_winsys.c:1341`). Zero means
     /// "already signalled", the fence was never submitted.
     seq: u64,
 }
 
 impl Fence {
-    /// Mirror of the C `lg1xx_fence_create` (`lg1xx_winsys.c:1345`): wrap the
-    /// submission `seq` in a fence over the context. The C sets `ws` from
-    /// `lg1xx_ctx_winsys` (`:1353`) and `ctx_id` from `lg1xx_ctx_id` (`:1354`),
-    /// each guarded on a NULL ctx, the reference type carries that guard, and
-    /// sets `ip_type` to GFX (`:1355`), `seq` (`:1356`) and `refcnt` to 1
-    /// (`:1357`), the `Arc` strong count. The C `!f` calloc guard at `:1350` is
-    /// the `Arc` allocation, which the global allocator aborts on rather than
-    /// returning a null.
+    /// Wrap a submission sequence from a live context.
     #[must_use]
     pub fn create(ctx: &Ctx, seq: u64) -> Arc<Fence> {
+        Self::create_optional(Some(ctx), seq)
+    }
+
+    /// A NULL context gives the fence no device and id zero (`lg1xx_winsys.c:1353` to `:1354`).
+    #[must_use]
+    pub fn create_optional(ctx: Option<&Ctx>, seq: u64) -> Arc<Fence> {
         Arc::new(Fence {
-            device: Arc::clone(ctx.winsys()),
-            ctx_id: ctx.ctx_id(),
-            ip_type: GSGPU_HW_IP_GFX,
+            device: ctx.map(Ctx::winsys).cloned(),
+            ctx_id: ctx.map_or(0, Ctx::ctx_id),
+            ip_type: AtomicU32::new(GSGPU_HW_IP_GFX),
             seq,
         })
     }
@@ -95,56 +95,53 @@ impl Fence {
         seq: u64,
     ) -> Arc<Fence> {
         Arc::new(Fence {
-            device,
+            device: Some(device),
             ctx_id,
-            ip_type,
+            ip_type: AtomicU32::new(ip_type),
             seq,
         })
     }
 
-    /// Mirror of the C `lg1xx_fence_set_ip_type` (`lg1xx_winsys.c:1399`): set
-    /// the target ring for this fence's `WAIT_CS`. The C guards `!fence` at
-    /// `:1401`, the reference carries it.
-    pub fn set_ip_type(&mut self, ip_type: u32) {
-        self.ip_type = ip_type;
+    /// Set the target ring for all references to this fence (`lg1xx_winsys.c:1399`).
+    pub fn set_ip_type(&self, ip_type: u32) {
+        self.ip_type.store(ip_type, Ordering::Relaxed);
     }
 
-    /// Mirror of the C `lg1xx_fence_wait` (`lg1xx_winsys.c:1436`): wait for the
-    /// submission to signal. A `seq` of zero is "already signalled" and returns
-    /// true without the ioctl (`:1443`), the C `!fence` guard carried by the
-    /// reference. The C builds the `WAIT_CS` union (`:1449` to `:1454`), defaulting
-    /// a zero timeout to three seconds from now (`:1450`), fires the ioctl on the
-    /// device fd (`:1456`) and returns `out.status == 0` (`:1469`). The C gates
-    /// the failure on `if (r)` (`:1457`), `lg1xx_ioctl` returns `Err` exactly
-    /// when the kernel returns negative and the gsgpu `WAIT_CS` returns 0 on
-    /// success, so the port carries the C failure. The C diagnostic (`:1461`)
-    /// prints through the log sink and the T-WAIT-TRACE timing (`:1439` to
-    /// `:1467`) lands here, timing each path through the wait-trace module.
+    pub(crate) fn ip_type(&self) -> u32 {
+        self.ip_type.load(Ordering::Relaxed)
+    }
+
+    /// Wait until the absolute deadline, defaulting zero to three seconds from now.
     #[must_use]
     pub fn wait(&self, timeout_ns: u64) -> bool {
-        // The C reads the trace gate and captures the start time before the
-        // seq==0 short-circuit (lg1xx_winsys.c:1439 to :1440).
+        Self::wait_optional(Some(self), timeout_ns)
+    }
+
+    /// A missing fence or sequence zero signals immediately (`lg1xx_winsys.c:1443`).
+    /// A nonzero sequence without a device returns false. C dereferences NULL at `:1456`.
+    #[must_use]
+    pub fn wait_optional(fence: Option<&Self>, timeout_ns: u64) -> bool {
         let trace = wait_trace();
         let t0 = if trace { now_ns() } else { 0 };
 
-        // The C short-circuits a seq==0 fence, already signalled, at
-        // lg1xx_winsys.c:1443, before building the WAIT_CS union, and times the
-        // short-circuit as a signalled wait (:1444 to :1445).
-        if self.seq == 0 {
+        let Some(fence) = fence.filter(|f| f.seq != 0) else {
             if trace {
                 wait_trace_add(&WAIT_CS_STAT, "WAIT_CS", 0, true);
             }
             return true;
-        }
+        };
+        let Some(device) = &fence.device else {
+            return false;
+        };
         // SAFETY: WaitCs is a union of zeroable integer fields, so the zeroed
         // value is valid, matching the C `= {0}` at lg1xx_winsys.c:1438.
         let mut arg = unsafe { mem::zeroed::<WaitCs>() };
-        arg.r#in.handle = self.seq;
+        arg.r#in.handle = fence.seq;
         arg.r#in.timeout = wait_deadline(timeout_ns);
-        arg.r#in.ip_type = self.ip_type;
+        arg.r#in.ip_type = fence.ip_type();
         arg.r#in.ip_instance = 0;
         arg.r#in.ring = 0;
-        arg.r#in.ctx_id = self.ctx_id;
+        arg.r#in.ctx_id = fence.ctx_id;
 
         // SAFETY: the request matches the gsgpu WAIT_CS numbering and the
         // argument pointer is a live WaitCs the kernel reads and writes, matching
@@ -153,7 +150,7 @@ impl Fence {
         // times it and prints the diagnostic through the log sink.
         if let Err(errno) = unsafe {
             lg1xx_ioctl(
-                &self.device.fd,
+                &device.fd,
                 DRM_IOCTL_GSGPU_WAIT_CS,
                 core::ptr::from_mut(&mut arg).cast::<c_void>(),
             )
@@ -199,8 +196,8 @@ impl Fence {
     /// goes through the gsgpu `FENCE_TO_HANDLE` ioctl with
     /// `GSGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD` (`:1533` to `:1540`), the kernel
     /// returns the `sync_file` fd in `out.handle`, and the C casts it to int
-    /// (`:1547`). The C guards `!fence || !fence->ws` (`:1524`), the reference
-    /// and the owned `Arc<Device>` carry it. The fence is identified by the full
+    /// (`:1547`). Without a device the export returns -1 even for sequence zero
+    /// (`:1524`). The fence is identified by the full
     /// `(ctx_id, ip_type, ip_instance, ring, seq_no)` tuple, not just seq, the
     /// C comment (`:1530` to `:1532`). The C `fprintf` diagnostic (`:1542`)
     /// prints through the log sink on the failure branch.
@@ -211,17 +208,20 @@ impl Fence {
         reason = "the C casts the u32 out handle to int at lg1xx_winsys.c:1547, the as cast mirrors it"
     )]
     pub fn export_sync_file(&self) -> i32 {
+        let Some(device) = &self.device else {
+            return -1;
+        };
         // The C short-circuits a seq==0 fence, already signalled, at
         // lg1xx_winsys.c:1527 to :1528, before building the FENCE_TO_HANDLE union.
         if self.seq == 0 {
-            return self.device.export_signalled_sync_file();
+            return device.export_signalled_sync_file();
         }
         // SAFETY: FenceToHandle is a union of zeroable integer fields, so the
         // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:1521.
         let mut fh = unsafe { mem::zeroed::<FenceToHandle>() };
         // The C fills the in fence at :1533 to :1537 and the what at :1538.
         fh.r#in.fence.ctx_id = self.ctx_id;
-        fh.r#in.fence.ip_type = self.ip_type;
+        fh.r#in.fence.ip_type = self.ip_type();
         fh.r#in.fence.ip_instance = 0;
         fh.r#in.fence.ring = 0;
         fh.r#in.fence.seq_no = self.seq;
@@ -233,7 +233,7 @@ impl Fence {
         // prints it through the log sink.
         if let Err(errno) = unsafe {
             lg1xx_ioctl(
-                &self.device.fd,
+                &device.fd,
                 DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
                 core::ptr::from_mut(&mut fh).cast::<c_void>(),
             )
@@ -254,10 +254,9 @@ impl Fence {
     /// export the fence as a `drm_syncobj` handle through the gsgpu
     /// `FENCE_TO_HANDLE` ioctl with `GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ`. A `seq`
     /// of zero is "already signalled" and mints a SIGNALED syncobj so a
-    /// `SYNCOBJ_IN` wait on it is a no-op (`:1641` to `:1644`). The C guards
-    /// `!fence || !fence->ws` (`:1638`), the reference and the owned `Arc<Device>`
-    /// carry it. The C casts the out handle to int (`:1660`). The C `fprintf`
-    /// diagnostic (`:1655`) prints through the log sink on the failure branch.
+    /// `SYNCOBJ_IN` wait on it is a no-op (`:1641` to `:1644`). Without a device
+    /// the export returns -1 (`:1638`). The C casts the out handle to int (`:1660`).
+    /// The log sink prints the C diagnostic (`:1655`) on failure.
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -265,17 +264,20 @@ impl Fence {
         reason = "the C casts the u32 out handle to int at lg1xx_winsys.c:1660, the as cast mirrors it"
     )]
     pub fn export_syncobj(&self) -> i32 {
+        let Some(device) = &self.device else {
+            return -1;
+        };
         // The C mints a SIGNALED syncobj for a seq==0 fence at
         // lg1xx_winsys.c:1643 to :1644, before building the FENCE_TO_HANDLE union.
         if self.seq == 0 {
-            return self.device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
+            return device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
         }
         // SAFETY: FenceToHandle is a union of zeroable integer fields, so the
         // zeroed value is valid, matching the C `= {0}` at lg1xx_winsys.c:1635.
         let mut fh = unsafe { mem::zeroed::<FenceToHandle>() };
         // The C fills the in fence at :1646 to :1650 and the what at :1651.
         fh.r#in.fence.ctx_id = self.ctx_id;
-        fh.r#in.fence.ip_type = self.ip_type;
+        fh.r#in.fence.ip_type = self.ip_type();
         fh.r#in.fence.ip_instance = 0;
         fh.r#in.fence.ring = 0;
         fh.r#in.fence.seq_no = self.seq;
@@ -287,7 +289,7 @@ impl Fence {
         // prints it through the log sink.
         if let Err(errno) = unsafe {
             lg1xx_ioctl(
-                &self.device.fd,
+                &device.fd,
                 DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
                 core::ptr::from_mut(&mut fh).cast::<c_void>(),
             )
@@ -310,11 +312,9 @@ impl Fence {
     /// `:1682`), the C inlines this rather than calling
     /// `lg1xx_winsys_export_signalled_sync_file`, so the port inlines it too. A
     /// `seq` of one or more goes through the gsgpu `FENCE_TO_HANDLE` ioctl with
-    /// `GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD` (`:1684` to `:1691`). The C guards
-    /// `!fence || !fence->ws` (`:1670`), the reference and the owned
-    /// `Arc<Device>` carry it. The C casts the out handle to int (`:1698`). The
-    /// C `fprintf` diagnostic (`:1693`) prints through the log sink on the
-    /// failure branch.
+    /// `GSGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD` (`:1684` to `:1691`). Without a
+    /// device the export returns -1 (`:1670`). The C casts the out handle to int
+    /// (`:1698`) and prints a diagnostic on failure (`:1693`).
     #[must_use]
     #[expect(
         clippy::as_conversions,
@@ -323,13 +323,16 @@ impl Fence {
         reason = "the C casts the non-negative handle to uint32_t and the u32 out handle to int at lg1xx_winsys.c:1679, :1680 and :1698, the as casts mirror them"
     )]
     pub fn export_syncobj_fd(&self) -> i32 {
+        let Some(device) = &self.device else {
+            return -1;
+        };
         if self.seq == 0 {
-            let handle = self.device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
+            let handle = device.syncobj_create(DRM_SYNCOBJ_CREATE_SIGNALED);
             if handle < 0 {
                 return -1;
             }
-            let fd = self.device.syncobj_export_sync_file(handle as u32);
-            self.device.syncobj_destroy(handle as u32);
+            let fd = device.syncobj_export_sync_file(handle as u32);
+            device.syncobj_destroy(handle as u32);
             return fd;
         }
         // SAFETY: FenceToHandle is a union of zeroable integer fields, so the
@@ -337,7 +340,7 @@ impl Fence {
         let mut fh = unsafe { mem::zeroed::<FenceToHandle>() };
         // The C fills the in fence at :1684 to :1688 and the what at :1689.
         fh.r#in.fence.ctx_id = self.ctx_id;
-        fh.r#in.fence.ip_type = self.ip_type;
+        fh.r#in.fence.ip_type = self.ip_type();
         fh.r#in.fence.ip_instance = 0;
         fh.r#in.fence.ring = 0;
         fh.r#in.fence.seq_no = self.seq;
@@ -349,7 +352,7 @@ impl Fence {
         // prints it through the log sink.
         if let Err(errno) = unsafe {
             lg1xx_ioctl(
-                &self.device.fd,
+                &device.fd,
                 DRM_IOCTL_GSGPU_FENCE_TO_HANDLE,
                 core::ptr::from_mut(&mut fh).cast::<c_void>(),
             )
@@ -371,13 +374,6 @@ impl Fence {
     #[cfg(test)]
     pub(crate) fn ctx_id(&self) -> u32 {
         self.ctx_id
-    }
-
-    /// Test-only: the ip type field, so the `last_submit_fence` test in
-    /// device.rs can assert the fields the recorded fence carries.
-    #[cfg(test)]
-    pub(crate) fn ip_type(&self) -> u32 {
-        self.ip_type
     }
 }
 
@@ -488,25 +484,27 @@ mod tests {
         let (_device, ctx) = fence_ctx();
         let fence = Fence::create(&ctx, 42);
         assert_eq!(fence.ctx_id, 7);
-        assert_eq!(fence.ip_type, GSGPU_HW_IP_GFX);
+        assert_eq!(fence.ip_type(), GSGPU_HW_IP_GFX);
         assert_eq!(fence.seq, 42);
-        assert!(Arc::ptr_eq(&fence.device, ctx.winsys()));
+        assert!(Arc::ptr_eq(fence.device.as_ref().unwrap(), ctx.winsys()));
     }
 
-    /// `set_ip_type` sets the target ring, mirroring the C
-    /// `lg1xx_fence_set_ip_type` at `lg1xx_winsys.c:1399`. The C caller at
-    /// `lg1xx_context.c:989` to `:990` creates the fence then mutates it, the
-    /// sole owner, so the `Arc::get_mut` is the Rust form of that mutation.
-    /// Negative control: dropping the assignment leaves the GFX default, failing
-    /// the assert.
+    #[test]
+    fn wait_rejects_nonzero_seq_without_device() {
+        let fence = Fence::create_optional(None, u64::MAX);
+        assert!(fence.device.is_none());
+        assert_eq!(fence.ctx_id, 0);
+        assert_eq!(fence.ip_type(), GSGPU_HW_IP_GFX);
+        assert!(!fence.wait(0));
+    }
+
     #[test]
     fn set_ip_type_sets_the_ip_type() {
         let (_device, ctx) = fence_ctx();
-        let mut fence = Fence::create(&ctx, 1);
-        Arc::get_mut(&mut fence)
-            .expect("a freshly created fence is the sole Arc owner")
-            .set_ip_type(GSGPU_HW_IP_DMA);
-        assert_eq!(fence.ip_type, GSGPU_HW_IP_DMA);
+        let fence = Fence::create(&ctx, 1);
+        let shared = Arc::clone(&fence);
+        fence.set_ip_type(GSGPU_HW_IP_DMA);
+        assert_eq!(shared.ip_type(), GSGPU_HW_IP_DMA);
     }
 
     /// `get_seq` returns the wrapped seq, mirroring the C

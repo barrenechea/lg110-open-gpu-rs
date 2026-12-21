@@ -437,11 +437,13 @@ void lg1xx_rs_ctx_bo_list_add(lg1xx_rs_ctx *ctx, lg1xx_rs_bo *bo);
  * and fence BOs and the registered global BOs and CREATEs it once. */
 uint32_t lg1xx_rs_ctx_bo_list_create(lg1xx_rs_ctx *ctx);
 
-/* Create a fence, mirroring the C lg1xx_fence_create (lg1xx_winsys.c:1346).
- * Wraps the submission seq in a fence over the context, the device and ctx id
- * from the ctx, the ip type GFX and the refcnt 1, the Arc strong count. The C
- * guards a NULL ctx, the Rust Fence::create takes a &Ctx, the reference type
- * carries that guard, so the caller passes a non-NULL ctx. */
+/* Fence creation, last-submit lookup and assignment to a new slot each
+ * give the caller one reference on a non-NULL result. Serialize calls on
+ * the same fence or slot. Release each reference once by destroying it or
+ * replacing the slot. */
+
+/* Create a GFX fence for seq. A NULL context gives it no device and
+ * context ID zero (lg1xx_winsys.c:1353). Allocation failure aborts. */
 lg1xx_rs_fence *lg1xx_rs_fence_create(const lg1xx_rs_ctx *ctx, uint64_t seq);
 
 /* Destroy a fence, mirroring the C lg1xx_fence_destroy (lg1xx_winsys.c:1406).
@@ -450,20 +452,20 @@ lg1xx_rs_fence *lg1xx_rs_fence_create(const lg1xx_rs_ctx *ctx, uint64_t seq);
  * and FREE. */
 void lg1xx_rs_fence_destroy(lg1xx_rs_fence *fence);
 
-/* Move a fence reference into a slot, mirroring the C lg1xx_fence_reference
- * (lg1xx_winsys.c:1419). Returns early when the slot already holds src, the C
- * old == src arm, else stores src and releases the old, the C refcnt dance. */
+/* Retain src in the writable slot and release the old reference.
+ * NULL clears the slot. Self-assignment leaves it unchanged
+ * (lg1xx_winsys.c:1423). */
 void lg1xx_rs_fence_reference(lg1xx_rs_fence **dst, lg1xx_rs_fence *src);
 
-/* Set the target ring for a fence, mirroring the C lg1xx_fence_set_ip_type
- * (lg1xx_winsys.c:1399). A NULL handle is a no-op, the C if (fence) guard. Sets
- * the ip type (GFX or DMA) for this fence's WAIT_CS. */
+/* Set the ring for all references to this fence. NULL is a no-op
+ * (lg1xx_winsys.c:1399). */
 void lg1xx_rs_fence_set_ip_type(lg1xx_rs_fence *fence, uint32_t ip_type);
 
-/* Wait for a fence, mirroring the C lg1xx_fence_wait (lg1xx_winsys.c:1436). A
- * NULL handle or a seq of zero is already signalled and returns true without
- * the ioctl, the C !fence || seq == 0 guard. A zero timeout defaults to three
- * seconds from now. Returns true if signalled. */
+/* NULL and sequence zero count as successful waits without an ioctl
+ * (lg1xx_winsys.c:1443). A nonzero sequence without a device returns
+ * false. Zero defaults to three seconds from now. Finite nonzero timeouts
+ * are absolute CLOCK_MONOTONIC deadlines in nanoseconds. The kernel treats
+ * values with bit 63 set as infinite (gsgpu_gem.c:447-458). */
 bool lg1xx_rs_fence_wait(const lg1xx_rs_fence *fence, uint64_t timeout_ns);
 
 /* Return the submission sequence a fence wraps, mirroring the C
@@ -474,19 +476,22 @@ uint64_t lg1xx_rs_fence_get_seq(const lg1xx_rs_fence *fence);
 /* Export a fence as a sync_file fd, mirroring the C lg1xx_fence_export_sync_file
  * (lg1xx_winsys.c:1519). A seq of zero is already signalled and exports through
  * the signalled sync-file path, a seq of one or more goes through the gsgpu
- * FENCE_TO_HANDLE ioctl. A NULL handle returns -1, the C !fence arm. */
+ * FENCE_TO_HANDLE ioctl. NULL or a fence without a device returns -1
+ * even for sequence zero (lg1xx_winsys.c:1524). */
 int lg1xx_rs_fence_export_sync_file(const lg1xx_rs_fence *fence);
 
 /* Export a fence as a drm_syncobj handle, mirroring the C
  * lg1xx_fence_export_syncobj (lg1xx_winsys.c:1633). A seq of zero mints a
  * SIGNALED syncobj, a seq of one or more goes through the gsgpu FENCE_TO_HANDLE
- * ioctl. A NULL handle returns -1, the C !fence arm. */
+ * ioctl. NULL or a fence without a device returns -1 even for sequence
+ * zero (lg1xx_winsys.c:1638). */
 int lg1xx_rs_fence_export_syncobj(const lg1xx_rs_fence *fence);
 
 /* Export a fence as a syncobj fd, mirroring the C lg1xx_fence_export_syncobj_fd
  * (lg1xx_winsys.c:1665). A seq of zero mints a SIGNALED syncobj and exports it as
  * a sync_file fd, a seq of one or more goes through the gsgpu FENCE_TO_HANDLE
- * ioctl. A NULL handle returns -1, the C !fence arm. */
+ * ioctl. NULL or a fence without a device returns -1 even for sequence
+ * zero (lg1xx_winsys.c:1670). */
 int lg1xx_rs_fence_export_syncobj_fd(const lg1xx_rs_fence *fence);
 
 /* Create a command stream, mirroring the C lg1xx_cs_create

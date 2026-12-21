@@ -218,6 +218,7 @@ const SUBMIT_SYNC: &str = "submit_sync";
 const SUBMIT_CAPACITY: &str = "submit_capacity";
 const SUBMIT_UPDATE_FAIL: &str = "submit_update_fail";
 const CS_SUBMIT_FAIL: &str = "cs_submit_fail";
+const FENCE_WAIT: &str = "fence_wait";
 
 const UPDATE_FAIL: Scenario = Scenario {
     name: SUBMIT_UPDATE_FAIL,
@@ -801,6 +802,27 @@ const SCENARIOS: &[Scenario] = &[
         ioctl_lines: 25,
         failed_lines: &[(15, 5)],
         ..UPDATE_FAIL
+    },
+    Scenario {
+        fault: Some("WAIT_CS:*:3:5"),
+        failed_lines: &[(13, 5)],
+        ..map_scenario(
+            FENCE_WAIT,
+            22,
+            &[
+                "ctx_id",
+                "null_done",
+                "empty_done",
+                "zero_done",
+                "gfx_done",
+                "busy",
+                "retained_seq",
+                "failed",
+                "recovered",
+                "untraced_done",
+                "released",
+            ],
+        )
     },
 ];
 
@@ -1562,6 +1584,7 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         | "ctx_list"
         | "ctx_list_retry"
         | "ctx_list_destroy_fail"
+        | FENCE_WAIT
         | SUBMIT_LIVE => &[Map("1"), Unmap("1")],
         CS_RING | CS_BOS | CS_FLUSH | SUBMIT_SYNC => &[
             Map("1"),
@@ -1594,7 +1617,7 @@ fn uses_context(name: &str) -> bool {
         || name.starts_with("cs_")
         || matches!(
             name,
-            SUBMIT_LIVE | SUBMIT_SYNC | SUBMIT_CAPACITY | SUBMIT_UPDATE_FAIL
+            SUBMIT_LIVE | SUBMIT_SYNC | SUBMIT_CAPACITY | SUBMIT_UPDATE_FAIL | FENCE_WAIT
         )
 }
 
@@ -1632,6 +1655,9 @@ fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
     if addresses != expected {
         return Err(format!("ring VAs {addresses:#x?}, expected {expected:#x?}"));
     }
+    if name == FENCE_WAIT {
+        check_fence_waits(record)?;
+    }
     let submissions = match name {
         CS_FLUSH | SUBMIT_UPDATE_FAIL | CS_SUBMIT_FAIL => 3,
         SUBMIT_SYNC => 6,
@@ -1639,6 +1665,32 @@ fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
         _ => return check_ctx_lists(record, name),
     };
     check_submissions(record, name, submissions)
+}
+
+fn check_fence_waits(record: &str) -> Result<(), String> {
+    let seq = 0x1_0000_0077_u64;
+    let expected = [
+        (45_000_000_123, 0, "status=0 ret=0 errno=0"),
+        (0x2_0000_0022, 2, "status=1 ret=0 errno=0"),
+        (0x3_0000_0033, 2, "ret=-1 errno=5"),
+        (u64::MAX, 2, "status=0 ret=0 errno=0"),
+        (1, 2, "status=0 ret=0 errno=0"),
+    ]
+    .map(|(timeout, ip, result)| {
+        format!(
+            "ioctl WAIT_CS fd=dup handle={seq} timeout={timeout} ip={ip} instance=0 ring=0 ctx=71 {result}"
+        )
+    });
+    let waits: Vec<_> = record
+        .lines()
+        .filter(|line| line.starts_with("ioctl WAIT_CS "))
+        .collect();
+    if waits != expected {
+        return Err(format!(
+            "expected WAIT_CS records {expected:?}, got {waits:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(), String> {
@@ -1898,6 +1950,7 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&c.stderr);
         let alloc_fail = usize::from(scenario.name == "ctx_alloc_fail");
         let list_fail = usize::from(scenario.name == "ctx_list_retry");
+        let traced = usize::from(scenario.name == FENCE_WAIT);
         let map_fail = match scenario.name {
             CS_DMA_RETRY => 2,
             "ctx_cpu_fail" | "ctx_mmap_fail" | CS_CREATE_RETRY | SUBMIT_LIVE => 1,
@@ -1908,6 +1961,12 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
             ("S4 bo map FAILED", map_fail),
             ("lg1xx: CTX(ALLOC) failed:", alloc_fail),
             ("lg1xx: ctx BO_LIST(CREATE) failed:", list_fail),
+            ("lg1xx: WAIT_CS failed:", traced),
+            ("[wait-trace] WAIT_CS call=", 7 * traced),
+            (
+                "[wait-trace] SUMMARY WAIT_CS total_calls=7 total_ms=0 timeout_count=2",
+                traced,
+            ),
             (
                 "lg1xx: ctx BO_LIST(UPDATE) failed:",
                 usize::from(scenario.name == SUBMIT_UPDATE_FAIL),

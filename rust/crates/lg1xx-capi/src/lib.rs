@@ -101,6 +101,11 @@
 //! it came from lives. Every entry that borrows a device handle takes either
 //! kind. Call `lg1xx_rs_device_destroy` once per `lg1xx_rs_device_new`.
 //!
+//! A fence handle owns one reference from `lg1xx_rs_fence_create`,
+//! `lg1xx_rs_device_last_submit_fence` or a slot set by `lg1xx_rs_fence_reference`.
+//! Serialize calls on the same fence or slot. Release each reference once by
+//! destroying it or replacing the slot.
+//!
 //! No panic crosses an `extern "C"` entry (`RUST_PORT.md` 4.2): each entry is
 //! `catch_unwind`-free by construction, with no `unwrap`, `expect` or indexing
 //! panic on external input, and returns the C error convention, a NULL handle on
@@ -1246,70 +1251,41 @@ pub unsafe extern "C" fn lg1xx_rs_ctx_bo_list_create(ctx: *mut Ctx) -> u32 {
     unsafe { (*ctx).bo_list_create() }
 }
 
-/// Create a fence over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_create` (`lg1xx_winsys.c:1346`): wrap the
-/// submission `seq` in a fence over the context. The C sets `ws` from
-/// `lg1xx_ctx_winsys` (`:1353`) and `ctx_id` from `lg1xx_ctx_id` (`:1354`), each
-/// guarded on a NULL ctx, the reference type carries that guard, and sets
-/// `ip_type` to GFX (`:1355`), `seq` (`:1356`) and `refcnt` to 1 (`:1357`), the
-/// `Arc` strong count. The C `!f` calloc guard (`:1350`) is the `Arc`
-/// allocation, which the global allocator aborts on rather than returning a
-/// null.
+/// Create a GFX fence for `seq`. A NULL context gives it no device and
+/// context ID zero (`lg1xx_winsys.c:1353` to `:1355`). Allocation failure aborts.
 ///
 /// # Safety
 ///
-/// `ctx` must be a valid context handle returned by [`lg1xx_rs_ctx_create`] and
-/// not yet destroyed. The C guards a NULL ctx at `:1353` and `:1354`, but the
-/// Rust [`Fence::create`] takes a `&Ctx`, the reference type carries that
-/// guard, so the caller passes a non-NULL ctx. The caller owns the returned
-/// handle and releases it with [`lg1xx_rs_fence_destroy`].
+/// `ctx` must be NULL or a live context handle for the duration of the call.
+/// The caller owns the returned fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_create(ctx: *const Ctx, seq: u64) -> *mut Fence {
-    // SAFETY: ctx is a valid context handle per the contract, so the deref is
-    // valid and Fence::create derives the device and ctx id from it.
-    arc_into_raw_mut(unsafe { Fence::create(&*ctx, seq) })
+    // SAFETY: ctx is NULL or points to a live context for this call.
+    let ctx = unsafe { ctx.as_ref() };
+    arc_into_raw_mut(Fence::create_optional(ctx, seq))
 }
 
-/// Destroy a fence over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_destroy` (`lg1xx_winsys.c:1406`). A NULL handle is
-/// a no-op, the C `if (!fence) return` (`:1408`). Releases the [`Arc`] reference
-/// the create stored, so at a zero strong count the [`Fence`] allocation frees,
-/// matching the C `--refcnt` and `FREE` (`:1412`, `:1415`). The C
-/// `assert(fence->refcnt > 0)` (`:1411`) is carried by the `Arc`. The fence
-/// holds no resource to release, the C `FREE` is the struct drop.
+/// Release one fence reference. NULL is a no-op (`lg1xx_winsys.c:1408`).
 ///
 /// # Safety
 ///
-/// `fence` must be NULL or a valid fence handle returned by [`lg1xx_rs_fence_create`]
-/// and not yet destroyed. The NULL arm returns without a reclaim. The non-NULL
-/// arm releases the Arc.
+/// `fence` must be NULL or an owned fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_destroy(fence: *mut Fence) {
     if fence.is_null() {
         return;
     }
-    // SAFETY: fence is non-NULL per the check above and points to the Arc the
-    // create stored, so from_raw reclaims it and the drop frees the allocation
-    // at a zero strong count.
+    // SAFETY: the handle owns one reference from Arc::into_raw.
     unsafe { drop(Arc::from_raw(fence)) };
 }
 
-/// Move a fence reference into a slot over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_reference` (`lg1xx_winsys.c:1419`): the C reads
-/// the old (`:1421`), returns early when the slot already holds `src` (`:1423`),
-/// increments `src`'s refcnt (`:1427`), stores `src` (`:1429`) and destroys the
-/// old (`:1432`). The port returns early on the same pointer equality, clones
-/// `src`'s Arc for the slot, the refcount increment, and moves it in through
-/// [`lg1xx_fence_reference`], which drops the old, the destroy.
+/// Retain `src` in the slot and release its old reference. Self-assignment
+/// leaves the slot unchanged (`lg1xx_winsys.c:1423`).
 ///
 /// # Safety
 ///
-/// `dst` must be a valid pointer to a slot holding NULL or a valid fence handle,
-/// and `src` must be NULL or a valid fence handle. The C assumes a valid `dst`
-/// and reads `*dst` with no NULL check (`:1421`).
+/// `dst` must point to an exclusively accessible slot holding NULL or an
+/// owned fence handle. `src` must be NULL or a live fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_reference(dst: *mut *mut Fence, src: *mut Fence) {
     // SAFETY: dst is a valid slot pointer per the contract, so the read is sound.
@@ -1346,69 +1322,32 @@ pub unsafe extern "C" fn lg1xx_rs_fence_reference(dst: *mut *mut Fence, src: *mu
     }
 }
 
-/// Set the target ring for a fence over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_set_ip_type` (`lg1xx_winsys.c:1399`): set the
-/// target ring (GFX or DMA) for this fence's `WAIT_CS`. The C guards `!fence`
-/// at `:1401`, the NULL check carries it. The C mutates `fence->ip_type`
-/// through the pointer with no refcnt check (`:1402`). The `Arc` `get_mut`
-/// yields the sole owner, and the C caller mutates a freshly created fence, the
-/// sole owner (`lg1xx_context.c:989` to `:990`), so this is the Rust form of
-/// that mutation. A shared fence is a no-op, the `get_mut` returns None and the
-/// port skips the write, while the C mutates regardless, a divergence. Fences
-/// reach a shared owner through `lg1xx_fence_reference` (`lg1xx_screen.c:1513`),
-/// so a caller that references a fence and then sets its ip type would diverge,
-/// the C writing and the port skipping, though no current caller does both.
+/// Set the ring for all references to this fence. NULL is a no-op
+/// (`lg1xx_winsys.c:1399` to `:1402`).
 ///
 /// # Safety
 ///
-/// `fence` must be NULL or a valid fence handle returned by [`lg1xx_rs_fence_create`]
-/// and not yet destroyed. The NULL arm returns without a reclaim. The non-NULL
-/// arm reclaims the Arc, sets the ip type through the sole owner and hands the
-/// handle back.
+/// `fence` must be NULL or a live fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_set_ip_type(fence: *mut Fence, ip_type: u32) {
-    if fence.is_null() {
-        return;
+    // SAFETY: fence is NULL or points to a live fence for this call.
+    if let Some(fence) = unsafe { fence.as_ref() } {
+        fence.set_ip_type(ip_type);
     }
-    // SAFETY: fence is non-NULL per the check above and points to the Arc the
-    // create stored, so from_raw reclaims it.
-    let mut arc = unsafe { Arc::from_raw(fence) };
-    // The C mutates fence->ip_type through the pointer (lg1xx_winsys.c:1402).
-    // The Arc get_mut yields the sole owner. The C caller mutates a freshly
-    // created fence, the sole owner (lg1xx_context.c:989 to :990).
-    if let Some(f) = Arc::get_mut(&mut arc) {
-        f.set_ip_type(ip_type);
-    }
-    // into_raw hands the handle back so the caller keeps using the original
-    // pointer, the C set-ip-type leaves the handle unchanged.
-    let _ = Arc::into_raw(arc);
 }
 
-/// Wait for a fence over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_wait` (`lg1xx_winsys.c:1436`): wait for the
-/// submission to signal. A NULL handle or a `seq` of zero is "already signalled"
-/// and returns true without the ioctl, the C `!fence || fence->seq == 0` guard
-/// (`:1443`), the NULL arm the NULL check and the `seq` arm [`Fence::wait`]. The
-/// C builds the `WAIT_CS` union (`:1449` to `:1454`), defaults a zero timeout to
-/// three seconds from now (`:1450`), fires the ioctl on the device fd (`:1456`)
-/// and returns `out.status == 0` (`:1469`). The C gates the failure on `if (r)`
-/// (`:1457`), the port carries the C failure.
+/// Wait for completion. NULL and sequence zero count as successful waits
+/// without an ioctl (`lg1xx_winsys.c:1443`). A nonzero sequence without a
+/// device returns false where C dereferences a NULL pointer (`:1456`).
 ///
 /// # Safety
 ///
-/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
-/// arm returns true without a deref. The non-NULL arm reads the seq and fires
-/// the ioctl through [`Fence::wait`].
+/// `fence` must be NULL or a live fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_wait(fence: *const Fence, timeout_ns: u64) -> bool {
-    if fence.is_null() {
-        return true;
-    }
-    // SAFETY: fence is non-NULL per the check above, so the deref is valid and
-    // wait reads the seq and fires the WAIT_CS ioctl.
-    unsafe { (*fence).wait(timeout_ns) }
+    // SAFETY: fence is NULL or points to a live fence for this call.
+    let fence = unsafe { fence.as_ref() };
+    Fence::wait_optional(fence, timeout_ns)
 }
 
 /// Return the submission sequence a fence wraps over the C ABI.
@@ -1431,90 +1370,48 @@ pub unsafe extern "C" fn lg1xx_rs_fence_get_seq(fence: *const Fence) -> u64 {
     unsafe { (*fence).get_seq() }
 }
 
-/// Export a fence as a `sync_file` fd over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_export_sync_file` (`lg1xx_winsys.c:1519`): a
-/// `seq` of zero is "never submitted", already signalled, and exports through
-/// [`lg1xx_rs_device_export_signalled_sync_file`] (`:1527` to `:1528`), a `seq` of
-/// one or more goes through the gsgpu `FENCE_TO_HANDLE` ioctl with
-/// `GET_SYNC_FILE_FD` and the kernel returns the fd in `out.handle` (`:1547`). The
-/// fence is identified by the full `(ctx_id, ip_type, ip_instance, ring, seq_no)`
-/// tuple, not just seq, the C comment (`:1530` to `:1532`). A NULL handle returns
-/// -1, the C `!fence` arm of `if (!fence || !fence->ws) return -1` (`:1524`), the
-/// `!fence->ws` arm carried by the owned `Arc<Device>` the fence holds. The C
-/// takes a mutable pointer but only reads, so this tightens to `*const` like the
-/// `wait` entry, the Rust `export_sync_file` being immutable.
+/// Export a `sync_file` fd. NULL or a fence without a device returns
+/// -1 even for sequence zero (`lg1xx_winsys.c:1524`).
 ///
 /// # Safety
 ///
-/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
-/// arm returns -1 without a deref. The non-NULL arm reads the tuple and fires the
-/// ioctl through [`Fence::export_sync_file`].
+/// `fence` must be NULL or a live fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_export_sync_file(fence: *const Fence) -> c_int {
     if fence.is_null() {
         return -1;
     }
-    // SAFETY: fence is non-NULL per the guard above, so the deref is valid and
-    // export_sync_file reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
-    // lg1xx_fence_export_sync_file (lg1xx_winsys.c:1519).
+    // SAFETY: the non-NULL handle points to a live fence for this call.
     unsafe { (*fence).export_sync_file() }
 }
 
-/// Export a fence as a `drm_syncobj` handle over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_export_syncobj` (`lg1xx_winsys.c:1633`): a `seq` of
-/// zero is "already signalled" and mints a `SIGNALED` syncobj so a `SYNCOBJ_IN`
-/// wait on it is a no-op (`:1641` to `:1644`), a `seq` of one or more goes through
-/// the gsgpu `FENCE_TO_HANDLE` ioctl with `GET_SYNCOBJ` and returns the handle
-/// (`:1660`). A NULL handle returns -1, the C `!fence` arm of
-/// `if (!fence || !fence->ws) return -1` (`:1638`), the `!fence->ws` arm carried by
-/// the owned `Arc<Device>`. The C takes a mutable pointer but only reads, so this
-/// tightens to `*const` like the `wait` entry, the Rust `export_syncobj` being
-/// immutable.
+/// Export a `drm_syncobj` handle. NULL or a fence without a device returns
+/// -1 even for sequence zero (`lg1xx_winsys.c:1638`).
 ///
 /// # Safety
 ///
-/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
-/// arm returns -1 without a deref. The non-NULL arm reads the tuple and fires the
-/// ioctl through [`Fence::export_syncobj`].
+/// `fence` must be NULL or a live fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj(fence: *const Fence) -> c_int {
     if fence.is_null() {
         return -1;
     }
-    // SAFETY: fence is non-NULL per the guard above, so the deref is valid and
-    // export_syncobj reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
-    // lg1xx_fence_export_syncobj (lg1xx_winsys.c:1633).
+    // SAFETY: the non-NULL handle points to a live fence for this call.
     unsafe { (*fence).export_syncobj() }
 }
 
-/// Export a fence as a syncobj fd over the C ABI.
-///
-/// Mirrors the C `lg1xx_fence_export_syncobj_fd` (`lg1xx_winsys.c:1665`): a
-/// `seq` of zero mints a `SIGNALED` syncobj, exports it as a `sync_file` fd and
-/// destroys it (`:1673` to `:1682`), the C inlining this rather than calling
-/// `lg1xx_winsys_export_signalled_sync_file`, and the port inlines it too through
-/// [`Fence::export_syncobj_fd`]. A `seq` of one or more goes through the gsgpu
-/// `FENCE_TO_HANDLE` ioctl with `GET_SYNCOBJ_FD` and returns the fd (`:1698`). A
-/// NULL handle returns -1, the C `!fence` arm of `if (!fence || !fence->ws)
-/// return -1` (`:1670`), the `!fence->ws` arm carried by the owned `Arc<Device>`.
-/// The C takes a mutable pointer but only reads, so this tightens to `*const` like
-/// the `wait` entry, the Rust `export_syncobj_fd` being immutable.
+/// Export a syncobj fd. NULL or a fence without a device returns
+/// -1 even for sequence zero (`lg1xx_winsys.c:1670`).
 ///
 /// # Safety
 ///
-/// `fence` must be NULL or a valid fence handle and not yet destroyed. The NULL
-/// arm returns -1 without a deref. The non-NULL arm reads the tuple and fires the
-/// ioctl through [`Fence::export_syncobj_fd`].
+/// `fence` must be NULL or a live fence handle (see crate docs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_fence_export_syncobj_fd(fence: *const Fence) -> c_int {
     if fence.is_null() {
         return -1;
     }
-    // SAFETY: fence is non-NULL per the guard above, so the deref is valid and
-    // export_syncobj_fd reads the tuple and fires the FENCE_TO_HANDLE ioctl, the C
-    // lg1xx_fence_export_syncobj_fd (lg1xx_winsys.c:1665).
+    // SAFETY: the non-NULL handle points to a live fence for this call.
     unsafe { (*fence).export_syncobj_fd() }
 }
 
@@ -2955,28 +2852,25 @@ mod tests {
         unsafe { lg1xx_rs_device_destroy(dev) };
     }
 
-    /// A NULL fence handle destroys as a no-op, sets as a no-op, waits as true
-    /// and reads the seq as 0, and a reference with a NULL slot and a NULL src
-    /// fires the `old == src` early return, the C `lg1xx_fence_destroy` NULL
-    /// guard (`if (!fence) return`, `lg1xx_winsys.c:1408`), the
-    /// `lg1xx_fence_set_ip_type` NULL guard (`if (fence)`, `:1401`), the
-    /// `lg1xx_fence_wait` NULL guard (`!fence || fence->seq == 0`, `:1443`), the
-    /// `lg1xx_fence_get_seq` NULL arm (`fence ? fence->seq : 0`, `:1478`) and
-    /// the C `lg1xx_fence_reference` `old == src` early return (`:1423`). The
-    /// early return is unobservable through the capi surface, a NULL slot and a
-    /// NULL src leave the slot NULL whether it fires or the fall-through runs,
-    /// so the arm is weak and pins only that the path does not corrupt the slot,
-    /// the same weak note the winsys self-assign test carries (`fence.rs:648`),
-    /// and the `src.is_null()` arm needs a non-NULL old, a `Ctx`, so the capi
-    /// cannot reach it here and the winsys test covers it (`fence.rs:640`). The
-    /// fence create, the reference move and the three operations on a live fence
-    /// need a `Ctx`, which no `/dev/null` device can build through the capi, so
-    /// they join the section 6.4 parity harness as a watch item.
-    ///
-    /// Negative control: dropping the `is_null()` guard in the destroy reclaims
-    /// a null Arc and fails, dropping it in the set-ip-type reclaims a null Arc
-    /// and fails, dropping it in the wait derefs NULL and fails, and dropping it
-    /// in the get-seq derefs NULL and fails.
+    #[test]
+    fn fence_self_assignment_preserves_the_slot_and_count() {
+        let fence = Fence::create_optional(None, 0x1_0000_0077);
+        let mut slot = arc_into_raw_mut(Arc::clone(&fence));
+        let src = slot;
+        assert_eq!(slot.cast_const(), Arc::as_ptr(&fence));
+        assert_eq!(Arc::strong_count(&fence), 2);
+
+        // SAFETY: the slot owns the live reference also borrowed as src.
+        unsafe { lg1xx_rs_fence_reference(&raw mut slot, src) };
+        assert_eq!(slot, src);
+        assert_eq!(Arc::strong_count(&fence), 2);
+
+        // SAFETY: the slot still owns its reference and NULL clears it.
+        unsafe { lg1xx_rs_fence_reference(&raw mut slot, ptr::null_mut()) };
+        assert!(slot.is_null());
+        assert_eq!(Arc::strong_count(&fence), 1);
+    }
+
     #[test]
     fn null_fence_guards_match_the_c() {
         // SAFETY: NULL is a valid fence handle argument, the destroy is a no-op.
@@ -3092,16 +2986,7 @@ mod tests {
         unsafe { lg1xx_rs_device_destroy(dev) };
     }
 
-    /// A NULL fence handle makes the three fence exports return -1, the C `!fence`
-    /// arms of `lg1xx_fence_export_sync_file` (`lg1xx_winsys.c:1524`),
-    /// `lg1xx_fence_export_syncobj` (`:1638`) and `lg1xx_fence_export_syncobj_fd`
-    /// (`:1670`). The C also guards `!fence->ws`, carried by the owned
-    /// `Arc<Device>` the fence holds. The live exports need a `Ctx` to build a
-    /// fence, which no `/dev/null` device can build through the capi, so they join
-    /// the section 6.4 parity harness as a watch item.
-    ///
-    /// Negative control: dropping the `is_null()` guard in any of the three
-    /// derefs NULL and fails.
+    /// Check the NULL guards in `lg1xx_winsys.c:1524`, `:1638` and `:1670`.
     #[test]
     fn null_fence_export_guards_match_the_c() {
         // SAFETY: NULL is a valid fence handle argument, the sync-file export

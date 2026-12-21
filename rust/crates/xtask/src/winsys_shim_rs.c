@@ -247,6 +247,64 @@ lg1xx_ctx_bo_list_create(struct lg1xx_ctx *ctx)
    return lg1xx_rs_ctx_bo_list_create((lg1xx_rs_ctx *)ctx);
 }
 
+struct lg1xx_fence *
+lg1xx_fence_create(struct lg1xx_ctx *ctx, uint64_t seq)
+{
+   return (struct lg1xx_fence *)lg1xx_rs_fence_create(
+      (const lg1xx_rs_ctx *)ctx, seq);
+}
+
+void
+lg1xx_fence_destroy(struct lg1xx_fence *fence)
+{
+   lg1xx_rs_fence_destroy((lg1xx_rs_fence *)fence);
+}
+
+void
+lg1xx_fence_reference(struct lg1xx_fence **dst, struct lg1xx_fence *src)
+{
+   lg1xx_rs_fence *slot = (lg1xx_rs_fence *)*dst;
+
+   lg1xx_rs_fence_reference(&slot, (lg1xx_rs_fence *)src);
+   *dst = (struct lg1xx_fence *)slot;
+}
+
+void
+lg1xx_fence_set_ip_type(struct lg1xx_fence *fence, uint32_t ip_type)
+{
+   lg1xx_rs_fence_set_ip_type((lg1xx_rs_fence *)fence, ip_type);
+}
+
+bool
+lg1xx_fence_wait(struct lg1xx_fence *fence, uint64_t timeout_ns)
+{
+   return lg1xx_rs_fence_wait((const lg1xx_rs_fence *)fence, timeout_ns);
+}
+
+uint64_t
+lg1xx_fence_get_seq(const struct lg1xx_fence *fence)
+{
+   return lg1xx_rs_fence_get_seq((const lg1xx_rs_fence *)fence);
+}
+
+int
+lg1xx_fence_export_sync_file(struct lg1xx_fence *fence)
+{
+   return lg1xx_rs_fence_export_sync_file((const lg1xx_rs_fence *)fence);
+}
+
+int
+lg1xx_fence_export_syncobj(struct lg1xx_fence *fence)
+{
+   return lg1xx_rs_fence_export_syncobj((const lg1xx_rs_fence *)fence);
+}
+
+int
+lg1xx_fence_export_syncobj_fd(struct lg1xx_fence *fence)
+{
+   return lg1xx_rs_fence_export_syncobj_fd((const lg1xx_rs_fence *)fence);
+}
+
 struct lg1xx_cs *
 lg1xx_cs_create(struct lg1xx_winsys *ws, struct lg1xx_ctx *ctx)
 {

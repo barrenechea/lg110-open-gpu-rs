@@ -249,7 +249,7 @@ impl Ctx {
             GSGPU_BO_LIST_OP_CREATE
         };
         bl.r#in.list_handle = handle;
-        // INFALLIBLE: the entry count is at most MAX_BOS + 3, far below u32::MAX.
+        // INFALLIBLE: the larger caller buffer holds 99 entries (submit.rs:47).
         bl.r#in.bo_number = u32::try_from(entries.len()).unwrap_or(u32::MAX);
         // INFALLIBLE: BoListEntry is 8 bytes, far below u32::MAX.
         bl.r#in.bo_info_size = u32::try_from(size_of::<BoListEntry>()).unwrap_or(u32::MAX);

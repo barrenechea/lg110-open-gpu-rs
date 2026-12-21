@@ -207,6 +207,8 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_BO_LIST;
    else if (len[0] == 2 && memcmp(field[0], "CS", 2) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_CS;
+   else if (len[0] == 7 && memcmp(field[0], "WAIT_CS", 7) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_WAIT_CS;
    else
       fail("malformed " FAULT_ENV " rule: ", rule);
    if (!parse_selector(field[1], len[1]) ||
@@ -532,6 +534,23 @@ fake_cs(const char *fd_name, union drm_loonggpu_cs *cs)
 }
 
 static int
+fake_wait_cs(const char *fd_name, union drm_loonggpu_wait_cs *wait)
+{
+   static unsigned successes;
+   const struct drm_loonggpu_wait_cs_in *in = &wait->in;
+
+   line_add("ioctl WAIT_CS fd=%s handle=%llu timeout=%llu ip=%u instance=%u "
+            "ring=%u ctx=%u", fd_name, in->handle, in->timeout, in->ip_type,
+            in->ip_instance, in->ring, in->ctx_id);
+   if (fault_fires(DRM_IOCTL_LOONGGPU_WAIT_CS, 0))
+      return finish_ioctl(fault.err);
+   memset(wait, 0, sizeof(*wait));
+   wait->out.status = ++successes == 2;
+   line_add(" status=%llu", wait->out.status);
+   return finish_ioctl(0);
+}
+
+static int
 fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
 {
    static uint32_t next_handle = FIRST_BO_HANDLE;
@@ -699,6 +718,8 @@ fake_ioctl(int fd, const char *fd_name, unsigned long request, void *arg)
       return fake_bo_list(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_CS)
       return fake_cs(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_WAIT_CS)
+      return fake_wait_cs(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
       return fake_create(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)
