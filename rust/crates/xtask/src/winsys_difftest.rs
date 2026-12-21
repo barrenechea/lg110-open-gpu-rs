@@ -54,6 +54,7 @@ const NEG_WRAP_C: &str = include_str!("winsys_neg_wrap.c");
 
 const C_BINARY: &str = "winsys-c";
 const RUST_BINARY: &str = "winsys-rs";
+const MESA_BINARY: &str = "winsys-mesa";
 const RUST_NEG_BINARY: &str = "winsys-rs-neg";
 
 const DEVICE_INFO_FIELD_PREFIX: &str = "DEVICE_INFO_FIELD(";
@@ -1062,6 +1063,7 @@ impl Target {
 struct Binaries {
     c: PathBuf,
     rust: PathBuf,
+    mesa: Option<PathBuf>,
     rust_neg: PathBuf,
 }
 
@@ -1381,7 +1383,32 @@ fn build_binaries(
         Some(&neg_wrap),
         &capi,
     )?;
-    Ok(Binaries { c, rust, rust_neg })
+    let mesa = match target {
+        Target::Host => None,
+        Target::LoongArch => {
+            use std::os::unix::fs::MetadataExt;
+            let archive = mesa::archive(paths)?;
+            let cargo_file = capi.0.metadata()?;
+            let mesa_file = archive.metadata()?;
+            if (mesa_file.dev(), mesa_file.ino()) == (cargo_file.dev(), cargo_file.ino()) {
+                return Err(format!("{MESA_BINARY} would link the Cargo archive").into());
+            }
+            let mesa_capi = (archive, capi.1);
+            Some(link_rust(
+                &cc,
+                bin.join(MESA_BINARY),
+                &harness,
+                None,
+                &mesa_capi,
+            )?)
+        }
+    };
+    Ok(Binaries {
+        c,
+        rust,
+        mesa,
+        rust_neg,
+    })
 }
 
 /// Fails unless a binary defines `defines` and does not define `lacks`.
@@ -2542,6 +2569,7 @@ fn compare_records(
     scenario: &Scenario,
     c: &Record,
     rust: &Record,
+    binary: &str,
 ) -> Result<(), Box<dyn Error>> {
     check_reach(&c.text, scenario).map_err(|err| {
         format!(
@@ -2608,7 +2636,7 @@ fn compare_records(
         ""
     };
     eprintln!(
-        "  {} on {}: records match{note}",
+        "  {} on {} with {binary}: records match{note}",
         scenario.name,
         target.name()
     );
@@ -2739,14 +2767,35 @@ fn run_target(
     check_generated_records(paths, target, flags, work, &source)
         .map_err(|err| format!("{} on {}: {err}", source.display(), target.name()))?;
     check_side(paths, target, &binaries.c, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL)?;
-    for rust in [&binaries.rust, &binaries.rust_neg] {
-        check_side(paths, target, rust, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL)?;
+    let mut candidates = vec![(RUST_BINARY, &binaries.rust)];
+    if matches!(target, Target::LoongArch) {
+        let mesa = binaries
+            .mesa
+            .as_ref()
+            .ok_or_else(|| format!("missing {MESA_BINARY}"))?;
+        if mesa == &binaries.rust {
+            return Err(format!("{MESA_BINARY} shares a path with {RUST_BINARY}").into());
+        }
+        candidates.push((MESA_BINARY, mesa));
     }
+    for &(_, binary) in &candidates {
+        check_side(paths, target, binary, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL)?;
+    }
+    check_side(
+        paths,
+        target,
+        &binaries.rust_neg,
+        RUST_SIDE_SYMBOL,
+        C_SIDE_SYMBOL,
+    )?;
     let mut c_records = Vec::new();
     for scenario in SCENARIOS {
         let c = run_scenario(paths, target, work, &binaries.c, scenario)?;
-        let rust = run_scenario(paths, target, work, &binaries.rust, scenario)?;
-        compare_records(target, scenario, &c, &rust)?;
+        for &(name, binary) in &candidates {
+            let rust = run_scenario(paths, target, work, binary, scenario)?;
+            compare_records(target, scenario, &c, &rust, name)
+                .map_err(|err| format!("{name}: {err}"))?;
+        }
         c_records.push((scenario.name, c));
     }
     let c_record = |name: &str| {
@@ -2802,7 +2851,15 @@ fn run_target(
         .ok_or_else(|| format!("no {NEG_SCENARIO} scenario for the negative control"))?;
     let c = c_record(NEG_SCENARIO)?;
     let neg = run_scenario(paths, target, work, &binaries.rust_neg, scenario)?;
-    check_negative(target, c, &neg)
+    check_negative(target, c, &neg)?;
+    if matches!(target, Target::LoongArch) {
+        eprintln!(
+            "winsys-difftest: {MESA_BINARY} matches {} scenarios on {}",
+            SCENARIOS.len(),
+            target.name()
+        );
+    }
+    Ok(())
 }
 
 /// Writes the harness sources and runs every target in the work dir.

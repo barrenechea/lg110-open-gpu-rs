@@ -78,7 +78,7 @@ pub(crate) const MESA_C_DEFINES: &[&str] = &[
     "-DHAVE_STRUCT_TIMESPEC",
 ];
 /// The driver source dir under the Mesa source tree.
-const DRV_DIR: &str = "src/gallium/drivers/lg1xx";
+pub(crate) const DRV_DIR: &str = "src/gallium/drivers/lg1xx";
 /// The ACO translation units compiled with the C++ cross compiler, the C++
 /// reference objects.
 const ACO_UNITS: &[&str] = &[

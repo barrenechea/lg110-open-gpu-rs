@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,8 +6,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{OVERLAY_DIR, Target, WINSYS_DIR};
-use crate::parity::{MESA_BUILD, MESA_SRC};
+use super::{CAPI_TARGET, OVERLAY_DIR, Target, WINSYS_DIR};
+use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
 
 pub(super) const UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
@@ -15,6 +16,94 @@ const HEADERS: [(&str, &str); 3] = [
     (WINSYS_DIR, "lg1xx_vamgr.h"),
     ("include", "drm-uapi/loonggpu_drm.h"),
 ];
+
+pub(super) fn archive(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
+    let build = paths.repo.join(MESA_BUILD);
+    let lib = build.join(DRV_DIR).join(format!("lib{CAPI_TARGET}.a"));
+    let marker = paths.repo.join(Paths::DEV_ENV).join(".setup.sha256");
+    for file in [&marker, &lib] {
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!("missing or empty {}. Run setup.sh", file.display()).into());
+        }
+    }
+    let stamp = build.join(".crates");
+    check_crates(&paths.repo, &stamp)
+        .map_err(|e| format!("missing or stale {} ({e}). Run setup.sh", stamp.display()))?;
+    Ok(lib)
+}
+
+fn crate_dirs(meson: &str) -> Result<BTreeSet<String>, &'static str> {
+    let mut dirs = BTreeSet::new();
+    for tail in meson.split("rust/crates/").skip(1) {
+        if let Some((name, _)) = tail.split_once('/')
+            && !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            dirs.insert(format!("rust/crates/{name}/"));
+        }
+    }
+    if dirs.is_empty() {
+        return Err("no driver crates in meson.build");
+    }
+    Ok(dirs)
+}
+
+fn check_crates(repo: &Path, stamp: &Path) -> Result<(), Box<dyn Error>> {
+    let driver = |root: &str| {
+        let path = repo.join(root).join(DRV_DIR).join("meson.build");
+        fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let meson = driver(OVERLAY_DIR)?;
+    if driver(MESA_SRC)? != meson {
+        return Err(format!("stale {MESA_SRC}/{DRV_DIR}/meson.build").into());
+    }
+    let mut git = Command::new("git");
+    git.current_dir(repo)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ])
+        .args(crate_dirs(&meson)?);
+    let files = String::from_utf8(capture_stdout(git)?)?;
+    let inputs = existing_files(repo, &files)?;
+    if inputs.is_empty() {
+        return Err("no Mesa crate inputs".into());
+    }
+    let mut sha = Command::new("sha256sum");
+    sha.current_dir(repo).args(inputs);
+    let current = String::from_utf8(capture_stdout(sha)?)?;
+    check_files(&current, &fs::read_to_string(stamp)?)
+}
+
+fn existing_files<'a>(repo: &Path, files: &'a str) -> std::io::Result<BTreeSet<&'a str>> {
+    let mut remaining = BTreeSet::new();
+    for file in files.split_terminator('\0') {
+        if repo.join(file).try_exists()? {
+            remaining.insert(file);
+        }
+    }
+    Ok(remaining)
+}
+
+fn check_files(current: &str, stamp: &str) -> Result<(), Box<dyn Error>> {
+    if stamp.is_empty() {
+        return Err("empty stamp".into());
+    }
+    let mut expected: Vec<_> = current.lines().collect();
+    let mut recorded: Vec<_> = stamp.lines().collect();
+    expected.sort_unstable();
+    recorded.sort_unstable();
+    if expected != recorded {
+        return Err("crate files or hashes differ".into());
+    }
+    Ok(())
+}
 
 pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
     for (dir, name) in HEADERS.into_iter().chain([(WINSYS_DIR, "meson.build")]) {
@@ -200,6 +289,40 @@ pub(super) fn for_target(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn selects_each_driver_crate_once() {
+        let meson = "../rust/crates/a-b/src rust/crates/a-b/c rust/crates/C_1/d";
+        assert_eq!(
+            crate_dirs(meson).unwrap(),
+            BTreeSet::from(["rust/crates/a-b/".to_owned(), "rust/crates/C_1/".to_owned()])
+        );
+        assert!(crate_dirs("rust/crates/../x rust/crates//x rust/crates/b").is_err());
+    }
+
+    #[test]
+    fn skips_deleted_tracked_files() {
+        let paths = Paths::locate().unwrap();
+        let files = "rust/crates/xtask/Cargo.toml\0rust/crates/xtask/deleted.rs\0";
+        assert_eq!(
+            existing_files(&paths.repo, files).unwrap(),
+            BTreeSet::from(["rust/crates/xtask/Cargo.toml"])
+        );
+    }
+
+    #[test]
+    fn requires_one_stamp_row_per_file() {
+        let hash = "a".repeat(64);
+        let a = format!("{hash}  rust/crates/a/one  file\n");
+        let b = format!("\\{hash}  rust/crates/b/two\\nfile\n");
+        let both = format!("{a}{b}");
+        check_files(&both, &format!("{b}{a}")).unwrap();
+        assert!(check_files(&both, &a).is_err());
+        assert!(check_files(&a, &both).is_err());
+        assert!(check_files(&both, &format!("{both}{a}")).is_err());
+        assert!(check_files("", "").is_err());
+        assert!(check_files(&a, &a.replace(&hash, "bad")).is_err());
+    }
 
     fn fixture(paths: &Paths) -> [Value; 2] {
         UNITS.map(|unit| {
