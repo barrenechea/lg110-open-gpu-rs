@@ -1,0 +1,49 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      MESA_RUST: "1.85.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # H1 checks the Git history for closed binaries.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare Rust, bindgen and Miri
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+          rustup toolchain install "$MESA_RUST" --profile minimal --target loongarch64-unknown-linux-gnu
+          cargo install bindgen-cli --version 0.73.2 --locked
+          rustup toolchain install nightly-2026-12-19 --profile minimal --component miri,rust-src
+          cargo +nightly-2026-12-19 miri setup
+
+      - name: Build the LoongArch toolchain, Mesa and libdrm
+        run: JOBS="$(nproc)" bash build/recipes/dev-env/setup.sh
+
+      - name: Verify the repository and closed-source boundary
+        run: bash build/recipes/ci/verify.sh
+
+      - name: Run Rust CI on the host and LoongArch
+        working-directory: rust
+        run: cargo xtask ci
+
+      - name: Probe Mesa with the minimum and pinned Rust toolchains
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          jobs="$(nproc)"
+          pinned="$(rustc --version | cut -d' ' -f2)"
+          JOBS="$jobs" bash ../build/recipes/mesa-rust-probe/probe.sh "$MESA_RUST"
+          JOBS="$jobs" bash ../build/recipes/mesa-rust-probe/probe.sh "$pinned"

@@ -34,6 +34,14 @@ bash build/recipes/dev-env/setup.sh   # builds the reference environment on Ubun
 bash docs/verify.sh                   # runs the gates
 ```
 
+On every branch or tag push, [GitHub Actions](.github/workflows/ci.yml) runs the
+repository gates, `cargo xtask ci` and both Mesa Rust probes on Ubuntu 26.04.
+For a clean checkout, `bash build/recipes/ci/verify.sh` runs the repository
+gates after setup. It checks the SHA-256 hashes of three LoongGPU packages from
+[AOSC](https://repo.aosc.io/aosc-repacks/loonggpu/), extracts the seven reference
+libraries for A2 and H3 and removes them on exit. It refuses to overwrite an
+existing `vendor/proprietary/` directory.
+
 ## Documentation
 
 The narrative documents live in the wiki:

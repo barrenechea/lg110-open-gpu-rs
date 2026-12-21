@@ -45,8 +45,9 @@ libdrm_options=(-Dgsgpu=enabled -Dintel=disabled -Dvalgrind=disabled -Dcairo-tes
 log() { printf '== %s\n' "$*"; }
 
 install_host_packages() {
+  # The Debian cross GCC's libc.so linker script names absolute paths under /usr/loongarch64-linux-gnu.
   local pkgs=(mmdebstrap debian-archive-keyring cmake ninja-build bison flex python3-venv file
-    libgmp10 libisl23 libmpc3 libmpfr6 libzstd1 zlib1g g++ pkgconf qemu-user curl git)
+    libc6-dev-loong64-cross libgmp10 libisl23 libmpc3 libmpfr6 libzstd1 zlib1g g++ pkgconf qemu-user curl git)
   local arch installed pkg missing=()
   arch="$(dpkg --print-architecture)"
   installed="$(dpkg-query -W -f='${binary:Package} ${db:Status-Abbrev}\n' "${pkgs[@]}" 2>/dev/null || true)"
