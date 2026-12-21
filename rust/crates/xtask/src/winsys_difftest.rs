@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::{HOST_CC, HOST_NM, Paths, capture_stdout, cargo, parity};
 
 mod device_info;
+mod gallium;
 mod mesa;
 
 pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
@@ -2884,6 +2885,7 @@ fn run_target(
     check_side(paths, target, &binaries.c, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL)?;
     let mut candidates = vec![(RUST_BINARY, &binaries.rust)];
     if matches!(target, Target::LoongArch) {
+        gallium::run(paths, flags, work, sources)?;
         let mesa = binaries
             .mesa
             .as_ref()

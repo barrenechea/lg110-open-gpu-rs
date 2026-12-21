@@ -107,10 +107,16 @@ fn check_files(current: &str, stamp: &str) -> Result<(), Box<dyn Error>> {
 
 pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
     let shim = format!("{SHIM}.c");
-    for (dir, name) in HEADERS
-        .into_iter()
-        .chain([(WINSYS_DIR, "meson.build"), (WINSYS_DIR, shim.as_str())])
-    {
+    for (dir, name) in HEADERS.into_iter().chain([
+        (WINSYS_DIR, "meson.build"),
+        (WINSYS_DIR, shim.as_str()),
+        (DRV_DIR, "lg1xx_context.c"),
+        (DRV_DIR, "lg1xx_context.h"),
+        (DRV_DIR, "lg1xx_public.h"),
+        (DRV_DIR, "lg1xx_screen.c"),
+        (DRV_DIR, "lg1xx_state.c"),
+        (DRV_DIR, "lg1xx_state.h"),
+    ]) {
         let read = |root: &str| {
             let path = paths.repo.join(root).join(dir).join(name);
             fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))

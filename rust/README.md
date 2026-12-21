@@ -68,6 +68,15 @@ Gallium uses the Rust winsys through `winsys_shim_rs.c`. `winsys-difftest` compi
 
 On LoongArch, each `winsys-difftest` scenario runs against the C reference and two separate Rust executables. One links the Cargo static library. The other links Mesa's `liblg1xx_capi.a`. Both must match the same expected records and output. Before linking the Mesa archive, the harness checks the setup completion marker and compares the driver crate file list and contents with the `.crates` stamp. Rerun `build/recipes/dev-env/setup.sh` after changes to those crates.
 
+Two additional LoongArch cases call Gallium's clear callback directly with
+`LG1XX_NO_SUBMIT=1`. Rebuild with `setup.sh` after overlay changes. Both cases link
+the same lg1xx Gallium driver archive against each winsys in turn. No framebuffer
+is bound, so the driver uses its fallback color buffer. The fake kernel supplies
+the device and the test reports no optional DRM capabilities. Each clear must
+produce the same indirect buffer (IB) and kernel records on both sides without
+submitting work. Changing red must change only its designated word.
+These checks do not replay GL or compare arena and buffer contents.
+
 `winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
 
 A separate `winsys-difftest` check calls `lg1xx_winsys_get_fd(NULL)`. The host C reference must report a null member access under UBSan. The Rust shim must return `-1` on the host and with both archives on LoongArch.
