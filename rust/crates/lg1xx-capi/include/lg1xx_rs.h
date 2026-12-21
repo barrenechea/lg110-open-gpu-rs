@@ -274,8 +274,8 @@ lg1xx_rs_bo *lg1xx_rs_bo_create(const lg1xx_rs_device *dev, uint64_t size,
 
 /* Destroy a buffer object, mirroring the C lg1xx_bo_destroy
  * (lg1xx_winsys.c:587). A NULL handle is a no-op, the C if (!bo) return.
- * Releases the Arc reference, and at a zero strong count runs the Rust Bo Drop:
- * the GPU VA unmap, the CPU munmap and the GEM close. */
+ * The last reference releases this BO's GPU VA and CPU mapping.
+ * Only the last BO for this GEM handle on this device closes it. */
 void lg1xx_rs_bo_destroy(lg1xx_rs_bo *bo);
 
 /* Move a BO reference into a slot, mirroring the C lg1xx_bo_reference
@@ -286,7 +286,8 @@ void lg1xx_rs_bo_reference(lg1xx_rs_bo **dst, lg1xx_rs_bo *src);
 
 /* Wrap an already-valid GEM handle as a buffer object, mirroring the C
  * lg1xx_bo_from_handle (lg1xx_winsys.c:970). No GEM create, the size and VA
- * start at zero and the BO starts unmapped. Returns the BO handle. */
+ * start at zero and the BO starts unmapped. Keep the GEM handle live on dev
+ * through the call. The returned BO takes over closing it. */
 lg1xx_rs_bo *lg1xx_rs_bo_from_handle(const lg1xx_rs_device *dev,
                                      uint32_t handle);
 
@@ -380,7 +381,8 @@ int lg1xx_rs_bo_export_fd(const lg1xx_rs_bo *bo);
  * fd and returns NULL on failure (:922). Otherwise builds the BO over the
  * device, backfills the size from the creation info under G5 and runs the S4
  * opt-in map probe. The C carries no NULL-handle guard on the winsys, so the
- * device must be valid. Returns the BO handle. */
+ * device must be valid. Release each returned BO separately, even if
+ * multiple imports on this device share a GEM handle. */
 lg1xx_rs_bo *lg1xx_rs_bo_import_fd(const lg1xx_rs_device *dev, int fd);
 
 /* Mirror of the C struct lg1xx_bo_info (lg1xx_winsys.h:192): the creation info

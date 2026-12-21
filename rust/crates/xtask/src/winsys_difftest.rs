@@ -242,7 +242,16 @@ const PRIME_BACKFILL_FAIL: &str = "prime_backfill_fail";
 const PRIME_PROBE: &str = "prime_probe";
 const PRIME_PROBE_FAIL: &str = "prime_probe_fail";
 const PRIME_ZERO: &str = "prime_zero";
-const IMPORTED: u32 = 0x8123_0501 + 63;
+const PRIME_REPEAT: &str = "prime_repeat";
+const PRIME_SELF: &str = "prime_self";
+const PRIME_WRAP: &str = "prime_wrap";
+const FIRST_BO: u32 = 0x8123_0501;
+const IMPORTED: u32 = FIRST_BO + 63;
+const PRIME_PAIR: Scenario = Scenario {
+    fault: Some("CLOSE:*:2:2"),
+    failed_lines: &[(9, 2)],
+    ..map_scenario(PRIME_REPEAT, 10, &["paired", "survivor"])
+};
 const EXPORT_RESULTS: &[&str] = &["ctx_id", "file", "obj", "obj_fd"];
 const FAILED_EXPORT: Scenario = Scenario {
     fault: Some("FENCE_EXPORT:0x2:1:5"),
@@ -991,6 +1000,17 @@ const SCENARIOS: &[Scenario] = &[
             10,
             &["handle", "empty", "cached_failed", "fresh_failed"],
         )
+    },
+    PRIME_PAIR,
+    Scenario {
+        name: PRIME_SELF,
+        ..PRIME_PAIR
+    },
+    Scenario {
+        name: PRIME_WRAP,
+        ioctl_lines: 8,
+        failed_lines: &[(7, 2)],
+        ..PRIME_PAIR
     },
 ];
 
@@ -1890,7 +1910,7 @@ fn check_fence_waits(record: &str, name: &str) -> Result<(), String> {
 }
 
 fn check_submissions(record: &str, name: &str, submissions: usize) -> Result<(), String> {
-    const FENCE: u32 = 0x8123_0501;
+    const FENCE: u32 = FIRST_BO;
     const OK: &str = " ret=0 errno=0";
     const FAIL: &str = " ret=-1 errno=5";
     let alloc = record
@@ -2208,6 +2228,18 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
     Ok(())
 }
 
+fn prime_pair_handle(name: &str) -> Option<u32> {
+    match name {
+        PRIME_REPEAT | PRIME_WRAP => Some(IMPORTED),
+        PRIME_SELF => Some(FIRST_BO),
+        _ => None,
+    }
+}
+
+fn prime_close(handle: u32) -> String {
+    format!("ioctl CLOSE fd=dup handle={handle} pad=0")
+}
+
 fn check_prime(c: &Record, name: &str) -> Result<(), String> {
     const OFFSET: u64 = 0x1_0001_0000 + 63 * 0x0100_0000;
     const OK: &str = "ret=0 errno=0";
@@ -2230,8 +2262,27 @@ fn check_prime(c: &Record, name: &str) -> Result<(), String> {
     let mmap = |offset: u64, result: &str| {
         format!("ioctl MMAP fd=dup handle={IMPORTED} pad=0 offset={offset} {result}")
     };
-    let close = |handle: u32| format!("ioctl CLOSE fd=dup handle={handle} pad=0 {OK}");
-    let expected = match name {
+    let close = |handle| format!("{} {OK}", prime_close(handle));
+    let mut expected = match name {
+        PRIME_REPEAT | PRIME_WRAP => {
+            let mut calls = vec![imported(903), info(IMPORTED, 65_536, 16_384)];
+            if name == PRIME_REPEAT {
+                calls.extend_from_within(..);
+            }
+            calls
+        }
+        PRIME_SELF => vec![
+            format!(
+                "ioctl CREATE fd=dup size=65536 alignment=16384 domains=4 domain_flags=0 \
+                 handle={FIRST_BO} {OK}"
+            ),
+            export(FIRST_BO, &format!("out=901 {OK}")),
+            import(901, &format!("out={FIRST_BO} {OK}")),
+            query(
+                FIRST_BO,
+                &format!("size=65536 alignment=16384 domains=4 flags=0 {OK}"),
+            ),
+        ],
         PRIME_IO => vec![
             imported(904),
             info(IMPORTED, 0x3_0001_0000, 16_384),
@@ -2280,11 +2331,22 @@ fn check_prime(c: &Record, name: &str) -> Result<(), String> {
         }
         _ => return Ok(()),
     };
-    let actual: Vec<_> = c
-        .text
-        .lines()
-        .filter(|line| line.starts_with("ioctl ") && !line.starts_with("ioctl INFO "))
-        .collect();
+    if let Some(handle) = prime_pair_handle(name) {
+        expected.push(close(handle));
+        expected.push(format!("{} ret=-1 errno=2", prime_close(handle)));
+    }
+    check_prime_output(c, name, &expected)
+}
+
+fn check_prime_output(c: &Record, name: &str, expected: &[String]) -> Result<(), String> {
+    let mut calls = c.text.lines().filter(|line| line.starts_with("ioctl "));
+    for _ in 0..CREATE_DESTROY.ioctl_lines {
+        let next = calls.next();
+        if !next.is_some_and(|line| line.starts_with("ioctl INFO ")) {
+            return Err("missing INFO before PRIME calls".to_owned());
+        }
+    }
+    let actual: Vec<_> = calls.collect();
     if actual != expected {
         return Err(format!("expected PRIME calls {expected:?}, got {actual:?}"));
     }
@@ -2374,6 +2436,20 @@ fn sync_calls(name: &str) -> Vec<String> {
 }
 
 fn expected_record<'a>(c: &'a Record, name: &str) -> Result<Cow<'a, str>, String> {
+    if let Some(handle) = prime_pair_handle(name) {
+        let close = prime_close(handle);
+        let success = format!("{close} ret=0 errno=0\n");
+        let survivor = format!("obs survivor {handle:#x}\n");
+        let pair = "obs paired 0x1\n";
+        let tail = format!("{pair}{success}{survivor}{close} ret=-1 errno=2\n");
+        let (before, after) = c
+            .text
+            .split_once(&tail)
+            .ok_or_else(|| format!("expected C close sequence {tail:?}"))?;
+        return Ok(Cow::Owned(format!(
+            "{before}{pair}{survivor}{success}{after}"
+        )));
+    }
     if name == PRIME_ZERO {
         let expected = c
             .text
@@ -2521,6 +2597,8 @@ fn compare_records(
     }
     let note = if scenario.name == PRIME_ZERO {
         " with expected early rejection of zero-size maps"
+    } else if prime_pair_handle(scenario.name).is_some() {
+        " with one GEM_CLOSE after the last wrapper"
     } else if skew {
         " with expected syncobj size and point"
     } else {

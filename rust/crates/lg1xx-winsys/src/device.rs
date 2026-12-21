@@ -25,6 +25,7 @@
 
 use core::ffi::c_void;
 use core::mem;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -112,6 +113,49 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Linux v6.6 `drm_prime.c` caches handles per DRM file. Serialize import
+/// and final close so a cached handle stays live through registration.
+#[derive(Debug, Default)]
+pub(crate) struct HandleTable {
+    owners: Mutex<BTreeMap<u32, usize>>,
+}
+
+impl HandleTable {
+    fn add(owners: &mut BTreeMap<u32, usize>, handle: u32) {
+        if handle != 0 {
+            // INFALLIBLE: each owner needs a separate live BO allocation.
+            *owners.entry(handle).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn register(&self, handle: u32) {
+        Self::add(&mut lock(&self.owners), handle);
+    }
+
+    pub(crate) fn import(
+        &self,
+        ioctl: impl FnOnce() -> std::io::Result<u32>,
+    ) -> std::io::Result<u32> {
+        let mut owners = lock(&self.owners);
+        let handle = ioctl()?;
+        Self::add(&mut owners, handle);
+        Ok(handle)
+    }
+
+    pub(crate) fn release(&self, handle: u32, close: impl FnOnce()) {
+        let mut owners = lock(&self.owners);
+        let Some(count) = owners.get_mut(&handle) else {
+            return;
+        };
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            owners.remove(&handle);
+            close();
+        }
+    }
+}
+
 /// The VA manager handle (`lg1xx_winsys.c:201`, `:204`). The C keeps `vamgr`
 /// as a pointer that is always set, either to a private manager the winsys owns
 /// or to the registry manager it aliases in shared mode, and `va_share`
@@ -171,6 +215,7 @@ pub struct Device {
     /// loader (`lg1xx_winsys.c:403`). The `OwnedFd` closes it on drop, matching
     /// the C `close(ws->fd)` in `lg1xx_winsys_destroy` (`:486`).
     pub(crate) fd: OwnedFd,
+    pub(crate) handles: HandleTable,
     pub(crate) info: DeviceInfo,
     /// The VA manager (`lg1xx_winsys.c:201`). Private mode owns a manager,
     /// shared mode aliases the registry entry's manager.
@@ -222,6 +267,7 @@ impl Device {
         let vamgr = seed_vamgr(fd, &info)?;
         Ok(Device {
             fd: owned,
+            handles: HandleTable::default(),
             info,
             vamgr,
             last_submit_seq: AtomicU64::new(0),
@@ -850,6 +896,72 @@ fn query_ok<F: AsFd>(fd: F, arg: &mut Info) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_table_counts_each_wrapper() {
+        let table = HandleTable::default();
+        table.register(7);
+        table.register(8);
+        table.register(7);
+        table.import(|| Ok(7)).unwrap();
+        let mut closed = Vec::new();
+        for handle in [7, 8, 7] {
+            table.release(handle, || closed.push(handle));
+        }
+        assert_eq!(closed, [8]);
+        table.release(7, || closed.push(7));
+        assert_eq!(closed, [8, 7]);
+        assert!(lock(&table.owners).is_empty());
+    }
+
+    #[test]
+    fn handle_table_ignores_zero_and_failed_imports() {
+        let table = HandleTable::default();
+        table.register(0);
+        assert_eq!(table.import(|| Ok(0)).unwrap(), 0);
+        assert!(table.import(|| Err(Errno::INVAL.into())).is_err());
+        assert!(lock(&table.owners).is_empty());
+        table.release(0, || panic!("closed zero"));
+        table.release(1, || panic!("closed missing handle"));
+    }
+
+    #[test]
+    fn handle_table_serializes_import_and_last_close() {
+        let table = HandleTable::default();
+        table.register(7);
+        let mut closes = 0;
+        std::thread::scope(|scope| {
+            let imported = table.import(|| {
+                let (checked, resume) = std::sync::mpsc::channel();
+                let shared = &table;
+                scope.spawn(move || {
+                    assert!(shared.owners.try_lock().is_err());
+                    checked.send(()).unwrap();
+                    shared.release(7, || panic!("closed during import"));
+                });
+                resume.recv().unwrap();
+                Ok(7)
+            });
+            assert_eq!(imported.unwrap(), 7);
+        });
+        std::thread::scope(|scope| {
+            table.release(7, || {
+                let (checked, resume) = std::sync::mpsc::channel();
+                let shared = &table;
+                scope.spawn(move || {
+                    assert!(shared.owners.try_lock().is_err());
+                    checked.send(()).unwrap();
+                    assert_eq!(shared.import(|| Ok(7)).unwrap(), 7);
+                });
+                resume.recv().unwrap();
+                closes += 1;
+            });
+        });
+        assert_eq!(closes, 1);
+        table.release(7, || closes += 1);
+        assert_eq!(closes, 2);
+        assert!(lock(&table.owners).is_empty());
+    }
 
     /// Opens `/dev/null` read-only, which has no gsgpu ioctl, so every INFO
     /// query fails and the device info falls back to the C defaults.

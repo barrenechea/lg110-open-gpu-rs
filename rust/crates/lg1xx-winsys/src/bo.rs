@@ -19,9 +19,9 @@
 //! and `unmap` over `GEM_MMAP` and `mmap`. Unit 15e lands the GPU VA mapping:
 //! `va_map` and `va_unmap` over `GEM_VA`. Unit 15g lands the T-VA-FREE path in
 //! `va_unmap`, returning the VA interval to the manager under `LG1XX_VA_FREE`.
-//! Unit 15i lands the destroy: the `Drop` runs the C `bo_destroy` release path,
-//! the va unmap, the munmap and the `GEM_CLOSE`, with the `Arc` replacing the
-//! C `refcnt`. Unit 15p lands the wait-idle, the metadata, the prime
+//! Each BO owns its mappings until its last `Arc` drops.
+//! Only the last BO for a handle on a device
+//! issues `GEM_CLOSE`. Unit 15p lands the wait-idle, the metadata, the prime
 //! export/import and the reference listed above, the reference the `Arc` clone
 //! and move, shared with the C `lg1xx_fence_reference` (`:1419`) in `fence.rs`.
 //! The create-failure `fprintf` (`:577`),
@@ -198,6 +198,7 @@ impl Bo {
         // SAFETY: the GEM create ioctl wrote the handle into the union's `out`
         // arm, so reading it is safe.
         let handle = unsafe { create.out.handle };
+        device.handles.register(handle);
 
         Ok(Arc::new(Bo {
             device,
@@ -212,8 +213,11 @@ impl Bo {
     /// already-valid GEM handle as a BO without a GEM create. The C zeroes the
     /// struct (`:972`) and sets the map to `MAP_FAILED` (`:979`), so the port
     /// starts the size, the VA and the map at 0, 0 and `None`.
+    /// Keep the handle live on this device through the call. The BO takes
+    /// over responsibility for closing it, shared with other BOs on the device.
     #[must_use]
     pub fn from_handle(device: Arc<Device>, handle: u32) -> Arc<Bo> {
+        device.handles.register(handle);
         Arc::new(Bo {
             device,
             handle,
@@ -792,7 +796,8 @@ impl Bo {
     /// non-zero, best-effort. The S4 probe (`:950` to `:963`) maps a fresh
     /// mapping under `LG1XX_IMPORT_MAP_CHK` and drops it, and the C `fprintf`
     /// diagnostics (`:955`, `:958`) print through the log sink on the probe's
-    /// failure and success branches.
+    /// failure and success branches. A repeated import on this device shares
+    /// ownership of the handle and keeps separate mappings.
     ///
     /// # Errors
     ///
@@ -804,21 +809,17 @@ impl Bo {
         let mut ph = unsafe { mem::zeroed::<PrimeHandle>() };
         ph.fd = fd;
 
-        // SAFETY: the request matches the core PRIME_FD_TO_HANDLE numbering and
-        // the argument pointer is a live PrimeHandle the kernel reads and
-        // writes, matching the lg1xx_ioctl contract.
-        unsafe {
-            lg1xx_ioctl(
-                &device.fd,
-                DRM_IOCTL_PRIME_FD_TO_HANDLE,
-                core::ptr::from_mut(&mut ph).cast::<core::ffi::c_void>(),
-            )?;
-        }
-
-        // SAFETY: the PRIME_FD_TO_HANDLE ioctl wrote the handle into the
-        // struct, so the handle read is safe, matching the C read at
-        // lg1xx_winsys.c:928.
-        let handle = ph.handle;
+        let handle = device.handles.import(|| {
+            // SAFETY: PRIME_FD_TO_HANDLE reads and writes a live PrimeHandle.
+            unsafe {
+                lg1xx_ioctl(
+                    &device.fd,
+                    DRM_IOCTL_PRIME_FD_TO_HANDLE,
+                    core::ptr::from_mut(&mut ph).cast::<core::ffi::c_void>(),
+                )?;
+            }
+            Ok(ph.handle)
+        })?;
 
         let mut bo = Arc::new(Bo {
             device,
@@ -963,9 +964,8 @@ pub fn lg1xx_bo_reference(dst: &mut Option<Arc<Bo>>, src: Option<Arc<Bo>>) {
 /// The release path of the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). The C
 /// decrements `refcnt` and returns early while it is still above zero, then at
 /// zero unmaps the GPU VA, munmaps the CPU mapping, fires `GEM_CLOSE` on the
-/// handle and frees the struct. The Rust `Arc` replaces the `refcnt`, so this
-/// Drop is the zero point and runs that release path. The C `FREE` at `:609` is
-/// the struct drop itself.
+/// handle and frees the struct. The last `Arc` releases this BO's mappings.
+/// Only the last BO for the handle on this device closes it.
 impl Drop for Bo {
     fn drop(&mut self) {
         // The C guards `if (bo->va)` at lg1xx_winsys.c:598 before the va
@@ -982,7 +982,7 @@ impl Drop for Bo {
 
         // The C fires GEM_CLOSE at lg1xx_winsys.c:606 and ignores its result,
         // so the port discards it.
-        if self.handle != 0 {
+        self.device.handles.release(self.handle, || {
             let mut close = GemClose {
                 handle: self.handle,
                 pad: 0,
@@ -997,7 +997,7 @@ impl Drop for Bo {
                     core::ptr::from_mut(&mut close).cast::<core::ffi::c_void>(),
                 )
             };
-        }
+        });
     }
 }
 

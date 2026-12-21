@@ -154,8 +154,8 @@ pub struct SubmitSyncC {
 /// the VA manager init failure (`:452`).
 ///
 /// The device is an [`Arc<Device>`] so a BO can share it, the C `bo->ws` shared
-/// pointer (`lg1xx_winsys.c:561`), the [`Bo`] holding an `Arc<Device>`
-/// (`bo.rs:120`). The create hands the one reference to the handle with
+/// pointer (`lg1xx_winsys.c:561`). Each [`Bo`] retains the device.
+/// The create hands the one reference to the handle with
 /// [`Arc::into_raw`], and [`lg1xx_rs_device_destroy`] releases it.
 ///
 /// # Safety
@@ -235,7 +235,7 @@ pub unsafe extern "C" fn lg1xx_rs_device_info(dev: *const Device) -> *const Devi
 /// Mirrors the C `lg1xx_winsys_destroy` (`lg1xx_winsys.c:466`). A NULL handle is
 /// a no-op, the C `if (!ws) return`. Releases the [`Arc<Device>`] reference the
 /// create stored, and at a zero strong count the [`Device`] `Drop` runs, the
-/// wait-trace dump, the VA manager release and the fd close (`device.rs:585`),
+/// wait-trace dump, the VA manager release and the fd close,
 /// matching the C destroy body. A BO still holding an `Arc<Device>` keeps the
 /// device alive until it is released, the Rust shared-ownership form of the C
 /// `bo->ws` pointer.
@@ -355,7 +355,7 @@ pub unsafe extern "C" fn lg1xx_rs_device_va_reserve(dev: *const Device, va: u64,
 /// Mirrors the C `lg1xx_winsys_last_submit_fence` (`lg1xx_winsys.c:1367`): the
 /// lock-free read of the recorded `(ctx_id, ip_type, seq)` triple
 /// (`:1378` to `:1380`), NULL when `seq == 0` (`:1382`), and the fence the
-/// recorded fields build through [`Device::last_submit_fence`] (`device.rs:266`),
+/// recorded fields build through [`Device::last_submit_fence`],
 /// the `Arc` strong count carrying the C `refcnt` (`:1393`). A NULL handle
 /// returns NULL, the C `if (!ws) return NULL` (`:1373`). The receiver is the
 /// shared `Arc` so the fence can own the device, the C `f->ws = ws` shared
@@ -523,7 +523,7 @@ pub unsafe extern "C" fn lg1xx_rs_device_syncobj_export_sync_file(
 ///
 /// The C refcounts a BO with `refcnt` (`lg1xx_winsys.c:547`) and shares the
 /// device through the `bo->ws` pointer (`:561`). The Rust [`Bo`] carries the
-/// refcount as an [`Arc`] (`bo.rs:114`) and holds an `Arc<Device>` (`:120`), so
+/// refcount as an [`Arc`] and holds an `Arc<Device>`, so
 /// cloning the Arc is the refcount increment and the device share.
 ///
 /// # Safety
@@ -604,24 +604,19 @@ pub unsafe extern "C" fn lg1xx_rs_bo_create(
 /// Destroy a buffer object over the C ABI.
 ///
 /// Mirrors the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). A NULL handle is a
-/// no-op, the C `if (!bo) return` (`:591`). Releases the [`Arc`] reference the
-/// create stored, so at a zero strong count the [`Bo`] `Drop` runs, the GPU VA
-/// unmap, the CPU munmap and the GEM close, matching the C destroy
-/// body. The C `assert(bo->refcnt > 0)` (`:594`) is carried by the Arc.
+/// no-op, the C `if (!bo) return` (`:591`). The last [`Arc`] releases the
+/// BO's GPU VA and CPU mapping. Only the last BO for this GEM handle on
+/// this device closes it.
 ///
 /// # Safety
 ///
-/// `bo` must be NULL or a valid BO handle returned by [`lg1xx_rs_bo_create`] or
-/// [`lg1xx_rs_bo_from_handle`] and not yet destroyed. The NULL arm returns
-/// without a reclaim. The non-NULL arm releases the Arc.
+/// `bo` must be NULL or an owned, live BO reference. This consumes that reference.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_destroy(bo: *mut Bo) {
     if bo.is_null() {
         return;
     }
-    // SAFETY: bo is non-NULL per the check above and points to the Arc the
-    // create stored, so from_raw reclaims it and the drop runs the Bo Drop at a
-    // zero strong count, the GPU VA unmap, the CPU munmap and the GEM close.
+    // SAFETY: the caller transfers one live, non-null raw Arc reference.
     unsafe { drop(Arc::from_raw(bo)) };
 }
 
@@ -686,9 +681,9 @@ pub unsafe extern "C" fn lg1xx_rs_bo_reference(dst: *mut *mut Bo, src: *mut Bo) 
 ///
 /// `dev` must be a valid device handle (crate doc). The C stores `ws` at `:976`
 /// with no dereference, but the Rust [`Bo`] holds a non-null [`Arc<Device>`]
-/// (`bo.rs:120`) and `arc_clone` derefs the handle, so `dev` must be valid.
-/// `handle` must be an already-valid GEM handle. The caller owns the returned
-/// handle and releases it with [`lg1xx_rs_bo_destroy`].
+/// and `arc_clone` dereferences the handle.
+/// Keep the GEM handle live on `dev` through the call. The BO takes over
+/// closing it. Release the BO with [`lg1xx_rs_bo_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_from_handle(dev: *const Device, handle: u32) -> *mut Bo {
     // SAFETY: dev is a valid device handle per the contract, arc_clone shares
@@ -703,9 +698,9 @@ pub unsafe extern "C" fn lg1xx_rs_bo_from_handle(dev: *const Device, handle: u32
 ///
 /// # Safety
 ///
-/// `bo` must be a valid BO handle returned by [`lg1xx_rs_bo_create`] or
-/// [`lg1xx_rs_bo_from_handle`] and not yet destroyed. The C reads `bo->handle`
-/// with no NULL check.
+/// `bo` must be a live BO handle from [`lg1xx_rs_bo_create`],
+/// [`lg1xx_rs_bo_from_handle`] or [`lg1xx_rs_bo_import_fd`]. The C reads
+/// `bo->handle` with no NULL check.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_handle(bo: *const Bo) -> u32 {
     // SAFETY: bo is a valid BO handle per the contract, so the deref is valid.
@@ -774,7 +769,7 @@ pub unsafe extern "C" fn lg1xx_rs_bo_va(bo: *const Bo) -> u64 {
 /// contract and a NULL handle is UB on the port side. After all attempts
 /// fail, [`Bo::map`] logs the S4 diagnostic (`:689`). A zero size skips it.
 /// The `const` handle is the read-only convention, [`Bo::map`] being
-/// `&self` over the `Mutex` cache (`bo.rs:130`).
+/// `&self` over the `Mutex` cache.
 ///
 /// # Safety
 ///
@@ -846,7 +841,7 @@ pub unsafe extern "C" fn lg1xx_rs_bo_map_fresh(bo: *const Bo) -> *mut u8 {
 /// `munmap`s, through [`Bo::unmap`]. The C carries no in-function
 /// NULL-handle guard, so the port relies on the contract and a NULL handle is
 /// UB on the port side. The `const` handle is the read-only convention,
-/// [`Bo::unmap`] being `&self` over the `Mutex` cache (`bo.rs:130`).
+/// [`Bo::unmap`] being `&self` over the `Mutex` cache.
 ///
 /// # Safety
 ///
@@ -1050,8 +1045,9 @@ pub unsafe extern "C" fn lg1xx_rs_bo_export_fd(bo: *const Bo) -> c_int {
 ///
 /// # Safety
 ///
-/// `dev` must be a valid device handle (crate doc). `fd` must be a valid dmabuf
-/// fd. The caller owns the returned handle and releases it with
+/// `dev` must be a valid device handle (crate doc). An invalid dma-buf fd
+/// fails the import. Each import owns a separate BO, even when the device returns the
+/// same GEM handle. The caller releases each BO with
 /// [`lg1xx_rs_bo_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_bo_import_fd(dev: *const Device, fd: c_int) -> *mut Bo {
@@ -1085,7 +1081,7 @@ pub unsafe extern "C" fn lg1xx_rs_bo_query_info(bo: *const Bo, info: *mut BoInfo
             0
         }
         // INFALLIBLE: query_info returns Err only from an Errno, the zero
-        // handle (bo.rs:273) or the ioctl errno, so raw_os_error is always Some.
+        // handle or the ioctl errno, so raw_os_error is always Some.
         Err(err) => -err.raw_os_error().unwrap_or(-1),
     }
 }
@@ -1507,8 +1503,8 @@ pub unsafe extern "C" fn lg1xx_rs_cs_add_dword(cs: *mut Cs, dword: u32) -> bool 
 ///
 /// # Safety
 ///
-/// `cs` and `bo` must be valid handles returned by [`lg1xx_rs_cs_create`] and
-/// [`lg1xx_rs_bo_create`] or [`lg1xx_rs_bo_from_handle`] and not yet destroyed.
+/// `cs` must be a live command stream from [`lg1xx_rs_cs_create`].
+/// `bo` must be a live BO handle, including one from [`lg1xx_rs_bo_import_fd`].
 /// The C derefs both with no NULL check (`:1810`, `:1814`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_cs_add_bo(cs: *mut Cs, bo: *mut Bo) {
@@ -2933,7 +2929,7 @@ mod tests {
     /// (`:1586`).
     ///
     /// Negative control: dropping the `seq == 0` guard in
-    /// `Device::last_submit_fence` (`device.rs:270`) builds a fence over seq 0 and
+    /// `Device::last_submit_fence` builds a fence over seq 0 and
     /// returns non-NULL, failing the null assert. The -1 returns pin the ioctl
     /// failure path, a success return failing the equal asserts.
     #[test]

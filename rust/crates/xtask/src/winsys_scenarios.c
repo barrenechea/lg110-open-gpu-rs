@@ -1668,13 +1668,15 @@ scenario_fence_fd_fail(void)
    run_fence_exports(false, lg1xx_fence_export_syncobj_fd);
 }
 
+#define PRIME_HANDLE (FIRST_BO_HANDLE + 63)
+
 static struct lg1xx_bo *
 import_prime(struct lg1xx_winsys *ws, int fd, uint64_t size)
 {
    struct lg1xx_bo *bo = lg1xx_bo_import_fd(ws, fd);
 
    require_value("PRIME import", bo != NULL, 1);
-   observe_expected("handle", lg1xx_bo_handle(bo), FIRST_BO_HANDLE + 63);
+   observe_expected("handle", lg1xx_bo_handle(bo), PRIME_HANDLE);
    if (size)
       observe_expected("size", lg1xx_bo_size(bo), size);
    else
@@ -1790,6 +1792,54 @@ scenario_prime_zero(void)
    destroy_and_observe(ws);
 }
 
+static void
+destroy_prime_pair(struct lg1xx_winsys *ws, struct lg1xx_bo *imported,
+                   struct lg1xx_bo *survivor, uint32_t handle, uint64_t size)
+{
+   observe_expected("paired", imported && survivor && imported != survivor &&
+                    lg1xx_bo_handle(imported) == handle &&
+                    lg1xx_bo_handle(survivor) == handle &&
+                    lg1xx_bo_size(imported) == 65536 &&
+                    lg1xx_bo_size(survivor) == size &&
+                    lg1xx_bo_winsys(imported) == ws &&
+                    lg1xx_bo_winsys(survivor) == ws, 1);
+   lg1xx_bo_destroy(imported);
+   observe_expected("survivor", lg1xx_bo_handle(survivor), handle);
+   lg1xx_bo_destroy(survivor);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_prime_repeat(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *first = lg1xx_bo_import_fd(ws, 903);
+   struct lg1xx_bo *second = lg1xx_bo_import_fd(ws, 903);
+
+   destroy_prime_pair(ws, first, second, PRIME_HANDLE, 65536);
+}
+
+static void
+scenario_prime_self(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *created = create_map_bo(ws, 65536);
+   int fd = lg1xx_bo_export_fd(created);
+
+   require_value("PRIME export", fd, 901);
+   destroy_prime_pair(ws, lg1xx_bo_import_fd(ws, fd), created, FIRST_BO_HANDLE, 65536);
+}
+
+static void
+scenario_prime_wrap(void)
+{
+   struct lg1xx_winsys *ws = create_or_exit();
+   struct lg1xx_bo *imported = lg1xx_bo_import_fd(ws, 903);
+   struct lg1xx_bo *wrapped = wrap_or_exit(ws, PRIME_HANDLE);
+
+   destroy_prime_pair(ws, imported, wrapped, PRIME_HANDLE, 0);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1888,6 +1938,9 @@ static const struct {
    { "prime_probe", scenario_prime_probe },
    { "prime_probe_fail", scenario_prime_probe_fail },
    { "prime_zero", scenario_prime_zero },
+   { "prime_repeat", scenario_prime_repeat },
+   { "prime_self", scenario_prime_self },
+   { "prime_wrap", scenario_prime_wrap },
 };
 
 int
