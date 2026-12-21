@@ -604,6 +604,88 @@ const SCENARIOS: &[Scenario] = &[
         name: "va_shared",
         ..VA_DEFAULT
     },
+    map_scenario(
+        "ctx_lifetime",
+        60,
+        &[
+            "dummy_id",
+            "fixed_id",
+            "fallback_id",
+            "reused_id",
+            "dummy_list",
+            "fixed_list",
+            "dummy_cached",
+        ],
+    ),
+    Scenario {
+        fault: Some("CTX:0x2:1:5"),
+        failed_lines: &[(11, 5)],
+        ..map_scenario("ctx_free_fail", 17, &["ctx_id"])
+    },
+    Scenario {
+        fault: Some("CTX:0x1:1:5"),
+        failed_lines: &[(4, 5)],
+        ..map_scenario("ctx_alloc_fail", 5, &["failed"])
+    },
+    Scenario {
+        fault: Some("CREATE:*:1:5"),
+        failed_lines: &[(5, 5)],
+        ..map_scenario("ctx_fence_fail", 7, &["failed"])
+    },
+    Scenario {
+        fault: Some("MMAP:*:1:5"),
+        failed_lines: &[(6, 5)],
+        ..map_scenario("ctx_mmap_fail", 9, &["failed"])
+    },
+    map_scenario("ctx_cpu_fail", 9, &["failed"]),
+    Scenario {
+        fault: Some("CREATE:*:2:5"),
+        failed_lines: &[(7, 5)],
+        ..map_scenario("ctx_gfx_fail", 10, &["failed"])
+    },
+    Scenario {
+        fault: Some("VA:0x1:1:5"),
+        failed_lines: &[(8, 5)],
+        ..map_scenario("ctx_gfx_map_fail", 12, &["failed", "gfx_held"])
+    },
+    Scenario {
+        fault: Some("CREATE:*:3:5"),
+        failed_lines: &[(9, 5)],
+        ..map_scenario("ctx_dma_fail", 14, &["failed", "gfx_reused"])
+    },
+    Scenario {
+        fault: Some("VA:0x1:2:5"),
+        failed_lines: &[(10, 5)],
+        ..map_scenario(
+            "ctx_dma_map_fail",
+            16,
+            &["failed", "gfx_reused", "dma_held"],
+        )
+    },
+    map_scenario("ctx_exhausted", 12, &["failed"]),
+    map_scenario(
+        "ctx_list",
+        85,
+        &["ctx_id", "dropped_extra", "list_handle", "cached_handle"],
+    ),
+    Scenario {
+        fault: Some("BO_LIST:0x0:1:5"),
+        failed_lines: &[(11, 5)],
+        ..map_scenario(
+            "ctx_list_retry",
+            20,
+            &["ctx_id", "list_failed", "list_handle", "cached_handle"],
+        )
+    },
+    Scenario {
+        fault: Some("BO_LIST:0x1:1:5"),
+        failed_lines: &[(13, 5)],
+        ..map_scenario(
+            "ctx_list_destroy_fail",
+            19,
+            &["ctx_id", "list_handle", "cached_handle"],
+        )
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -1344,8 +1426,116 @@ fn expected_map_events(name: &str) -> &'static [MapEvent<'static>] {
         MAP_IOCTL_RETRY => &[Map("1"), Unmap("1"), Close],
         MAP_FRESH_FAIL => &[FAIL, Map("1"), Unmap("1"), Close],
         VA_DROP => &[Map("1"), VaUnmap, Unmap("1"), Close],
+        "ctx_lifetime" => &[
+            Map("1"),
+            Map("2"),
+            Map("3"),
+            Unmap("3"),
+            Unmap("2"),
+            Map("4"),
+            Unmap("4"),
+            Unmap("1"),
+        ],
+        "ctx_cpu_fail" => &[FAIL],
+        "ctx_free_fail"
+        | "ctx_gfx_fail"
+        | "ctx_gfx_map_fail"
+        | "ctx_dma_fail"
+        | "ctx_dma_map_fail"
+        | "ctx_exhausted"
+        | "ctx_list"
+        | "ctx_list_retry"
+        | "ctx_list_destroy_fail" => &[Map("1"), Unmap("1")],
         _ => &[],
     }
+}
+
+fn check_ctx_inputs(record: &str, name: &str) -> Result<(), String> {
+    const BASE: u64 = 1 << 32;
+    const SIZE: u64 = 196_608;
+    const GFX: u64 = 0x1_0106_0000;
+    const DMA: u64 = 0x1_0109_0000;
+    let expected: &[u64] = match name {
+        "ctx_lifetime" => &[
+            BASE,
+            BASE + SIZE,
+            GFX,
+            DMA,
+            BASE + 2 * SIZE,
+            BASE + 3 * SIZE,
+            GFX,
+            DMA,
+        ],
+        "ctx_exhausted" => &[0],
+        "ctx_gfx_map_fail" | "ctx_dma_fail" => &[GFX],
+        "ctx_alloc_fail" | "ctx_fence_fail" | "ctx_mmap_fail" | "ctx_cpu_fail" | "ctx_gfx_fail" => {
+            &[]
+        }
+        _ => &[GFX, DMA],
+    };
+    let mut addresses = Vec::new();
+    for line in record.lines().filter(|line| line.starts_with("ioctl VA ")) {
+        if token(line, "op=")? == "1" {
+            let va = token(line, "va=")?;
+            addresses.push(va.parse::<u64>().map_err(|err| format!("VA {va}: {err}"))?);
+        }
+    }
+    if addresses != expected {
+        return Err(format!("ring VAs {addresses:#x?}, expected {expected:#x?}"));
+    }
+    check_ctx_lists(record, name)
+}
+
+fn check_ctx_lists(record: &str, name: &str) -> Result<(), String> {
+    let expected: &[&str] = match name {
+        "ctx_lifetime" => &["0", "0", "1", "1"],
+        "ctx_list_retry" => &["0", "0", "1"],
+        "ctx_list" | "ctx_list_destroy_fail" => &["0", "1"],
+        _ => &[],
+    };
+    let mut lists = Vec::new();
+    let mut ops = Vec::new();
+    let mut bos = Vec::new();
+    for line in record.lines() {
+        if line.starts_with("ioctl CREATE ") && token(line, "ret=")? == "0" {
+            bos.push(token(line, "handle=")?);
+        }
+        if !line.starts_with("ioctl BO_LIST ") {
+            continue;
+        }
+        let op = token(line, "op=")?;
+        ops.push(op);
+        if op == "1" {
+            if lists.pop() != Some(token(line, "handle=")?) {
+                return Err(format!("unexpected BO_LIST destroy: {line}"));
+            }
+            continue;
+        }
+        let count = if name == "ctx_list" { 35 } else { 3 };
+        let Some([fence, gfx, dma, globals @ ..]) = bos.get(..count) else {
+            return Err(format!("missing BOs for {line}"));
+        };
+        let entries = [gfx, dma, fence]
+            .into_iter()
+            .chain(globals)
+            .map(|handle| format!("{handle}:0"))
+            .collect::<Vec<_>>();
+        if token(line, "count=")?.parse::<usize>() != Ok(count)
+            || token(line, "entries=")? != entries.join(",")
+        {
+            return Err(format!("expected entries {entries:?}, got {line}"));
+        }
+        if token(line, "ret=")? == "0" {
+            lists.push(token(line, "out=")?);
+            bos.drain(..count);
+        }
+    }
+    if ops != expected || !lists.is_empty() {
+        return Err(format!(
+            "BO_LIST ops {ops:?}, expected {expected:?}, live {lists:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Fails unless a record matches its scenario's reach and value expectations.
@@ -1357,7 +1547,7 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     let mut maps = Vec::new();
     for line in record.lines() {
         if line.starts_with("ioctl ") {
-            if !expected_maps.is_empty() && line.starts_with("ioctl CLOSE ") {
+            if expected_maps.contains(&MapEvent::Close) && line.starts_with("ioctl CLOSE ") {
                 maps.push(MapEvent::Close);
             } else if scenario.name == VA_DROP
                 && line.starts_with("ioctl VA ")
@@ -1419,6 +1609,9 @@ fn check_reach(record: &str, scenario: &Scenario) -> Result<(), String> {
     }
     let values = observation_values(record);
     check_bo_inputs(record, scenario, &values)?;
+    if scenario.name.starts_with("ctx_") {
+        check_ctx_inputs(record, scenario.name)?;
+    }
     if scenario.name == EQUAL_MAX_SCENARIO {
         let offset = observation(&values, "info_virtual_address_offset")?;
         let max = observation(&values, "info_virtual_address_max")?;
@@ -1462,6 +1655,28 @@ fn check_output(c: &Record, scenario: &Scenario) -> Result<(), String> {
         return Err(format!(
             "{count} va-unmap-failed traces on C stderr, expected {expected}"
         ));
+    }
+    if scenario.name.starts_with("ctx_") {
+        let rings = match scenario.name {
+            "ctx_lifetime" => 4,
+            "ctx_free_fail" | "ctx_list" | "ctx_list_retry" | "ctx_list_destroy_fail" => 1,
+            _ => 0,
+        };
+        let stderr = String::from_utf8_lossy(&c.stderr);
+        let alloc_fail = usize::from(scenario.name == "ctx_alloc_fail");
+        let list_fail = usize::from(scenario.name == "ctx_list_retry");
+        for (tag, wanted) in [
+            (" ring: gfx=", rings),
+            ("lg1xx: CTX(ALLOC) failed:", alloc_fail),
+            ("lg1xx: ctx BO_LIST(CREATE) failed:", list_fail),
+        ] {
+            let seen = stderr.matches(tag).count();
+            if seen != wanted {
+                return Err(format!(
+                    "{seen} occurrences of {tag:?} on C stderr, expected {wanted}"
+                ));
+            }
+        }
     }
     Ok(())
 }

@@ -804,6 +804,215 @@ scenario_va_shared(void)
    run_va_managers(true);
 }
 
+static struct lg1xx_winsys *
+ctx_winsys(void)
+{
+   fake_kernel_set_info(INFO_ZERO_FIELDS);
+   fake_kernel_check_fences();
+   return create_or_exit();
+}
+
+static struct lg1xx_ctx *
+create_ctx(struct lg1xx_winsys *ws, bool skip_fixed, const char *name)
+{
+   static uint32_t expected = FIRST_CTX_ID;
+   struct lg1xx_ctx *ctx = lg1xx_ctx_create(ws, skip_fixed);
+
+   if (!ctx || lg1xx_ctx_winsys(ctx) != ws || lg1xx_ctx_id(ctx) != expected) {
+      fprintf(stderr, "expected %s on this winsys with id %u\n", name, expected);
+      exit(2);
+   }
+   fake_kernel_observe(name, lg1xx_ctx_id(ctx));
+   expected++;
+   return ctx;
+}
+
+static void
+scenario_ctx_lifetime(void)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   struct lg1xx_ctx *dummy = create_ctx(ws, true, "dummy_id");
+   struct lg1xx_ctx *fixed = create_ctx(ws, false, "fixed_id");
+   struct lg1xx_ctx *fallback = create_ctx(ws, false, "fallback_id");
+   uint32_t dummy_list = lg1xx_ctx_bo_list_create(dummy);
+   uint32_t fixed_list = lg1xx_ctx_bo_list_create(fixed);
+   uint32_t cached = lg1xx_ctx_bo_list_create(dummy);
+
+   if (!dummy_list || !fixed_list || dummy_list == fixed_list ||
+       cached != dummy_list) {
+      fprintf(stderr, "expected distinct cached context lists\n");
+      exit(2);
+   }
+   lg1xx_ctx_destroy(fallback);
+   lg1xx_ctx_destroy(fixed);
+   struct lg1xx_ctx *reused = create_ctx(ws, false, "reused_id");
+   fake_kernel_observe("dummy_list", dummy_list);
+   fake_kernel_observe("fixed_list", fixed_list);
+   fake_kernel_observe("dummy_cached", cached);
+   lg1xx_ctx_destroy(reused);
+   lg1xx_ctx_destroy(dummy);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_ctx_free_fail(void)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   lg1xx_ctx_destroy(create_ctx(ws, false, "ctx_id"));
+   destroy_and_observe(ws);
+}
+
+static void
+observe_ctx_failure(struct lg1xx_winsys *ws)
+{
+   struct lg1xx_ctx *ctx = lg1xx_ctx_create(ws, false);
+   fake_kernel_observe("failed", ctx == NULL);
+   lg1xx_ctx_destroy(ctx);
+}
+
+static void
+scenario_ctx_fail(void)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   observe_ctx_failure(ws);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_ctx_mmap_fail(void)
+{
+   set_map_retry("1");
+   scenario_ctx_fail();
+}
+
+static void
+scenario_ctx_cpu_fail(void)
+{
+   fake_kernel_fail_maps(1);
+   scenario_ctx_mmap_fail();
+}
+
+static void
+scenario_ctx_exhausted(void)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   const uint64_t base = HIGH_VA_OFFSET_FALLBACK;
+   require_va("full window",
+              lg1xx_winsys_va_reserve(ws, base, VAMGR_HIGH_END(base) - base),
+              base);
+   observe_ctx_failure(ws);
+   destroy_and_observe(ws);
+}
+
+/* LG1XX_RING_GFX_VA, LG1XX_RING_DMA_VA and LG1XX_RING_SIZE in lg1xx_winsys.c. */
+#define CTX_GFX_VA 0x101060000ull
+#define CTX_DMA_VA 0x101090000ull
+#define CTX_RING_SIZE 196608
+
+static void
+scenario_ctx_gfx_map_fail(void)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   observe_ctx_failure(ws);
+   fake_kernel_observe("gfx_held",
+                       !lg1xx_winsys_va_reserve(ws, CTX_GFX_VA, CTX_RING_SIZE));
+   destroy_and_observe(ws);
+}
+
+static void
+run_ctx_dma_fail(bool map_failed)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   observe_ctx_failure(ws);
+   observe_va("gfx_reused",
+              lg1xx_winsys_va_reserve(ws, CTX_GFX_VA, CTX_RING_SIZE), CTX_GFX_VA);
+   if (map_failed)
+      fake_kernel_observe("dma_held",
+                          !lg1xx_winsys_va_reserve(ws, CTX_DMA_VA, CTX_RING_SIZE));
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_ctx_dma_fail(void)
+{
+   run_ctx_dma_fail(false);
+}
+
+static void
+scenario_ctx_dma_map_fail(void)
+{
+   run_ctx_dma_fail(true);
+}
+
+static void
+register_globals(struct lg1xx_winsys *ws, struct lg1xx_ctx *ctx)
+{
+   lg1xx_ctx_bo_list_add(ctx, NULL);
+   if (lg1xx_ctx_bo_list_create(NULL)) {
+      fprintf(stderr, "unexpected list for NULL context\n");
+      exit(2);
+   }
+   for (unsigned i = 0; i <= MAX_CTX_GLOBAL_BOS; i++) {
+      struct lg1xx_bo *bo = create_map_bo(ws, 0x4000);
+      if (i == 0) {
+         lg1xx_ctx_bo_list_add(NULL, bo);
+         lg1xx_ctx_bo_list_add(ctx, bo);
+      }
+      lg1xx_ctx_bo_list_add(ctx, bo);
+      lg1xx_bo_destroy(bo);
+   }
+   fake_kernel_observe("dropped_extra", fake_kernel_close_count() == 1 &&
+      fake_kernel_last_close() == FIRST_BO_HANDLE + 3 + MAX_CTX_GLOBAL_BOS);
+}
+
+static void
+observe_list(struct lg1xx_ctx *ctx)
+{
+   uint32_t handle = lg1xx_ctx_bo_list_create(ctx);
+   uint32_t cached = lg1xx_ctx_bo_list_create(ctx);
+   if (!handle || cached != handle) {
+      fprintf(stderr, "expected a cached BO list handle\n");
+      exit(2);
+   }
+   fake_kernel_observe("list_handle", handle);
+   fake_kernel_observe("cached_handle", cached);
+}
+
+static void
+scenario_ctx_list(void)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   struct lg1xx_ctx *ctx = create_ctx(ws, false, "ctx_id");
+   register_globals(ws, ctx);
+   observe_list(ctx);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+run_ctx_list_fail(bool retry)
+{
+   struct lg1xx_winsys *ws = ctx_winsys();
+   struct lg1xx_ctx *ctx = create_ctx(ws, false, "ctx_id");
+   if (retry)
+      fake_kernel_observe("list_failed", !lg1xx_ctx_bo_list_create(ctx));
+   observe_list(ctx);
+   lg1xx_ctx_destroy(ctx);
+   destroy_and_observe(ws);
+}
+
+static void
+scenario_ctx_list_retry(void)
+{
+   run_ctx_list_fail(true);
+}
+
+static void
+scenario_ctx_list_destroy_fail(void)
+{
+   run_ctx_list_fail(false);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -854,6 +1063,20 @@ static const struct {
    { "va_default", scenario_va_default },
    { "va_private", scenario_va_private },
    { "va_shared", scenario_va_shared },
+   { "ctx_lifetime", scenario_ctx_lifetime },
+   { "ctx_free_fail", scenario_ctx_free_fail },
+   { "ctx_alloc_fail", scenario_ctx_fail },
+   { "ctx_fence_fail", scenario_ctx_fail },
+   { "ctx_mmap_fail", scenario_ctx_mmap_fail },
+   { "ctx_cpu_fail", scenario_ctx_cpu_fail },
+   { "ctx_gfx_fail", scenario_ctx_fail },
+   { "ctx_gfx_map_fail", scenario_ctx_gfx_map_fail },
+   { "ctx_dma_fail", scenario_ctx_dma_fail },
+   { "ctx_dma_map_fail", scenario_ctx_dma_map_fail },
+   { "ctx_exhausted", scenario_ctx_exhausted },
+   { "ctx_list", scenario_ctx_list },
+   { "ctx_list_retry", scenario_ctx_list_retry },
+   { "ctx_list_destroy_fail", scenario_ctx_list_destroy_fail },
 };
 
 int

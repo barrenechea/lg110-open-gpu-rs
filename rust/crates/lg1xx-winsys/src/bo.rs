@@ -561,6 +561,14 @@ impl Bo {
     /// The T-VA-FREE path (`:797`) returns the VA interval to the `VaManager` when
     /// `LG1XX_VA_FREE` is on.
     pub fn va_unmap(&mut self, va_address: u64) {
+        self.va_unmap_inner(va_address, false);
+    }
+
+    pub(crate) fn unmap_ring(&mut self) {
+        self.va_unmap_inner(self.va, true);
+    }
+
+    fn va_unmap_inner(&mut self, va_address: u64, force_free: bool) {
         if va_address == 0 {
             return;
         }
@@ -602,13 +610,8 @@ impl Bo {
             }
         }
 
-        // T-VA-FREE (lg1xx_winsys.c:797): return the interval to the manager
-        // when LG1XX_VA_FREE is on. The C discards the free result and the
-        // manager free is idempotent on an unknown or already-freed VA, so it
-        // is safe beside the ring's explicit free. The C guards `bo->ws &&
-        // bo->ws->vamgr` (:800), but the BO holds a live `Arc<Device>` whose
-        // vamgr is always set, so the guard collapses.
-        if env_knob_on("LG1XX_VA_FREE") {
+        // Ring reservations return even with LG1XX_VA_FREE off (lg1xx_winsys.c:1190).
+        if force_free || env_knob_on("LG1XX_VA_FREE") {
             self.device.with_vamgr(|m| m.free(va_address));
         }
 

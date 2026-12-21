@@ -601,7 +601,7 @@ pub unsafe extern "C" fn lg1xx_rs_bo_create(
 /// Mirrors the C `lg1xx_bo_destroy` (`lg1xx_winsys.c:587`). A NULL handle is a
 /// no-op, the C `if (!bo) return` (`:591`). Releases the [`Arc`] reference the
 /// create stored, so at a zero strong count the [`Bo`] `Drop` runs, the GPU VA
-/// unmap, the CPU munmap and the GEM close (`bo.rs:985`), matching the C destroy
+/// unmap, the CPU munmap and the GEM close, matching the C destroy
 /// body. The C `assert(bo->refcnt > 0)` (`:594`) is carried by the Arc.
 ///
 /// # Safety

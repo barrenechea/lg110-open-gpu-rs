@@ -197,3 +197,40 @@ lg1xx_read_wait_deadline_ns(void)
 {
    return lg1xx_rs_read_wait_deadline_ns();
 }
+
+struct lg1xx_ctx *
+lg1xx_ctx_create(struct lg1xx_winsys *ws, bool skip_fixed_va)
+{
+   return (struct lg1xx_ctx *)lg1xx_rs_ctx_create(
+      (const lg1xx_rs_device *)ws, skip_fixed_va);
+}
+
+void
+lg1xx_ctx_destroy(struct lg1xx_ctx *ctx)
+{
+   lg1xx_rs_ctx_destroy((lg1xx_rs_ctx *)ctx);
+}
+
+uint32_t
+lg1xx_ctx_id(struct lg1xx_ctx *ctx)
+{
+   return lg1xx_rs_ctx_id((const lg1xx_rs_ctx *)ctx);
+}
+
+struct lg1xx_winsys *
+lg1xx_ctx_winsys(struct lg1xx_ctx *ctx)
+{
+   return (struct lg1xx_winsys *)lg1xx_rs_ctx_winsys((const lg1xx_rs_ctx *)ctx);
+}
+
+void
+lg1xx_ctx_bo_list_add(struct lg1xx_ctx *ctx, struct lg1xx_bo *bo)
+{
+   lg1xx_rs_ctx_bo_list_add((lg1xx_rs_ctx *)ctx, (lg1xx_rs_bo *)bo);
+}
+
+uint32_t
+lg1xx_ctx_bo_list_create(struct lg1xx_ctx *ctx)
+{
+   return lg1xx_rs_ctx_bo_list_create((lg1xx_rs_ctx *)ctx);
+}

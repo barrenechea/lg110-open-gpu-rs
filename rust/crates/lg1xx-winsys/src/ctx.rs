@@ -97,16 +97,12 @@ impl Ctx {
     ///
     /// On a failure after the ctx id is assigned the C runs `lg1xx_ctx_destroy`
     /// (`goto fail`, `:1154` to `:1156`), which frees the kernel context before
-    /// the BOs. The port drops the BOs inside `build` as it returns `Err` and
-    /// then frees the context in the error arm, the reverse of the C order. The
-    /// unconditional return of the ring VA reservations lives in the Drop, so a
-    /// failed create does not return them. The Bo `va_unmap` knob free covers
-    /// them only under the knob, a watch item.
+    /// the BOs.
     ///
     /// # Errors
     ///
     /// Returns `Err` when the CTX alloc, a GEM create, a GEM mmap or a `GEM_VA`
-    /// map fails, matching the C NULL return.
+    /// map fails, or when a ring maps at address zero.
     pub fn create(device: &Arc<Device>, skip_fixed_va: bool) -> std::io::Result<Ctx> {
         // SAFETY: CtxIoctl is a union of zeroable integer fields, so the zeroed
         // value is valid, matching the C `= {0}` at lg1xx_winsys.c:1085.
@@ -140,15 +136,16 @@ impl Ctx {
         // ctx id read is safe.
         let ctx_id = unsafe { out.alloc.ctx_id };
 
-        match build(device, ctx_id, skip_fixed_va) {
+        let mut partial = PartialCtx::default();
+        match build(device, ctx_id, skip_fixed_va, &mut partial) {
             Ok(ctx) => Ok(ctx),
-            // The C goto fail at lg1xx_winsys.c:1155 runs lg1xx_ctx_destroy,
-            // which frees the kernel context before the BOs. The BOs are locals
-            // of build, so they drop as build returns Err and this arm then frees
-            // the context, the reverse of the C order, harmless because the
-            // FREE_CTX and the BO GEM_CLOSE ioctls are independent.
             Err(e) => {
                 free_ctx(device, ctx_id);
+                drop(partial.fence);
+                // INFALLIBLE: the builder owns the only reference to each created BO.
+                if let Some(gfx) = partial.gfx.as_mut().and_then(Arc::get_mut) {
+                    gfx.unmap_ring();
+                }
                 Err(e)
             }
         }
@@ -375,59 +372,52 @@ fn bo_list_add_handle(entries: &mut [BoListEntry], n: &mut usize, handle: u32) -
     true
 }
 
-/// Build the fence BO and the two ring BOs, mirroring the C block at
-/// `lg1xx_winsys.c:1105` to `:1147`. The C `goto fail` on any failure runs
-/// `lg1xx_ctx_destroy`. The port returns `Err` and the caller frees the context.
-fn build(device: &Arc<Device>, ctx_id: u32, skip_fixed_va: bool) -> std::io::Result<Ctx> {
-    // The C creates the fence BO at lg1xx_winsys.c:1106, maps it at :1110 and
-    // zeroes it at :1112. The Rust Bo::map caches the mapping, so the pointer
-    // is the cached region and the zero write covers its full length.
-    let mut fence_bo = Bo::create(Arc::clone(device), FENCE_SZ, 0, GSGPU_GEM_DOMAIN_GTT, 0)?;
-    {
-        let bo = bo_mut(&mut fence_bo)?;
-        let ptr = bo.map()?;
-        let len = usize::try_from(FENCE_SZ).map_err(|_| std::io::Error::from(Errno::INVAL))?;
-        // SAFETY: ptr is a live FENCE_SZ-byte CPU mapping, so writing zeros over
-        // it in place is valid, matching the C memset at lg1xx_winsys.c:1112.
-        unsafe { core::ptr::write_bytes(ptr, 0, len) };
+#[derive(Default)]
+struct PartialCtx {
+    fence: Option<Arc<Bo>>,
+    gfx: Option<Arc<Bo>>,
+    dma: Option<Arc<Bo>>,
+}
+
+fn build_ring(
+    device: &Arc<Device>,
+    slot: &mut Option<Arc<Bo>>,
+    skip_fixed_va: bool,
+    fixed_va: u64,
+) -> std::io::Result<u64> {
+    let ring = Bo::create(Arc::clone(device), RING_SIZE, 0, GSGPU_GEM_DOMAIN_GTT, 0)?;
+    let bo = bo_mut(slot.insert(ring))?;
+    let base = if skip_fixed_va {
+        device.va_alloc(RING_SIZE)
+    } else {
+        ctx_ring_va(device, fixed_va)
+    };
+    let va = bo.va_map(
+        base,
+        0,
+        RING_SIZE,
+        GSGPU_VM_PAGE_READABLE | GSGPU_VM_PAGE_EXECUTABLE,
+    )?;
+    if va == 0 {
+        return Err(Errno::INVAL.into());
     }
+    Ok(va)
+}
 
-    // The C creates the GFX ring BO at lg1xx_winsys.c:1121 and VA-maps it at
-    // :1125 to the fixed VA through lg1xx_ctx_ring_va, or to a first-fit VA
-    // when skip_fixed_va. The Rust va_map returns the mapped VA.
-    let mut ring_gfx_bo = Bo::create(Arc::clone(device), RING_SIZE, 0, GSGPU_GEM_DOMAIN_GTT, 0)?;
-    let gfx_base = if skip_fixed_va {
-        device.va_alloc(RING_SIZE)
-    } else {
-        ctx_ring_va(device, RING_GFX_VA)
-    };
-    let ring_gfx_va = {
-        let bo = bo_mut(&mut ring_gfx_bo)?;
-        bo.va_map(
-            gfx_base,
-            0,
-            RING_SIZE,
-            GSGPU_VM_PAGE_READABLE | GSGPU_VM_PAGE_EXECUTABLE,
-        )?
-    };
+fn build(
+    device: &Arc<Device>,
+    ctx_id: u32,
+    skip_fixed_va: bool,
+    partial: &mut PartialCtx,
+) -> std::io::Result<Ctx> {
+    let fence = Bo::create(Arc::clone(device), FENCE_SZ, 0, GSGPU_GEM_DOMAIN_GTT, 0)?;
+    let ptr = bo_mut(partial.fence.insert(fence))?.map()?;
+    let len = usize::try_from(FENCE_SZ).map_err(|_| std::io::Error::from(Errno::INVAL))?;
+    // SAFETY: ptr is a live FENCE_SZ-byte CPU mapping (lg1xx_winsys.c:1112).
+    unsafe { core::ptr::write_bytes(ptr, 0, len) };
 
-    // The C creates the DMA ring BO at lg1xx_winsys.c:1135 and VA-maps it at
-    // :1139 the same way.
-    let mut ring_dma_bo = Bo::create(Arc::clone(device), RING_SIZE, 0, GSGPU_GEM_DOMAIN_GTT, 0)?;
-    let dma_base = if skip_fixed_va {
-        device.va_alloc(RING_SIZE)
-    } else {
-        ctx_ring_va(device, RING_DMA_VA)
-    };
-    let ring_dma_va = {
-        let bo = bo_mut(&mut ring_dma_bo)?;
-        bo.va_map(
-            dma_base,
-            0,
-            RING_SIZE,
-            GSGPU_VM_PAGE_READABLE | GSGPU_VM_PAGE_EXECUTABLE,
-        )?
-    };
+    let ring_gfx_va = build_ring(device, &mut partial.gfx, skip_fixed_va, RING_GFX_VA)?;
+    let ring_dma_va = build_ring(device, &mut partial.dma, skip_fixed_va, RING_DMA_VA)?;
 
     // The C prints the ring layout on stderr (`lg1xx_winsys.c:1149`) through the
     // log sink, the ctx id as `%d`, the two ring VAs as `0x%llx` and the
@@ -447,10 +437,11 @@ fn build(device: &Arc<Device>, ctx_id: u32, skip_fixed_va: bool) -> std::io::Res
     Ok(Ctx {
         device: Arc::clone(device),
         ctx_id,
-        fence_bo,
-        ring_gfx_bo,
+        // INFALLIBLE: the fence and both rings were inserted before mapping.
+        fence_bo: partial.fence.take().ok_or(Errno::INVAL)?,
+        ring_gfx_bo: partial.gfx.take().ok_or(Errno::INVAL)?,
         ring_gfx_va,
-        ring_dma_bo,
+        ring_dma_bo: partial.dma.take().ok_or(Errno::INVAL)?,
         ring_dma_va,
         bo_list_handle: AtomicU32::new(0),
         global_bos: Vec::new(),

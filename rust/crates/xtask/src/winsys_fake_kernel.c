@@ -72,6 +72,7 @@ struct tracked_map {
 
 static struct tracked_map maps[MAX_MAP_ADDRESSES];
 static unsigned map_failures;
+static bool check_fences;
 static int fake_fd = -1;
 static enum info_variant info_variant = INFO_NORMAL;
 static int info_fd = -1;
@@ -198,6 +199,10 @@ parse_fault(void)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_METADATA;
    else if (len[0] == 4 && memcmp(field[0], "WAIT", 4) == 0)
       fault.request = DRM_IOCTL_LOONGGPU_GEM_WAIT_IDLE;
+   else if (len[0] == 3 && memcmp(field[0], "CTX", 3) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_CTX;
+   else if (len[0] == 7 && memcmp(field[0], "BO_LIST", 7) == 0)
+      fault.request = DRM_IOCTL_LOONGGPU_BO_LIST;
    else
       fail("malformed " FAULT_ENV " rule: ", rule);
    if (!parse_selector(field[1], len[1]) ||
@@ -413,6 +418,54 @@ fake_vm(const char *fd_name, union drm_loonggpu_vm *vm)
 }
 
 static int
+fake_ctx(const char *fd_name, union drm_loonggpu_ctx *ctx)
+{
+   static uint32_t next_id = FIRST_CTX_ID;
+   const struct drm_loonggpu_ctx_in *in = &ctx->in;
+
+   if (in->op != LOONGGPU_CTX_OP_ALLOC_CTX && in->op != LOONGGPU_CTX_OP_FREE_CTX)
+      fail("unexpected CTX operation", "");
+   line_add("ioctl CTX fd=%s op=%u flags=%u id=%u priority=%d", fd_name,
+            in->op, in->flags, in->ctx_id, in->priority);
+   if (fault_fires(DRM_IOCTL_LOONGGPU_CTX, in->op))
+      return finish_ioctl(fault.err);
+   if (in->op == LOONGGPU_CTX_OP_ALLOC_CTX) {
+      ctx->out.alloc.ctx_id = next_id++;
+      line_add(" out=%u", ctx->out.alloc.ctx_id);
+   }
+   return finish_ioctl(0);
+}
+
+static int
+fake_bo_list(const char *fd_name, union drm_loonggpu_bo_list *list)
+{
+   static uint32_t next_handle = 301;
+   const struct drm_loonggpu_bo_list_in *in = &list->in;
+   const struct drm_loonggpu_bo_list_entry *entries =
+      (const struct drm_loonggpu_bo_list_entry *)(uintptr_t)in->bo_info_ptr;
+   bool create = in->operation == LOONGGPU_BO_LIST_OP_CREATE;
+
+   if ((!create && in->operation != LOONGGPU_BO_LIST_OP_DESTROY) ||
+       in->bo_number > MAX_CTX_GLOBAL_BOS + 3 ||
+       in->bo_info_size != sizeof(*entries) ||
+       (entries != NULL) != create || (in->bo_number != 0) != create)
+      fail("invalid BO_LIST request", "");
+   line_add("ioctl BO_LIST fd=%s op=%u handle=%u count=%u size=%u ptr=%d entries=",
+            fd_name, in->operation, in->list_handle, in->bo_number,
+            in->bo_info_size, entries != NULL);
+   for (uint32_t i = 0; i < in->bo_number; i++)
+      line_add("%s%u:%u", i ? "," : "", entries[i].bo_handle,
+               entries[i].bo_priority);
+   if (fault_fires(DRM_IOCTL_LOONGGPU_BO_LIST, in->operation))
+      return finish_ioctl(fault.err);
+   if (create) {
+      list->out.list_handle = next_handle++;
+      line_add(" out=%u", list->out.list_handle);
+   }
+   return finish_ioctl(0);
+}
+
+static int
 fake_create(const char *fd_name, union drm_loonggpu_gem_create *create)
 {
    static uint32_t next_handle = FIRST_BO_HANDLE;
@@ -574,6 +627,10 @@ fake_ioctl(int fd, const char *fd_name, unsigned long request, void *arg)
    }
    if (request == DRM_IOCTL_LOONGGPU_VM)
       return fake_vm(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_CTX)
+      return fake_ctx(fd_name, arg);
+   if (request == DRM_IOCTL_LOONGGPU_BO_LIST)
+      return fake_bo_list(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_CREATE)
       return fake_create(fd_name, arg);
    if (request == DRM_IOCTL_LOONGGPU_GEM_MMAP)
@@ -658,6 +715,12 @@ issued_range(off64_t offset, size_t len)
    return false;
 }
 
+void
+fake_kernel_check_fences(void)
+{
+   check_fences = true;
+}
+
 void *
 __wrap_mmap64(void *hint, size_t len, int prot, int flags, int fd, off64_t offset)
 {
@@ -684,6 +747,11 @@ __wrap_mmap64(void *hint, size_t len, int prot, int flags, int fd, off64_t offse
    if (fd_name) {
       int err = addr == MAP_FAILED ? errno : 0;
       unsigned id = addr == MAP_FAILED ? 0 : track_map(addr, len);
+      if (check_fences && id) {
+         if (len != 16384)
+            fail("wrong context fence size", "");
+         memset(addr, 0xa5, len);
+      }
       line_add("mmap id=%u fd=%s len=%zu prot=%d flags=%d offset=%lld errno=%d\n",
                id, fd_name, len, prot, flags, (long long)offset, err);
       line_write();
@@ -709,6 +777,13 @@ __wrap_munmap(void *addr, size_t len)
       return __real_munmap(addr, len);
    if (len != map->len)
       fail("wrong munmap length for fake BO", "");
+   if (check_fences) {
+      const unsigned char *bytes = addr;
+      for (size_t i = 0; i < len; i++) {
+         if (bytes[i])
+            fail("context fence was not cleared", "");
+      }
+   }
    if (__real_munmap(addr, len) != 0)
       fail("munmap failed: ", strerror(errno));
    line_add("munmap id=%u len=%zu\n", map->id, len);

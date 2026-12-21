@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define FIRST_BO_HANDLE 0x81230501u
+#define FIRST_CTX_ID 71u
+#define MAX_CTX_GLOBAL_BOS 32u
 #define TILING_ANSWER 0x12345678abcdefffULL
 #define FAKE_NOW_NS 42000000123ULL
 #define VA_OFFSET_ANSWER 0x200000ull
@@ -33,6 +35,7 @@ int fake_kernel_info_fd(void);
 unsigned fake_kernel_close_count(void);
 uint32_t fake_kernel_last_close(void);
 void fake_kernel_fail_maps(unsigned count);
+void fake_kernel_check_fences(void);
 unsigned fake_kernel_map_id(const void *addr);
 int fake_kernel_open(void);
 void fake_kernel_observe(const char *name, unsigned long long value);
