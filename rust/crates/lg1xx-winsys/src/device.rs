@@ -236,6 +236,12 @@ pub struct Device {
     pub(crate) last_submit_ip_type: AtomicU32,
 }
 
+#[cfg(target_os = "linux")]
+// SAFETY: This matches the libc declaration in fcntl.h.
+unsafe extern "C" {
+    pub(crate) fn fcntl(fd: RawFd, command: i32, ...) -> i32;
+}
+
 impl Device {
     /// Mirror of the C `lg1xx_winsys_create` (`lg1xx_winsys.c:395`): own a
     /// private fd, read the device info once and seed the VA manager.
@@ -256,10 +262,45 @@ impl Device {
     /// Returns `Err` if the dup or VA manager seed fails, or if Linux cannot
     /// determine which live DRM file owns the GEM handles on `x86_64` or `loongarch64`.
     pub fn new(fd: impl AsFd) -> std::io::Result<Device> {
-        // Borrow the caller fd so the dup does not consume it. The seed fstat's
-        // and keys the registry on the original fd, matching the C passing `fd`
-        // (not `ws->fd`) to `lg1xx_va_share_acquire` at lg1xx_winsys.c:435.
-        let owned = Arc::new(fcntl_dupfd_cloexec(&fd, 0)?);
+        let fd = fd.as_fd();
+        Self::from_duplicate(fd.as_raw_fd(), fcntl_dupfd_cloexec(fd, 0)?)
+    }
+
+    /// Create a device from a raw descriptor supplied by C.
+    ///
+    /// # Safety
+    ///
+    /// Invalid numbers are allowed. The caller must authorize device access
+    /// to whichever file `fd` names at the time of duplication.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::new`] on Linux and
+    /// [`std::io::ErrorKind::Unsupported`] elsewhere.
+    pub unsafe fn duplicate_raw(fd: RawFd) -> std::io::Result<Device> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+
+            // SAFETY: F_DUPFD_CLOEXEC takes an integer minimum. The caller
+            // authorizes access and fcntl rejects invalid descriptors.
+            let dup = unsafe { fcntl(fd, lg1xx_uapi::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: F_DUPFD_CLOEXEC returned a fresh descriptor we own.
+            let owned = unsafe { OwnedFd::from_raw_fd(dup) };
+            Self::from_duplicate(fd, owned)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fd;
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn from_duplicate(caller: RawFd, owned: OwnedFd) -> std::io::Result<Device> {
+        let owned = Arc::new(owned);
         #[cfg(all(
             target_os = "linux",
             target_pointer_width = "64",
@@ -274,7 +315,7 @@ impl Device {
         let handles = Arc::default();
         let mut info = DeviceInfo::default();
         query_dev_info(&owned, &mut info);
-        let vamgr = seed_vamgr(fd, &info)?;
+        let vamgr = seed_vamgr(caller, &owned, &info)?;
         Ok(Device {
             fd: owned,
             handles,
@@ -655,7 +696,7 @@ impl Drop for Device {
 /// (`LG1XX_VA_MGR_SHARED`) it aliases the registry manager, falling back to a
 /// private one on any acquire failure (`:428` to `:447`). The C returns NULL when
 /// the manager init fails (`:448` to `:453`), the port returns `Err`.
-fn seed_vamgr(fd: impl AsFd, info: &DeviceInfo) -> std::io::Result<Vamgr> {
+fn seed_vamgr(caller: RawFd, owned: impl AsFd, info: &DeviceInfo) -> std::io::Result<Vamgr> {
     let low_base = info.virtual_address_offset;
     let mut low_max = info.virtual_address_max;
     let high_base = info.high_va_offset;
@@ -678,7 +719,7 @@ fn seed_vamgr(fd: impl AsFd, info: &DeviceInfo) -> std::io::Result<Vamgr> {
     let size = low_max.wrapping_sub(low_base);
 
     if env_knob_on("LG1XX_VA_MGR_SHARED") {
-        if let Some(entry) = va_share_acquire(fd, low_base, size, align, high_base) {
+        if let Some(entry) = va_share_acquire(caller, owned, low_base, size, align, high_base) {
             return Ok(Vamgr::Shared(entry));
         }
     }
@@ -693,26 +734,26 @@ fn seed_vamgr(fd: impl AsFd, info: &DeviceInfo) -> std::io::Result<Vamgr> {
 }
 
 /// Mirror of the C `lg1xx_va_share_acquire` (`lg1xx_winsys.c:219`): find or
-/// create the shared manager for `fd`, `None` when the fstat fails or the
+/// create the shared manager for `caller`, `None` when the fstat fails or the
 /// manager init fails, so the caller builds a private manager.
 fn va_share_acquire(
-    fd: impl AsFd,
+    caller: RawFd,
+    owned: impl AsFd,
     base: u64,
     size: u64,
     align: u64,
     high_va_offset: u64,
 ) -> Option<Arc<VaShareEntry>> {
-    // The C fstats the caller fd before the lock and returns NULL on failure
-    // (lg1xx_winsys.c:226).
-    let st = rustix::fs::fstat(&fd).ok()?;
-    let raw_fd = fd.as_fd().as_raw_fd();
+    // The C registry keys on the caller number (lg1xx_winsys.c:435).
+    // The duplicate pins the same file for fstat.
+    let st = rustix::fs::fstat(owned).ok()?;
     let dev = st.st_dev;
     let ino = st.st_ino;
     let rdev = st.st_rdev;
 
     let mut shares = lock(&VA_SHARES);
     for e in shares.iter() {
-        if e.fd == raw_fd && e.dev == dev && e.ino == ino && e.rdev == rdev {
+        if e.fd == caller && e.dev == dev && e.ino == ino && e.rdev == rdev {
             e.refcount.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(e));
         }
@@ -722,7 +763,7 @@ fn va_share_acquire(
     // lock, freeing the entry when the init fails (:243).
     let vamgr = VaManager::new(base, size, align, high_va_offset)?;
     let entry = Arc::new(VaShareEntry {
-        fd: raw_fd,
+        fd: caller,
         dev,
         ino,
         rdev,
@@ -1136,9 +1177,10 @@ mod tests {
             rustix::fs::Mode::empty(),
         )
         .expect("open /dev/zero");
-        let e1 = va_share_acquire(&fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
+        let caller = fd.as_raw_fd();
+        let e1 = va_share_acquire(caller, &fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
             .expect("acquire");
-        let e2 = va_share_acquire(&fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
+        let e2 = va_share_acquire(caller, &fd, 0x10_0000, 0xff_ffe0_0000, 16384, 0x1_0000_0000)
             .expect("acquire");
         assert!(Arc::ptr_eq(&e1, &e2));
         assert_eq!(e1.refcount.load(Ordering::Relaxed), 2);

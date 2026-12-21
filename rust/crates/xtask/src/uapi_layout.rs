@@ -699,6 +699,7 @@ fn constants() -> Result<Vec<(&'static str, i128)>, Box<dyn Error>> {
         DRM_IOCTL_PRIME_HANDLE_TO_FD,
         DRM_IOCTL_PRIME_FD_TO_HANDLE,
         DRM_CLOEXEC,
+        F_DUPFD_CLOEXEC,
         DRM_IOCTL_GSGPU_GEM_CREATE,
         DRM_IOCTL_GSGPU_GEM_MMAP,
         DRM_IOCTL_GSGPU_CTX,

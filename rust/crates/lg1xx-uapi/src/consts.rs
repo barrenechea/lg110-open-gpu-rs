@@ -226,3 +226,6 @@ pub const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1 << 0;
 /// host and `LoongArch` targets because both glibc `fcntl.h` chains define
 /// `O_CLOEXEC` as `02000000`, and the uapi-layout gate pins it on both.
 pub const DRM_CLOEXEC: u32 = 1 << 19;
+
+/// Linux `fcntl.h` command used by `lg1xx_winsys.c:404` to duplicate the caller fd.
+pub const F_DUPFD_CLOEXEC: i32 = 1030;

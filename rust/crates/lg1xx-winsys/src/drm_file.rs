@@ -3,7 +3,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::device::{HandleTable, lock};
+use crate::device::{HandleTable, fcntl, lock};
 
 // Linux v6.10 include/uapi/linux/fcntl.h and include/uapi/linux/kcmp.h.
 const F_DUPFD_QUERY: c_int = 1027;
@@ -14,9 +14,8 @@ const SYS_KCMP: c_long = 312;
 #[cfg(target_arch = "loongarch64")]
 const SYS_KCMP: c_long = 272;
 
-// SAFETY: These match the libc declarations in fcntl.h and unistd.h.
+// SAFETY: This matches the libc declaration in unistd.h.
 unsafe extern "C" {
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     fn syscall(number: c_long, ...) -> c_long;
 }
 

@@ -112,7 +112,6 @@
 //! a failed create.
 
 use std::ffi::c_int;
-use std::os::fd::BorrowedFd;
 use std::ptr;
 use std::sync::Arc;
 
@@ -160,29 +159,13 @@ pub struct SubmitSyncC {
 ///
 /// # Safety
 ///
-/// `fd` is the descriptor the C `lg1xx_winsys_create` dups with
-/// `F_DUPFD_CLOEXEC` into `ws->fd` (`:404`), and the call is sound for any
-/// `fd`. [`BorrowedFd::borrow_raw`] cannot wrap -1, so
-/// a negative fd returns NULL before the borrow, matching the C where the dup of
-/// a negative fd fails with `EBADF` (`:404`). For a non-negative fd the borrow
-/// does not consume the caller fd, matching the C `F_DUPFD_CLOEXEC` dup into
-/// `ws->fd` (`:404`). An fd that is not open fails the [`Device::new`] dup, so
-/// the create returns NULL like the C. The caller owns the returned handle and
-/// releases it with [`lg1xx_rs_device_destroy`].
+/// Invalid descriptors are allowed and return NULL. The caller must authorize
+/// device access to whichever file `fd` names at duplication and release each
+/// successful handle with [`lg1xx_rs_device_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lg1xx_rs_device_new(fd: c_int) -> *mut Device {
-    // BorrowedFd::borrow_raw cannot wrap -1, and the C dup of a negative fd
-    // fails with EBADF (lg1xx_winsys.c:404), so a negative fd returns NULL
-    // before the borrow, matching the C.
-    if fd < 0 {
-        return ptr::null_mut();
-    }
-    // SAFETY: fd is non-negative per the guard above, so borrow_raw wraps it as
-    // a borrow without the -1 panic, the Device::new dup does not consume it,
-    // and an fd that is not open fails the dup inside Device::new rather than
-    // here.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    match Device::new(borrowed) {
+    // SAFETY: The caller authorizes device access if fd is open.
+    match unsafe { Device::duplicate_raw(fd) } {
         Ok(device) => arc_into_raw_mut(Arc::new(device)),
         Err(_) => ptr::null_mut(),
     }
@@ -2231,37 +2214,25 @@ mod tests {
         unsafe { lg1xx_rs_device_destroy(dev) };
     }
 
-    /// An invalid fd makes the create return NULL, the C dup-failure path
-    /// (`lg1xx_winsys.c:405` to `:407`). The negative-fd guard returns NULL
-    /// before the borrow, matching the C dup of a negative fd failing with
-    /// `EBADF`, and `borrow_raw` cannot wrap -1.
-    ///
-    /// Negative control: removing the negative-fd guard lets `borrow_raw` panic
-    /// on the -1 fd and abort the test, so the test fails without the fix.
+    /// Invalid descriptors fail the C dup (`lg1xx_winsys.c:404` to `:407`).
     #[test]
     fn device_new_over_an_invalid_fd_returns_null() {
-        // SAFETY: the caller passes -1, a negative fd. The guard returns NULL
-        // before the borrow, matching the C dup of a negative fd failing with
-        // EBADF, so the create returns NULL like the C.
-        let dev = unsafe { lg1xx_rs_device_new(-1) };
-        assert!(dev.is_null(), "an invalid fd makes the create return NULL");
+        let _lock = lock_fds();
+        for fd in [-1, -2, c_int::MAX] {
+            // SAFETY: Invalid descriptors are allowed.
+            let dev = unsafe { lg1xx_rs_device_new(fd) };
+            assert!(dev.is_null(), "expected NULL for fd {fd}");
+        }
     }
 
-    /// A closed fd makes the create return NULL, the C dup-failure path
-    /// (`lg1xx_winsys.c:405` to `:407`). The fd is non-negative so the guard passes
-    /// it, and the `Device::new` dup of the closed fd fails with `EBADF`, so the
-    /// create returns NULL like the C.
-    ///
-    /// Negative control: returning a non-NULL handle from the `Err` arm of the
-    /// create fails the null assert.
+    /// A closed descriptor fails the C dup (`lg1xx_winsys.c:404` to `:407`).
     #[test]
     fn device_new_over_a_closed_fd_returns_null() {
         let _lock = lock_fds();
         let file = std::fs::File::open("/dev/null").expect("open /dev/null");
         let fd = file.as_raw_fd();
         drop(file);
-        // SAFETY: fd is non-negative so the guard passes it, the closed fd fails
-        // the Device::new dup with EBADF, and the create returns NULL like the C.
+        // SAFETY: The descriptor is closed and the lock prevents test reuse.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
         assert!(dev.is_null(), "a closed fd makes the create return NULL");
     }
