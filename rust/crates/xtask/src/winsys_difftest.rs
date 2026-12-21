@@ -49,6 +49,16 @@ const RECORDS_C: &str = include_str!("winsys_records.c");
 const UTIL_STUB_C: &str = include_str!("winsys_util_stub.c");
 const SCENARIOS_C: &str = include_str!("winsys_scenarios.c");
 const VA_THREADS_C: &str = include_str!("winsys_va_threads.c");
+const NULL_FD_C: &str = r#"#include <stdio.h>
+#include "lg1xx_winsys.h"
+
+int
+main(void)
+{
+   printf("%d\n", lg1xx_winsys_get_fd(NULL));
+   return 0;
+}
+"#;
 const SHIM_C: &str = include_str!("winsys_shim_rs.c");
 const NEG_WRAP_C: &str = include_str!("winsys_neg_wrap.c");
 
@@ -1301,6 +1311,109 @@ fn build_va_threads(
     check_va_threads(paths, work, &c, &rust)
 }
 
+fn null_fd_report(code: Option<i32>, stdout: &[u8], stderr: &str) -> bool {
+    code == Some(66)
+        && stdout.is_empty()
+        && stderr.lines().count() == 1
+        && stderr.rsplit('/').next().is_some_and(|line| {
+            line.starts_with("lg1xx_winsys.c:")
+                && line.contains(
+                    ": runtime error: member access within null pointer of type 'struct lg1xx_winsys'",
+                )
+        })
+}
+
+fn check_null_fd_c(
+    paths: &Paths,
+    flags: &[String],
+    source: &Path,
+    object: &Path,
+    main: &Path,
+    binary: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let sanitize = "-fsanitize=null";
+    compile(
+        paths,
+        Target::Host,
+        flags,
+        &[
+            "-ffunction-sections",
+            sanitize,
+            "-fno-sanitize-recover=null",
+        ],
+        source,
+        object,
+    )?;
+    let mut link = Command::new(Target::Host.cc(paths));
+    link.args([sanitize, "-Wl,--gc-sections"])
+        .arg(main)
+        .arg(object)
+        .arg("-o")
+        .arg(binary);
+    capture_stdout(link)?;
+    let mut command = Command::new(binary);
+    command.env_clear().env(
+        "UBSAN_OPTIONS",
+        "halt_on_error=1:exitcode=66:print_summary=0",
+    );
+    eprintln!("== {command:?}");
+    let output = command.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !null_fd_report(output.status.code(), &output.stdout, &stderr) {
+        return Err(format!(
+            "expected UBSan null member access, got {}, stdout {:?}, stderr {stderr:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        )
+        .into());
+    }
+    eprintln!("winsys-difftest: host get_fd(NULL): {stderr}");
+    Ok(())
+}
+
+fn check_null_fd(
+    paths: &Paths,
+    target: Target,
+    flags: &[String],
+    work: &Path,
+    name: &str,
+    capi: &(PathBuf, Vec<String>),
+) -> Result<(), Box<dyn Error>> {
+    let objects = work.join(target.name()).join("obj");
+    let bin = work.join(target.name()).join("bin");
+    let source = work.join("src/winsys_null_fd.c");
+    if matches!(target, Target::Host) {
+        let binary = bin.join("winsys-null-c");
+        let winsys = paths.repo.join(OVERLAY_DIR).join(WINSYS_DIR);
+        check_null_fd_c(
+            paths,
+            flags,
+            &winsys.join("lg1xx_winsys.c"),
+            &objects.join("lg1xx_winsys-null.o"),
+            &objects.join("winsys_null_fd.o"),
+            &binary,
+        )
+        .map_err(|err| format!("{}: {}: {err}", source.display(), binary.display()))?;
+    }
+    let harness = [
+        objects.join("winsys_null_fd.o"),
+        objects.join("winsys_fake_kernel.o"),
+        objects.join("winsys_shim_rs.o"),
+    ];
+    let binary = bin.join(format!("{name}-null"));
+    let context = format!("{}: {}", source.display(), binary.display());
+    let binary = link_rust(&target.cc(paths), binary, &harness, None, capi)
+        .map_err(|err| format!("{context}: {err}"))?;
+    let stdout = capture_stdout(target.run_command(&binary, paths))
+        .map_err(|err| format!("{context}: {err}"))?;
+    if stdout != b"-1\n" {
+        let actual = String::from_utf8_lossy(&stdout);
+        return Err(format!("{context}: expected -1, got {actual:?}").into());
+    }
+    eprintln!("winsys-difftest: {} get_fd(NULL) = -1", binary.display());
+    Ok(())
+}
+
 /// Builds the C, Rust and negative Rust scenario binaries for one target.
 fn build_binaries(
     paths: &Paths,
@@ -1326,6 +1439,7 @@ fn build_binaries(
         ("winsys_fake_kernel", &[]),
         ("winsys_util_stub", &[]),
         ("winsys_scenarios", &[]),
+        ("winsys_null_fd", &[]),
         ("winsys_shim_rs", &shim_includes),
         ("winsys_neg_wrap", &shim_includes),
     ];
@@ -1366,6 +1480,7 @@ fn build_binaries(
     capture_stdout(command)?;
 
     let capi = build_capi(paths, target)?;
+    check_null_fd(paths, target, flags, work, RUST_BINARY, &capi)?;
     if matches!(target, Target::Host) {
         build_va_threads(paths, work, sources, flags, harness_flags, &capi)?;
     }
@@ -1394,6 +1509,7 @@ fn build_binaries(
                 return Err(format!("{MESA_BINARY} would link the Cargo archive").into());
             }
             let mesa_capi = (archive, capi.1);
+            check_null_fd(paths, target, flags, work, MESA_BINARY, &mesa_capi)?;
             Some(link_rust(
                 &cc,
                 bin.join(MESA_BINARY),
@@ -2874,6 +2990,7 @@ fn run_in(paths: &Paths, work: &Path) -> Result<(), Box<dyn Error>> {
         ("winsys_util_stub.c", UTIL_STUB_C),
         ("winsys_scenarios.c", SCENARIOS_C),
         ("winsys_va_threads.c", VA_THREADS_C),
+        ("winsys_null_fd.c", NULL_FD_C),
         ("winsys_shim_rs.c", SHIM_C),
         ("winsys_neg_wrap.c", NEG_WRAP_C),
     ] {
@@ -2930,6 +3047,18 @@ mod tests {
             failed_lines,
             expect_zero: &[],
             expect_nonzero: &[],
+        }
+    }
+
+    #[test]
+    fn null_fd_report_requires_the_winsys_null_access() {
+        let report = "/src/lg1xx_winsys.c:493:13: runtime error: member access within null pointer of type 'struct lg1xx_winsys'\n";
+        assert!(null_fd_report(Some(66), b"", report));
+        assert!(!null_fd_report(Some(1), b"", report));
+        assert!(!null_fd_report(Some(66), b"-1\n", report));
+        assert!(!null_fd_report(Some(66), b"", &report.repeat(2)));
+        for marker in ["lg1xx_winsys.c", "runtime error", "struct lg1xx_winsys"] {
+            assert!(!null_fd_report(Some(66), b"", &report.replace(marker, "")));
         }
     }
 

@@ -24,7 +24,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 - The `mesa` profile toolchain (see Rules), with the `loongarch64-unknown-linux-gnu` target. `ci` tests the profile crates on the host and type-checks them for LoongArch on that toolchain. `build/recipes/dev-env/setup.sh` builds the capi chain for LoongArch on it under meson. `build/recipes/mesa-rust-probe/probe.sh` is run once on that toolchain and once on the one `rust-toolchain.toml` pins. Today the `mesa` toolchain is 1.85.0: `rustup toolchain install 1.85.0 --target loongarch64-unknown-linux-gnu`.
 - `bindgen` on `PATH` (`cargo install bindgen-cli`), which Mesa needs whenever Rust is on.
 - `qemu-user`, for `qemu-loongarch64`.
-- A host C compiler named `cc` with pthreads and ThreadSanitizer. The sanitizer must report source file names.
+- A host C compiler named `cc` with pthreads and support for ThreadSanitizer and the UndefinedBehaviorSanitizer null check. Both sanitizers must report source file names.
 - A host `nm` (binutils), which `winsys-difftest` uses.
 - Python 3 on `PATH` for splitting the quoted compiler commands in `winsys-difftest`.
 - `git` and `sha256sum` to check the files used to build the Mesa archive.
@@ -59,6 +59,8 @@ cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metada
 On LoongArch, each `winsys-difftest` scenario runs against the C reference and two separate Rust executables. One links the Cargo static library. The other links Mesa's `liblg1xx_capi.a`. Both must match the same expected records and output. Before linking the Mesa archive, the harness checks the setup completion marker and compares the driver crate file list and contents with the `.crates` stamp. Rerun `build/recipes/dev-env/setup.sh` after changes to those crates.
 
 `winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
+
+A separate `winsys-difftest` check calls `lg1xx_winsys_get_fd(NULL)`. The host C reference must report a null member access under UBSan. The Rust shim must return `-1` on the host and with both archives on LoongArch.
 
 `winsys-difftest` also compares the fake kernel's CS, WAIT_CS and FENCE_EXPORT records to the values used to construct each request. It checks both engines, all supported sync counts and all three export modes on the host and LoongArch. The test calls the fake handlers directly with valid requests backed by local buffers.
 
