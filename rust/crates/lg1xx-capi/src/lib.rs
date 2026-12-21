@@ -544,9 +544,9 @@ fn borrowed_device_handle(device: &Arc<Device>) -> *const Device {
 /// The C `lg1xx_bo_map` (`lg1xx_winsys.c:695`) and `lg1xx_bo_map_fresh`
 /// (`:706`, `:712`, `:720`) return `MAP_FAILED` on failure. The C callers
 /// compare the return against `MAP_FAILED` and never dereference it, so the
-/// exposed-provenance pointer carries the `-1` bit pattern without a cast.
+/// sentinel needs no provenance.
 fn map_failed() -> *mut u8 {
-    ptr::with_exposed_provenance_mut::<u8>(usize::MAX)
+    ptr::without_provenance_mut(usize::MAX)
 }
 
 /// Create a buffer object over the C ABI.
@@ -1876,6 +1876,15 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of, size_of_val};
     use std::os::fd::AsRawFd;
 
+    fn test_fd() -> std::os::fd::OwnedFd {
+        #[cfg(miri)]
+        return lg1xx_winsys::device::test_fd().expect("test fd");
+        #[cfg(not(miri))]
+        std::fs::File::open("/dev/null")
+            .expect("open /dev/null")
+            .into()
+    }
+
     /// The descriptor numbers are process-global and the cargo tests run in
     /// parallel threads, so every test that opens or writes a file takes this
     /// lock, keeping one test's descriptor from landing on another test's
@@ -2096,6 +2105,7 @@ mod tests {
     /// the type assert for a type that maps to a different spelling than the
     /// header.
     #[test]
+    #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_capi_device_info_layout_matches_the_rust_device_info() {
         let _lock = lock_fds();
         let probe = std::env::temp_dir().join("lg1xx_capi_device_info_layout.c");
@@ -2126,6 +2136,7 @@ mod tests {
     /// the type assert for a type that maps to a different spelling than the
     /// header.
     #[test]
+    #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_capi_submit_sync_layout_matches_the_rust_submit_sync_c() {
         let _lock = lock_fds();
         let probe = std::env::temp_dir().join("lg1xx_capi_submit_sync_layout.c");
@@ -2157,6 +2168,7 @@ mod tests {
     /// the [`CType`] bound for a type with no C spelling, and fails the type
     /// assert for a type that maps to a different spelling than the header.
     #[test]
+    #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_capi_bo_info_layout_matches_the_rust_bo_info() {
         let _lock = lock_fds();
         let probe = std::env::temp_dir().join("lg1xx_capi_bo_info_layout.c");
@@ -2191,12 +2203,12 @@ mod tests {
     #[test]
     fn device_new_over_dev_null_returns_a_handle_with_the_fallback_info() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle the create returned.
         let ws_fd = unsafe { lg1xx_rs_device_fd(dev) };
         assert!(ws_fd >= 0, "the device fd is non-negative");
@@ -2208,7 +2220,7 @@ mod tests {
         let dev_info_valid = unsafe { (*info).dev_info_valid };
         assert!(
             !dev_info_valid,
-            "the /dev/null device info carries the create fallback"
+            "the test device info carries the create fallback"
         );
         // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
         unsafe { lg1xx_rs_device_destroy(dev) };
@@ -2229,7 +2241,7 @@ mod tests {
     #[test]
     fn device_new_over_a_closed_fd_returns_null() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         drop(file);
         // SAFETY: The descriptor is closed and the lock prevents test reuse.
@@ -2280,12 +2292,12 @@ mod tests {
     #[test]
     fn va_alloc_over_dev_null_returns_a_va() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle the create returned.
         let va = unsafe { lg1xx_rs_device_va_alloc(dev, 4096) };
         assert_eq!(
@@ -2314,12 +2326,12 @@ mod tests {
     #[test]
     fn va_reserve_over_dev_null_returns_the_fixed_va() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle the create returned.
         let va = unsafe { lg1xx_rs_device_va_reserve(dev, 0x1_0000_0000, 4096) };
         assert_eq!(va, 0x1_0000_0000, "the reserve returns the fixed va");
@@ -2345,17 +2357,17 @@ mod tests {
     #[test]
     fn reserve_and_unreserve_vmid_over_dev_null() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle the create returned.
         let r = unsafe { lg1xx_rs_device_reserve_vmid(dev) };
         assert_eq!(
             r, -1,
-            "the VM ioctl over /dev/null fails and the entry returns -1"
+            "the VM ioctl on the test fd fails and the entry returns -1"
         );
         // SAFETY: dev is the non-NULL handle the create returned.
         unsafe { lg1xx_rs_device_unreserve_vmid(dev) };
@@ -2377,16 +2389,16 @@ mod tests {
     /// the non-NULL assert, `Bo::from_handle` storing a wrong handle fails the
     /// handle assert, and dropping the decrement in `borrowed_device_handle`
     /// fails the count assert. The last-submit-fence call hands the borrowed
-    /// handle to `arc_clone`, the use Miri would check.
+    /// handle to `arc_clone`, which Miri checks.
     #[test]
     fn bo_from_handle_returns_a_handle_and_the_accessors_read_the_bo() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the from-handle wrap stores the
         // GEM handle without an ioctl, returning a BO handle.
         let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
@@ -2458,18 +2470,18 @@ mod tests {
     #[test]
     fn bo_create_over_dev_null_returns_null() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the GEM create ioctl over
         // /dev/null fails, so the entry returns NULL like the C.
         let bo = unsafe { lg1xx_rs_bo_create(dev, 4096, 0, 0, 0) };
         assert!(
             bo.is_null(),
-            "the GEM create over /dev/null fails and returns NULL"
+            "the GEM create on the test fd fails and returns NULL"
         );
         // SAFETY: dev is the non-NULL handle, release it.
         unsafe { lg1xx_rs_device_destroy(dev) };
@@ -2488,12 +2500,12 @@ mod tests {
     #[test]
     fn bo_reference_stores_the_src_into_the_slot() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
         let a = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1111) };
         // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
@@ -2529,12 +2541,12 @@ mod tests {
     #[test]
     fn bo_reference_null_arms_match_the_c() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
         let a = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1111) };
         // SAFETY: dev is the non-NULL handle, the wrap returns a BO handle.
@@ -2639,12 +2651,12 @@ mod tests {
     #[test]
     fn bo_ioctls_over_dev_null_return_the_c_error_values() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the from-handle wrap stores the
         // GEM handle without an ioctl, returning a BO handle.
         let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
@@ -2654,24 +2666,24 @@ mod tests {
         assert_eq!(
             map,
             map_failed(),
-            "the map over /dev/null returns MAP_FAILED"
+            "the map on the test fd returns MAP_FAILED"
         );
         // SAFETY: bo is the non-NULL handle, the GEM_VA ioctl over /dev/null
         // fails, so the va map returns 0 like the C.
         let va = unsafe { lg1xx_rs_bo_va_map(bo, 0x1000_0000, 0, 4096, 0) };
-        assert_eq!(va, 0, "the va map over /dev/null returns 0");
+        assert_eq!(va, 0, "the va map on the test fd returns 0");
         // SAFETY: bo is the non-NULL handle, the GEM_WAIT_IDLE ioctl over
         // /dev/null fails, so the wait returns -errno like the C.
         let idle = unsafe { lg1xx_rs_bo_wait_idle(bo, 0) };
         assert_eq!(
             idle,
             -Errno::NOTTY.raw_os_error(),
-            "the wait idle over /dev/null returns -errno"
+            "the wait idle on the test fd returns -errno"
         );
         // SAFETY: bo is the non-NULL handle, the PRIME_HANDLE_TO_FD ioctl over
         // /dev/null fails, so the export returns -1 like the C.
         let exported = unsafe { lg1xx_rs_bo_export_fd(bo) };
-        assert_eq!(exported, -1, "the export over /dev/null returns -1");
+        assert_eq!(exported, -1, "the export on the test fd returns -1");
         let invalid = -Errno::INVAL.raw_os_error();
         let rejected = -Errno::NOTTY.raw_os_error();
         let data = [0x1234_5678_u32; 65];
@@ -2744,18 +2756,34 @@ mod tests {
     #[test]
     fn ctx_create_over_dev_null_returns_null() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the device create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the CTX alloc ioctl over
         // /dev/null fails, so the entry returns NULL like the C.
         let ctx = unsafe { lg1xx_rs_ctx_create(dev, false) };
-        assert!(ctx.is_null(), "the ctx create over /dev/null returns NULL");
+        assert!(ctx.is_null(), "the ctx create on the test fd returns NULL");
         // SAFETY: dev is the non-NULL handle the device create returned, release it.
         unsafe { lg1xx_rs_device_destroy(dev) };
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn ctx_winsys_borrows_the_device() {
+        let _lock = lock_fds();
+        let device = Arc::new(Device::new(test_fd()).expect("device new"));
+        let ctx = Arc::new(Ctx::null(&device, 1));
+        let count = Arc::strong_count(&device);
+        // SAFETY: ctx stays live throughout the accessor and the device call.
+        let borrowed = unsafe { lg1xx_rs_ctx_winsys(Arc::as_ptr(&ctx)) };
+        assert_eq!(borrowed, Arc::as_ptr(&device));
+        // SAFETY: ctx owns a reference to the borrowed device.
+        let fence = unsafe { lg1xx_rs_device_last_submit_fence(borrowed) };
+        assert!(fence.is_null());
+        assert_eq!(Arc::strong_count(&device), count);
     }
 
     /// A NULL context handle destroys as a no-op, registers as a no-op and
@@ -2775,12 +2803,12 @@ mod tests {
     #[test]
     fn null_ctx_guards_match_the_c() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the device create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, the from-handle wrap returns a
         // BO handle without an ioctl.
         let bo = unsafe { lg1xx_rs_bo_from_handle(dev, 0x1234) };
@@ -2901,12 +2929,12 @@ mod tests {
     #[test]
     fn device_syncobj_surface_over_dev_null() {
         let _lock = lock_fds();
-        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let file = test_fd();
         let fd = file.as_raw_fd();
         // SAFETY: fd is a valid open descriptor, the create dups it and seeds
         // the VA manager, returning a handle or NULL.
         let dev = unsafe { lg1xx_rs_device_new(fd) };
-        assert!(!dev.is_null(), "the create over /dev/null succeeds");
+        assert!(!dev.is_null(), "the test device opens");
         // SAFETY: dev is the non-NULL handle, no submit recorded so the seq == 0
         // arm returns NULL.
         let fence = unsafe { lg1xx_rs_device_last_submit_fence(dev) };
@@ -2919,21 +2947,21 @@ mod tests {
         let sync_file = unsafe { lg1xx_rs_device_export_signalled_sync_file(dev) };
         assert_eq!(
             sync_file, -1,
-            "the signalled sync-file export fails over /dev/null"
+            "the signalled sync-file export fails on the test fd"
         );
         // SAFETY: dev is the non-NULL handle, the SYNCOBJ_CREATE ioctl fails.
         let handle = unsafe { lg1xx_rs_device_syncobj_create(dev, 0) };
-        assert_eq!(handle, -1, "the syncobj create fails over /dev/null");
+        assert_eq!(handle, -1, "the syncobj create fails on the test fd");
         // SAFETY: dev is the non-NULL handle, the SYNCOBJ_DESTROY ioctl fails and
         // the result is dropped, so this is a no-op.
         unsafe { lg1xx_rs_device_syncobj_destroy(dev, 5) };
         // SAFETY: dev is the non-NULL handle, the SYNCOBJ_FD_TO_HANDLE ioctl
         // fails, and fd is a valid descriptor the ioctl reads without consuming.
         let imported = unsafe { lg1xx_rs_device_syncobj_import_sync_file(dev, fd) };
-        assert_eq!(imported, -1, "the sync-file import fails over /dev/null");
+        assert_eq!(imported, -1, "the sync-file import fails on the test fd");
         // SAFETY: dev is the non-NULL handle, the SYNCOBJ_HANDLE_TO_FD ioctl fails.
         let exported = unsafe { lg1xx_rs_device_syncobj_export_sync_file(dev, 5) };
-        assert_eq!(exported, -1, "the sync-file export fails over /dev/null");
+        assert_eq!(exported, -1, "the sync-file export fails on the test fd");
         // SAFETY: dev is the non-NULL handle the create returned, reclaim it.
         unsafe { lg1xx_rs_device_destroy(dev) };
     }

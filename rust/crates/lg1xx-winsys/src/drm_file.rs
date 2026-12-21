@@ -124,6 +124,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires Linux file identity checks")]
     fn compare_open_descriptions() {
         let fd = open("/dev/null");
         let dup = fd.try_clone().unwrap();
@@ -141,6 +142,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires Linux file identity checks")]
     fn stat_can_only_prove_distinct_nodes() {
         let fd = open("/dev/null");
         let unavailable =
@@ -159,6 +161,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires Linux file identity checks")]
     fn registry_requires_a_definite_answer() {
         let mut files = Vec::new();
         let first = open("/dev/null");
@@ -182,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires Linux file identity checks")]
     fn registry_tracks_each_live_duplicate() {
         let mut files = Vec::new();
         let first = open("/dev/null");
@@ -199,6 +203,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires Linux file identity checks")]
     fn concurrent_devices_share_only_one_open_description() {
         let fd = open("/dev/null");
         let (first, second) = std::thread::scope(|scope| {

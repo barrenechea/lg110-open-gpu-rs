@@ -457,7 +457,7 @@ pub(crate) unsafe fn submit_core(
 mod tests {
     use super::*;
 
-    use crate::device::Device;
+    use crate::device::null_device;
 
     /// A non-zero u32 sentinel that differs from the NOP and the IB dwords, so a
     /// write that overwrites it is visible.
@@ -466,19 +466,6 @@ mod tests {
     const FENCE_GFX_VAL: u32 = 0xCAFE_0001;
     /// The fence value the DMA slot carries in the `read_fence` test.
     const FENCE_DMA_VAL: u32 = 0xCAFE_0002;
-
-    /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
-    /// so the `BO_LIST` and CS ioctls fail and the submit core returns 0 at the
-    /// bo-list apply guard.
-    fn null_device() -> Device {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
-        Device::new(&fd).expect("device new")
-    }
 
     /// The ring length as a usize for the cache seeding, the `RING_SIZE` owner.
     fn ring_len() -> usize {

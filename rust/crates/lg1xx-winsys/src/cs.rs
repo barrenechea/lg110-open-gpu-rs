@@ -309,18 +309,7 @@ impl Cs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
-    /// so the device info falls back to the C defaults.
-    fn null_device() -> Device {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
-        Device::new(&fd).expect("device new")
-    }
+    use crate::device::null_device;
 
     /// Build a device and a context on it. The null device has no gsgpu ioctl,
     /// so the ring BO map fails and the CS create returns Err unless the test
@@ -363,7 +352,8 @@ mod tests {
         // SAFETY: ptr points to a live region of len readable bytes, so the
         // slice read is in range and every byte is aligned.
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        assert!(bytes.iter().all(|&b| b == 0));
+        let zeroes = vec![0; len];
+        assert!(bytes == zeroes);
     }
 
     /// The CS create fails when the GFX ring BO map fails, mirroring the C

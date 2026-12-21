@@ -318,8 +318,8 @@ impl Ctx {
     /// bypassing the Ctx create, which needs the kernel CTX ioctl the null
     /// device lacks. The ring VAs are zero, so the Drop returns no reservation.
     /// The context and command-stream tests build a context this way.
-    #[cfg(test)]
-    pub(crate) fn null(device: &Arc<Device>, ctx_id: u32) -> Ctx {
+    #[cfg(any(test, miri))]
+    pub fn null(device: &Arc<Device>, ctx_id: u32) -> Ctx {
         Ctx {
             device: Arc::clone(device),
             ctx_id,
@@ -547,18 +547,7 @@ impl Drop for Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
-    /// so the device info falls back to the C defaults.
-    fn null_device() -> Device {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
-        Device::new(&fd).expect("device new")
-    }
+    use crate::device::null_device;
 
     /// `ctx_ring_va` reserves the fixed VA on a free window and falls back to a
     /// first-fit alloc when the reserve returns zero, matching the C

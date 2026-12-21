@@ -942,6 +942,25 @@ fn query_ok<F: AsFd>(fd: F, arg: &mut Info) -> bool {
     .is_ok_and(|value| value == 0)
 }
 
+/// Supply a descriptor for the device tests without reading from it.
+///
+/// # Errors
+///
+/// Returns the open error or, under Miri isolation, the duplication error.
+#[cfg(any(test, miri))]
+pub fn test_fd() -> std::io::Result<OwnedFd> {
+    if cfg!(miri) {
+        std::io::stdin().as_fd().try_clone_to_owned()
+    } else {
+        std::fs::File::open("/dev/null").map(Into::into)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn null_device() -> Device {
+    Device::new(test_fd().expect("test fd")).expect("device new")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,18 +1031,6 @@ mod tests {
         assert!(lock(&table.owners).is_empty());
     }
 
-    /// Opens `/dev/null` read-only, which has no gsgpu ioctl, so every INFO
-    /// query fails and the device info falls back to the C defaults.
-    fn null_device() -> Device {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
-        Device::new(&fd).expect("device new")
-    }
-
     /// The device dup's the caller fd, so the device fd is a different
     /// descriptor that shares the same open file description, and the dup sets
     /// close-on-exec like the C `F_DUPFD_CLOEXEC`.
@@ -1031,12 +1038,7 @@ mod tests {
     /// assert, and a dup without CLOEXEC fails the second.
     #[test]
     fn device_new_dups_the_fd() {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
+        let fd = test_fd().expect("test fd");
         let device = Device::new(&fd).expect("device new");
         assert_ne!(device.fd(), fd.as_raw_fd());
         assert!(
@@ -1167,6 +1169,7 @@ mod tests {
     /// assert, and dropping the unlink leaves the entry in the registry, failing
     /// the last.
     #[test]
+    #[cfg_attr(miri, ignore = "requires fstat on a device node")]
     fn va_share_registry_find_or_create_and_release() {
         // The registry keys on the fd number plus the fstat identity, and test
         // fds are recycled, so a parallel /dev/null entry can match a reused
@@ -1199,6 +1202,7 @@ mod tests {
     /// base again, failing the second assert, and dropping the shared-release
     /// branch in Drop leaves the entry in the registry, failing the last assert.
     #[test]
+    #[cfg_attr(miri, ignore = "requires fstat on a device node")]
     fn device_shared_mode_aliases_the_registry_manager() {
         // SAFETY: edition 2024 makes set_var unsafe because setenv can
         // reallocate the environ array while another thread reads it in var_os.

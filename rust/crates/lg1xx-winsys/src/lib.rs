@@ -92,6 +92,7 @@ mod tests {
     /// membership check fail, and renaming a table row the winsys reads away from
     /// the name the winsys passes fails the same check.
     #[test]
+    #[cfg_attr(miri, ignore = "reads the source directory")]
     fn the_winsys_env_reads_are_a_subset_of_the_knobs_table() {
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sources: Vec<String> = Vec::new();

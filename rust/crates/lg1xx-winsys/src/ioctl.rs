@@ -60,6 +60,10 @@ pub(crate) unsafe fn lg1xx_ioctl<F: AsFd>(
         }
     }
 
+    if cfg!(miri) {
+        return Err(Errno::NOTTY);
+    }
+
     loop {
         let command = RawIoctl {
             // INFALLIBLE: the gsgpu ioctl numbers are `u32`, and `Opcode` is
@@ -94,13 +98,12 @@ fn should_retry(errno: Errno) -> bool {
 /// `std::io::Error::from_raw_os_error` and strips the suffix to match the C
 /// output byte for byte.
 pub(crate) fn strerror(errno: Errno) -> String {
-    // std's Display appends " (os error N)" to the message and the C `strerror`
-    // does not, so the suffix is stripped to match the C output byte for byte.
-    let msg = std::io::Error::from_raw_os_error(errno.raw_os_error()).to_string();
-    match msg.rfind(" (os error ") {
-        Some(i) => msg[..i].to_string(),
-        None => msg,
+    // Miri's message already includes the suffix that std's Display appends.
+    let mut msg = std::io::Error::from_raw_os_error(errno.raw_os_error()).to_string();
+    if let Some(i) = msg.find(" (os error ") {
+        msg.truncate(i);
     }
+    msg
 }
 
 #[cfg(test)]
@@ -133,6 +136,7 @@ mod tests {
     /// `ENOTTY`. This drives the real rustix path end to end.
     /// Negative control: mapping the failure to `Ok` fails this.
     #[test]
+    #[cfg_attr(miri, ignore = "requires a real Linux ioctl")]
     fn lg1xx_ioctl_reports_the_errno_of_a_rejected_call() {
         let fd = rustix::fs::open(
             "/dev/null",
@@ -166,6 +170,7 @@ mod tests {
     // Linux only, because `FIOCLEX` is `0x5451` there.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "requires a real Linux ioctl")]
     fn lg1xx_ioctl_returns_the_kernel_value_on_success() {
         let fd = rustix::fs::open(
             "/dev/null",

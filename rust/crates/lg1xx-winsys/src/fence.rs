@@ -447,6 +447,7 @@ pub fn lg1xx_read_wait_deadline_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::null_device;
     use lg1xx_uapi::GSGPU_HW_IP_DMA;
     use std::sync::Mutex;
 
@@ -454,18 +455,6 @@ mod tests {
     /// `set_var` cannot land between another's write and its read of the knob,
     /// which would otherwise hand the wrong value to a parallel deadline read.
     static READ_WAIT_KNOB: Mutex<()> = Mutex::new(());
-
-    /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
-    /// so the device info falls back to the C defaults.
-    fn null_device() -> Device {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
-        Device::new(&fd).expect("device new")
-    }
 
     /// Build a device and a context on it. The null device has no gsgpu ioctl,
     /// so the `WAIT_CS` ioctl fails and a live fence wait returns false.

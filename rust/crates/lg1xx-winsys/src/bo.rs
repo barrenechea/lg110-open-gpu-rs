@@ -907,7 +907,11 @@ impl Bo {
         0
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, miri))]
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixture owns the only BO reference"
+    )]
     pub(crate) fn sized_for_test(device: Arc<Device>, handle: u32, size: u64) -> Arc<Bo> {
         let mut bo = Self::from_handle(device, handle);
         Arc::get_mut(&mut bo).expect("unique bo").size = size;
@@ -1004,6 +1008,7 @@ impl Drop for Bo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::null_device;
     use rustix::mm::{MprotectFlags, mprotect};
     use std::sync::Mutex;
 
@@ -1015,18 +1020,6 @@ mod tests {
     /// Serializes the tests that drive `LG1XX_MAP_RETRY`, as above for
     /// `LG1XX_VA_FREE`.
     static MAP_RETRY_KNOB: Mutex<()> = Mutex::new(());
-
-    /// Opens `/dev/null` and builds a device on it, which has no gsgpu ioctl,
-    /// so the device info falls back to the C defaults.
-    fn null_device() -> Device {
-        let fd = rustix::fs::open(
-            "/dev/null",
-            rustix::fs::OFlags::RDONLY,
-            rustix::fs::Mode::empty(),
-        )
-        .expect("open /dev/null");
-        Device::new(&fd).expect("device new")
-    }
 
     /// The handle wrap carries the handle and zeroes the size and the VA, and
     /// the winsys accessor returns the device the BO was wrapped on.
@@ -1187,6 +1180,7 @@ mod tests {
     /// mapped, the post-drop `mprotect` succeeds, which fails the `is_err`
     /// assert.
     #[test]
+    #[cfg_attr(miri, ignore = "requires mprotect after munmap")]
     fn cpu_map_drop_releases_the_region() {
         let map = anon_map(1_048_576);
         let ptr = map.as_ptr();
@@ -1265,6 +1259,8 @@ mod tests {
         let b = Arc::get_mut(&mut bo).expect("unique bo");
         b.va_unmap(va);
         assert_eq!(device.with_vamgr(|m| m.live_count()), 0);
+        drop(bo);
+        drop(device);
 
         // SAFETY: as above, set_var races setenv against a concurrent var_os.
         unsafe { std::env::set_var("LG1XX_VA_FREE", "0") };

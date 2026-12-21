@@ -111,6 +111,27 @@ word and register records. The two seed shaders cover only trivial vertex
 and fragment programs. The winsys gate uses a fake kernel. Neither result
 establishes parity for a full application on the GPU.
 
+## Isolated winsys tests
+
+Run these commands on the build host from `rust/`. The dated nightly is only for Miri.
+
+```bash
+rustup toolchain install nightly-2026-12-19 --profile minimal --component miri,rust-src
+cargo +nightly-2026-12-19 miri setup
+MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-12-19 miri test --locked --lib \
+  -p lg1xx-winsys -p lg1xx-capi -- --test-threads=1
+```
+
+The tests keep Miri isolation on. They duplicate standard input without reading it.
+Under Miri the winsys ioctl wrapper returns `ENOTTY`, as on `/dev/null`.
+Run one test at a time to keep independent devices out of the Linux file comparison path.
+The context test wraps buffer handles to check that the borrowed device survives
+a fence lookup with its reference count unchanged.
+
+Native CI still runs the Linux file identity, shared VA, ioctl and post-unmap checks,
+the source scan and the C layout probes. Miri skips these tests because they require
+system calls, files or a compiler outside the isolated test environment.
+
 ## Rules
 
 - The toolchain is pinned in `rust-toolchain.toml`. A test keeps its major.minor equal to the workspace `rust-version`. Workspace lints deny every clippy `all`, `pedantic` and `cargo` warning.
