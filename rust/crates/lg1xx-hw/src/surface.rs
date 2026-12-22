@@ -741,7 +741,7 @@ pub(crate) fn pack_z(format: u32, z: f64) -> u32 {
         }
         PIPE_FORMAT_S8_UINT_Z24_UNORM | PIPE_FORMAT_X8Z24_UNORM => {
             if z >= 1.0 {
-                0x00ff_ff00
+                0xffff_ff00
             } else {
                 // INFALLIBLE: the lrint result is below 2^24, the shift by 8 keeps
                 // it below 2^32.
@@ -2614,14 +2614,19 @@ mod tests {
     }
 
     /// `pack_z` rounds the fixed-point depth with ties to even and bit-casts
-    /// `Z32_FLOAT`. Negative control: a rounding change or a wrong clamp fails.
+    /// `Z32_FLOAT`. Negative control: a rounding change or a wrong high clamp fails.
     #[test]
     fn pack_z_ties_to_even() {
         assert_eq!(pack_z(PIPE_FORMAT_Z32_FLOAT, 0.5), 0x3f00_0000);
-        assert_eq!(pack_z(PIPE_FORMAT_Z16_UNORM, 1.0), 0xffff);
+        assert_eq!(pack_z(PIPE_FORMAT_Z16_UNORM, 1.5), 0xffff);
+        assert_eq!(pack_z(PIPE_FORMAT_Z16_UNORM, 0.3), 0x4ccc); // lrint(19660.5)
         assert_eq!(pack_z(PIPE_FORMAT_Z16_UNORM, 0.5), 0x8000); // lrint(32767.5)
+        assert_eq!(pack_z(PIPE_FORMAT_Z24_UNORM_S8_UINT, 0.3), 0x004c_cccc); // lrint(5033164.5)
         assert_eq!(pack_z(PIPE_FORMAT_Z24_UNORM_S8_UINT, 0.5), 0x0080_0000); // lrint(8388607.5)
-        assert_eq!(pack_z(PIPE_FORMAT_S8_UINT_Z24_UNORM, 1.0), 0x00ff_ff00);
+        assert_eq!(pack_z(PIPE_FORMAT_Z24X8_UNORM, 1.5), 0x00ff_ffff);
+        assert_eq!(pack_z(PIPE_FORMAT_S8_UINT_Z24_UNORM, 0.3), 0x4ccc_cc00);
+        assert_eq!(pack_z(PIPE_FORMAT_S8_UINT_Z24_UNORM, 0.5), 0x8000_0000);
+        assert_eq!(pack_z(PIPE_FORMAT_X8Z24_UNORM, 1.5), 0xffff_ff00);
     }
 
     /// `lrint_ties_even` rounds half to even, which separates it from a
