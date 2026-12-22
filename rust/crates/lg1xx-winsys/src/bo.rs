@@ -1009,6 +1009,7 @@ impl Drop for Bo {
 mod tests {
     use super::*;
     use crate::device::null_device;
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
     use std::sync::Mutex;
 
     /// Serializes the tests that drive `LG1XX_VA_FREE`, so one test's `set_var`
@@ -1168,29 +1169,25 @@ mod tests {
     }
 
     /// The `CpuMap` `Drop` releases the region with `munmap`, matching the C
-    /// `munmap` at `lg1xx_winsys.c:727` and `:602`. The test looks for the name of
-    /// the mapped file in `/proc/self/maps`, because a parallel test or a thread
-    /// stack can take the freed address at once.
+    /// `munmap` at `lg1xx_winsys.c:727` and `:602`. The test asks the kernel through
+    /// the file, because a parallel test or a thread stack can take the freed
+    /// address at once: `F_SEAL_WRITE` fails with `EBUSY` while a writable shared
+    /// mapping of the file exists (`F_ADD_SEALS(2const)`).
     /// Negative control: removing the `munmap` from `Drop` leaves the region
     /// mapped, which fails the last assert.
     #[test]
     #[cfg_attr(miri, ignore = "requires memfd_create")]
     fn cpu_map_drop_releases_the_region() {
-        const NAME: &str = "lg1xx-cpu-map-drop";
         const LEN: usize = 4096;
-        let is_mapped = || {
-            std::fs::read_to_string("/proc/self/maps")
-                .expect("read the maps")
-                .contains(NAME)
-        };
-        let file = rustix::fs::memfd_create(NAME, rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
+        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        let file = memfd_create("lg1xx-cpu-map-drop", flags).expect("memfd");
         // SAFETY: a null pointer lets the kernel pick the address, and nothing
         // accesses the memory.
         let ptr = unsafe {
             mmap(
                 core::ptr::null_mut(),
                 LEN,
-                ProtFlags::READ,
+                ProtFlags::READ | ProtFlags::WRITE,
                 MapFlags::SHARED,
                 &file,
                 0,
@@ -1201,9 +1198,9 @@ mod tests {
             ptr: ptr.cast::<u8>(),
             len: LEN,
         };
-        assert!(is_mapped());
+        assert_eq!(fcntl_add_seals(&file, SealFlags::WRITE), Err(Errno::BUSY));
         drop(map);
-        assert!(!is_mapped());
+        assert_eq!(fcntl_add_seals(&file, SealFlags::WRITE), Ok(()));
     }
 
     /// When the kernel does not answer the `GEM_VA`, the map fails and the
