@@ -10,6 +10,7 @@
 
 int __wrap_drmGetCap(int fd, uint64_t cap, uint64_t *value);
 int run_corner(struct pipe_screen *screen);
+int run_layout(struct pipe_context *ctx, const char *mode);
 
 int
 __wrap_drmGetCap(int fd, uint64_t cap, uint64_t *value)
@@ -50,6 +51,12 @@ main(int argc, char **argv)
       screen->destroy(screen);
       close(fd);
       return 5;
+   }
+   if (strncmp(argv[1], "layout-", 7) == 0) {
+      int result = run_layout(ctx, argv[1]);
+      ctx->destroy(ctx);
+      screen->destroy(screen);
+      return close(fd) == 0 ? result : 6;
    }
    union pipe_color_union color = {
       .f = { strtof(argv[1], NULL), 0.5f, 0.75f, 1.0f },

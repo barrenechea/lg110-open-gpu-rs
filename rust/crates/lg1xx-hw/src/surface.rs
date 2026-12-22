@@ -16,7 +16,9 @@
 //! `no_std` with `forbid(unsafe_code)` and depends only on the workspace parse
 //! crate `lg1xx-knobs`, so it cannot link the C util library.
 //! Every util function the helpers reach is re-implemented
-//! here over a subset mirror. Two mirrors carry the data:
+//! here over a subset mirror. The mip layout helpers take a [`ResourceLayout`],
+//! whose block values Mesa fills for any format through `lg1xx-capi`. Two mirrors
+//! carry the rest of the data:
 //!
 //! - [`PipeResource`], a subset of the gallium `pipe_resource` reduced to the
 //!   fields the helpers and the texture functions read: `width0`, `height0`,
@@ -25,7 +27,8 @@
 //!   `width0`/`height0` are `uint32_t` (`u32`), `depth0`/`array_size` are
 //!   `uint16_t` (`u16`), `format`/`target` are bitfields (`format:16`,
 //!   `target:8`) carried here as `u32` enum values, and `last_level` is the
-//!   `uint8_t` the texture functions read.
+//!   `uint8_t` the texture functions read. It never crosses the C ABI, and
+//!   [`PipeResource::layout`] turns it into a [`ResourceLayout`].
 //! - A format description mirror, `FormatDesc`, reduced to the fields the
 //!   helpers and their format conversions read: `block.width`, `block.height`,
 //!   `block.bits`, `colorspace`, `swizzle[0..3]` and the per-channel `type`,
@@ -51,7 +54,8 @@
 //! `util_format_get_blocksizebits`), but the C `util_format_description` returns
 //! a real description for every in-range format, so the two can differ there and
 //! a caller must not pass a format outside this set. The general 480-format
-//! table is out of scope.
+//! table is out of scope. The mip layout helpers have no such limit, because a
+//! [`ResourceLayout`] carries the block values instead of a format.
 //!
 //! The mip downscale reaches `util_format_read_4ub` and `util_format_write_4ub`
 //! for every non-compressed, non-depth/stencil format (C: `lg1xx_context.c:5546`
@@ -150,6 +154,47 @@ pub struct PipeResource {
     /// `uint8_t last_level`. C: `pipe/p_state.h:581`. The texture functions read
     /// it, the surface helpers do not.
     pub last_level: u8,
+}
+
+impl PipeResource {
+    /// Builds the mip layout input from the mirrored format table.
+    #[must_use]
+    pub fn layout(&self) -> ResourceLayout {
+        ResourceLayout {
+            width0: self.width0,
+            height0: self.height0,
+            depth0: self.depth0,
+            array_size: self.array_size,
+            target: self.target,
+            block_width: get_blockwidth(self.format),
+            block_height: get_blockheight(self.format),
+            block_size: get_blocksize(self.format),
+        }
+    }
+}
+
+/// The input of the mip layout helpers: the `struct pipe_resource` size fields
+/// and the block values of its format. The C mirror is
+/// `struct lg1xx_rs_resource_layout` (`lg1xx_rs.h`).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResourceLayout {
+    /// `uint32_t width0`. C: `pipe/p_state.h:574`.
+    pub width0: u32,
+    /// `uint32_t height0`. C: `pipe/p_state.h:575`.
+    pub height0: u32,
+    /// `uint16_t depth0`. C: `pipe/p_state.h:576`.
+    pub depth0: u16,
+    /// `uint16_t array_size`. C: `pipe/p_state.h:577`.
+    pub array_size: u16,
+    /// The `enum pipe_texture_target` value. C: `pipe/p_state.h:580`.
+    pub target: u32,
+    /// The block width in texels. C: `util_format_get_blockwidth`.
+    pub block_width: u32,
+    /// The block height in texels. C: `util_format_get_blockheight`.
+    pub block_height: u32,
+    /// The block size in bytes. C: `util_format_get_blocksize`.
+    pub block_size: u32,
 }
 
 /// A `util_format_type` value, one channel's data type. C:
@@ -604,33 +649,33 @@ pub(crate) fn get_blockheight(format: u32) -> u32 {
 }
 
 /// C: `util/format/u_format.h:971` `util_format_get_nblocksx`, the ceiling
-/// division of `x` by the block width.
+/// division of `x` by the block width. A width of 0 counts as 1.
 #[must_use]
-pub(crate) fn get_nblocksx(format: u32, x: u32) -> u32 {
-    let blockwidth = get_blockwidth(format);
-    x.wrapping_add(blockwidth.wrapping_sub(1)) / blockwidth
+pub(crate) fn get_nblocksx(block_width: u32, x: u32) -> u32 {
+    let block = block_width.max(1);
+    x.wrapping_add(block - 1) / block
 }
 
 /// C: `util/format/u_format.h:979` `util_format_get_nblocksy`, the ceiling
-/// division of `y` by the block height.
+/// division of `y` by the block height. A height of 0 counts as 1.
 #[must_use]
-pub(crate) fn get_nblocksy(format: u32, y: u32) -> u32 {
-    let blockheight = get_blockheight(format);
-    y.wrapping_add(blockheight.wrapping_sub(1)) / blockheight
+pub(crate) fn get_nblocksy(block_height: u32, y: u32) -> u32 {
+    let block = block_height.max(1);
+    y.wrapping_add(block - 1) / block
 }
 
 /// C: `util/format/u_format.h:1005` `util_format_get_stride`, `nblocksx *
 /// blocksize`, returned as `unsigned`.
 #[must_use]
-pub(crate) fn get_stride(format: u32, width: u32) -> u32 {
-    get_nblocksx(format, width).wrapping_mul(get_blocksize(format))
+pub(crate) fn get_stride(block_width: u32, block_size: u32, width: u32) -> u32 {
+    get_nblocksx(block_width, width).wrapping_mul(block_size)
 }
 
 /// C: `util/format/u_format.h:1012` `util_format_get_2d_size`, `nblocksy *
 /// stride`, returned as `uint64_t`.
 #[must_use]
-pub(crate) fn get_2d_size(format: u32, stride: u32, height: u32) -> u64 {
-    u64::from(get_nblocksy(format, height)) * u64::from(stride)
+pub(crate) fn get_2d_size(block_height: u32, stride: u32, height: u32) -> u64 {
+    u64::from(get_nblocksy(block_height, height)) * u64::from(stride)
 }
 
 /// C: `util/format/u_format.h:615` `util_format_has_depth`, the ZS colorspace
@@ -1305,7 +1350,7 @@ pub(crate) fn write_4ub(
 /// times the slice count (cube 6, 3D the level depth, else the array size), and
 /// the width, height and depth minify one level per step.
 #[must_use]
-pub fn resource_level_offset(res: &PipeResource, level: u32) -> u64 {
+pub fn resource_level_offset(res: &ResourceLayout, level: u32) -> u64 {
     let mut width = res.width0;
     let mut height = res.height0;
     let mut depth = u32::from(res.depth0);
@@ -1322,7 +1367,9 @@ pub fn resource_level_offset(res: &PipeResource, level: u32) -> u64 {
             1
         };
 
-        off += get_2d_size(res.format, get_stride(res.format, width), height) * u64::from(slices);
+        let stride = get_stride(res.block_width, res.block_size, width);
+        let size = get_2d_size(res.block_height, stride, height);
+        off = off.wrapping_add(size.wrapping_mul(u64::from(slices)));
 
         width = u_minify(width, 1);
         height = u_minify(height, 1);
@@ -1335,11 +1382,11 @@ pub fn resource_level_offset(res: &PipeResource, level: u32) -> u64 {
 /// of one layer (slice) of mip `level`: the 2D size of the minified width and
 /// height.
 #[must_use]
-pub fn resource_level_layer_stride(res: &PipeResource, level: u32) -> u64 {
+pub fn resource_level_layer_stride(res: &ResourceLayout, level: u32) -> u64 {
     let w = u_minify(res.width0, level);
     let h = u_minify(res.height0, level);
-    let stride = get_stride(res.format, w);
-    get_2d_size(res.format, stride, h)
+    let stride = get_stride(res.block_width, res.block_size, w);
+    get_2d_size(res.block_height, stride, h)
 }
 
 /// C: `lg1xx_surface.h:76` `lg1xx_mip_generate_layer`. The CPU 2x2 box
@@ -1508,14 +1555,14 @@ pub fn clear_zs_region_strided(
     let stride = if stride_override != 0 {
         stride_override
     } else {
-        get_stride(format, w)
+        get_stride(get_blockwidth(format), blocksize, w)
     };
     let layer_stride = if layer_stride_override != 0 {
         layer_stride_override
     } else {
-        resource_level_layer_stride(res, level)
+        resource_level_layer_stride(&res.layout(), level)
     };
-    let base = resource_level_offset(res, level);
+    let base = resource_level_offset(&res.layout(), level);
     let need_rmw = (clear_flags & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) != 0
         && (clear_flags & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) != PIPE_CLEAR_DEPTHSTENCIL
         && is_depth_and_stencil(format);
@@ -2274,8 +2321,8 @@ mod tests {
     #[test]
     fn rgba8_stride_and_2d_size() {
         assert_eq!(get_blocksize(PIPE_FORMAT_R8G8B8A8_UNORM), 4);
-        assert_eq!(get_stride(PIPE_FORMAT_R8G8B8A8_UNORM, 4), 16);
-        assert_eq!(get_2d_size(PIPE_FORMAT_R8G8B8A8_UNORM, 16, 4), 64);
+        assert_eq!(get_stride(1, 4, 4), 16);
+        assert_eq!(get_2d_size(1, 16, 4), 64);
     }
 
     /// `resource_level_offset` and `layer_stride` over a 4x4 RGBA8 mip chain for
@@ -2293,11 +2340,11 @@ mod tests {
             target: 2, // TEXTURE_2D
             last_level: 0,
         };
-        assert_eq!(resource_level_offset(&res2d, 0), 0);
-        assert_eq!(resource_level_offset(&res2d, 1), 64);
-        assert_eq!(resource_level_offset(&res2d, 2), 80);
-        assert_eq!(resource_level_layer_stride(&res2d, 0), 64);
-        assert_eq!(resource_level_layer_stride(&res2d, 1), 16);
+        assert_eq!(resource_level_offset(&res2d.layout(), 0), 0);
+        assert_eq!(resource_level_offset(&res2d.layout(), 1), 64);
+        assert_eq!(resource_level_offset(&res2d.layout(), 2), 80);
+        assert_eq!(resource_level_layer_stride(&res2d.layout(), 0), 64);
+        assert_eq!(resource_level_layer_stride(&res2d.layout(), 1), 16);
 
         // Cube target: six slices per level, so the level 1 offset is the level 0
         // 2D size (64) times six.
@@ -2310,8 +2357,8 @@ mod tests {
             target: PIPE_TEXTURE_CUBE,
             last_level: 0,
         };
-        assert_eq!(resource_level_offset(&cube, 0), 0);
-        assert_eq!(resource_level_offset(&cube, 1), 64 * 6);
+        assert_eq!(resource_level_offset(&cube.layout(), 0), 0);
+        assert_eq!(resource_level_offset(&cube.layout(), 1), 64 * 6);
 
         // 3D target: depth slices, and the depth minifies one level per step, so
         // the level 2 offset adds the minified-depth (1) slice of the minified
@@ -2325,9 +2372,9 @@ mod tests {
             target: PIPE_TEXTURE_3D,
             last_level: 0,
         };
-        assert_eq!(resource_level_offset(&res3d, 0), 0);
-        assert_eq!(resource_level_offset(&res3d, 1), 64 * 2);
-        assert_eq!(resource_level_offset(&res3d, 2), 64 * 2 + 16);
+        assert_eq!(resource_level_offset(&res3d.layout(), 0), 0);
+        assert_eq!(resource_level_offset(&res3d.layout(), 1), 64 * 2);
+        assert_eq!(resource_level_offset(&res3d.layout(), 2), 64 * 2 + 16);
 
         // A zero array size falls to the single-slice branch, matching a 2D of one
         // layer.
@@ -2340,7 +2387,101 @@ mod tests {
             target: 2, // TEXTURE_2D
             last_level: 0,
         };
-        assert_eq!(resource_level_offset(&arr0, 1), 64);
+        assert_eq!(resource_level_offset(&arr0.layout(), 1), 64);
+    }
+
+    /// A 63x65 surface of 4x4 blocks of 8 bytes, so no level is a whole number of
+    /// blocks. Negative control: dropping the round up to whole blocks fails.
+    #[test]
+    fn resource_level_layout_of_4x4_blocks() {
+        let layout = ResourceLayout {
+            width0: 63,
+            height0: 65,
+            depth0: 1,
+            array_size: 1,
+            target: 2, // TEXTURE_2D
+            block_width: 4,
+            block_height: 4,
+            block_size: 8,
+        };
+        assert_eq!(resource_level_offset(&layout, 1), 2176);
+        assert_eq!(resource_level_layer_stride(&layout, 1), 512);
+        assert_eq!(resource_level_offset(&layout, 2), 2688);
+    }
+
+    /// The byte size of one layer at `level` in `u128`, wrapped where the C wraps.
+    fn wide_layer_stride(layout: &ResourceLayout, level: u32) -> u128 {
+        let word = 1u128 << 32;
+        let blocks = |size: u32, block: u32| {
+            let size = u128::from((size >> level).max(1));
+            (size + u128::from(block) - 1) % word / u128::from(block)
+        };
+        let stride =
+            blocks(layout.width0, layout.block_width) * u128::from(layout.block_size) % word;
+        blocks(layout.height0, layout.block_height) * stride
+    }
+
+    /// Negative control: a plain stride product, slice product or offset sum
+    /// overflows and fails.
+    #[test]
+    fn resource_level_layout_wraps_like_the_c() {
+        for (block, block_size) in [(1, 1), (4, 1), (1, 8)] {
+            let layout = ResourceLayout {
+                width0: u32::MAX,
+                height0: u32::MAX,
+                depth0: 1,
+                array_size: u16::MAX,
+                target: 7, // TEXTURE_2D_ARRAY
+                block_width: block,
+                block_height: block,
+                block_size,
+            };
+            let mut offset = 0u128;
+            for level in 0..=2 {
+                assert_eq!(
+                    u128::from(resource_level_offset(&layout, level)),
+                    offset,
+                    "offset, block {block} of {block_size}, level {level}"
+                );
+                let stride = wide_layer_stride(&layout, level);
+                assert_eq!(
+                    u128::from(resource_level_layer_stride(&layout, level)),
+                    stride,
+                    "stride, block {block} of {block_size}, level {level}"
+                );
+                offset = (offset + stride * u128::from(layout.array_size)) % (1 << 64);
+            }
+        }
+    }
+
+    /// Negative control: dividing by the block width or height as given panics.
+    #[test]
+    fn resource_level_layout_counts_a_zero_block_as_one() {
+        let one = ResourceLayout {
+            width0: 63,
+            height0: 65,
+            depth0: 1,
+            array_size: 3,
+            target: 7, // TEXTURE_2D_ARRAY
+            block_width: 1,
+            block_height: 1,
+            block_size: 1,
+        };
+        let zero = ResourceLayout {
+            block_width: 0,
+            block_height: 0,
+            ..one
+        };
+        for level in 0..=2 {
+            assert_eq!(
+                resource_level_offset(&zero, level),
+                resource_level_offset(&one, level)
+            );
+            assert_eq!(
+                resource_level_layer_stride(&zero, level),
+                resource_level_layer_stride(&one, level)
+            );
+        }
     }
 
     /// `mip_generate_layer` averages the valid texels of each 2x2 window through

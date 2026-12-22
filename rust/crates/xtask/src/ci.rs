@@ -313,6 +313,8 @@ fn full_version(version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use serde_json::json;
 
     use super::*;
@@ -357,6 +359,70 @@ mod tests {
             actual,
             "a sets rust-version 1.88.0 and the mesa profile needs 1.85.0"
         );
+    }
+
+    /// Maps each Rust crate the driver `meson.build` builds to its dependencies.
+    fn meson_graph(meson: &str) -> BTreeMap<String, BTreeSet<String>> {
+        let targets: Vec<(&str, &str, &str)> = meson
+            .split("\n\n")
+            .filter_map(|block| {
+                let (target, body) = block.split_once(" = static_library(")?;
+                let (_, path) = body.split_once("rust/crates/")?;
+                let (name, _) = path.split_once("/src/lib.rs")?;
+                Some((target.lines().last()?, name, body))
+            })
+            .collect();
+        let names: BTreeMap<&str, &str> = targets
+            .iter()
+            .map(|(target, name, _)| (*target, *name))
+            .chain([("dep_rustix", "rustix")])
+            .collect();
+        targets
+            .iter()
+            .map(|(_, name, body)| {
+                let dependencies = body
+                    .lines()
+                    .filter_map(|line| {
+                        let line = line.trim();
+                        line.strip_prefix("link_with : [")
+                            .or_else(|| line.strip_prefix("dependencies : ["))?
+                            .strip_suffix("],")
+                    })
+                    .flat_map(|list| list.split(", "))
+                    .map(|item| (*names.get(item).unwrap_or(&item)).to_owned())
+                    .collect();
+                ((*name).to_owned(), dependencies)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn meson_builds_the_cargo_dependency_graph() {
+        let paths = Paths::locate().unwrap();
+        let meson = include_str!(
+            "../../../../src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/meson.build"
+        );
+        let actual = meson_graph(meson);
+        assert!(actual.contains_key("lg1xx-capi"), "{:?}", actual.keys());
+
+        let metadata = cargo_metadata(&paths.workspace).unwrap();
+        let expected: BTreeMap<String, BTreeSet<String>> = metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|package| actual.contains_key(package["name"].as_str().unwrap()))
+            .map(|package| {
+                let dependencies = package["dependencies"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|dependency| dependency["kind"].is_null())
+                    .map(|dependency| dependency["name"].as_str().unwrap().to_owned())
+                    .collect();
+                (package["name"].as_str().unwrap().to_owned(), dependencies)
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

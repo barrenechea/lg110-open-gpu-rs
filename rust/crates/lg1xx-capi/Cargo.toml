@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+lg1xx-hw = { path = "../lg1xx-hw" }
 lg1xx-winsys = { path = "../lg1xx-winsys" }
 rustix = { workspace = true }
 

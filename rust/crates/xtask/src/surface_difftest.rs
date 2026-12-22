@@ -10,6 +10,10 @@
 //! helpers, prints the byte offset and the layer stride of every case, and
 //! the Rust side compares both u64 values in-process for the same case.
 //!
+//! The same `main` then walks every Mesa format over the same geometries and
+//! levels and compares the driver's `surface_shim_rs.c`, linked with the
+//! `lg1xx-capi` archive of the Mesa build, with the C helpers.
+//!
 //! The C helpers call `util_format_get_stride` and `util_format_get_2d_size`,
 //! inline in `u_format.h`, and the util chain behind them resolves against the
 //! real `libmesa_util.a`, a `LoongArch` thin archive the host `cc`
@@ -126,7 +130,8 @@ const GEOMETRIES: &[Geometry] = &[
 const LEVELS: &[u32] = &[0, 1, 2, 3, 4, 8];
 
 /// The 26 mirrored formats, each named by its C enum symbol. The values mirror
-/// the C `pipe_format` enum, the Rust mirror at `surface.rs:75-102`.
+/// the C `pipe_format` enum. The Rust copies are the `PIPE_FORMAT_*` constants in
+/// `surface.rs`.
 const FORMATS: &[(&str, u32)] = &[
     ("PIPE_FORMAT_R32_FLOAT", surface::PIPE_FORMAT_R32_FLOAT),
     (
@@ -225,20 +230,39 @@ struct lg1xx_geom {
 ";
 
 const MAIN: &str = r#"
+static struct pipe_resource
+resource(unsigned g)
+{
+    return (struct pipe_resource){
+        .width0 = lg1xx_geoms[g].width0,
+        .height0 = lg1xx_geoms[g].height0,
+        .depth0 = lg1xx_geoms[g].depth0,
+        .array_size = lg1xx_geoms[g].array_size,
+        .target = lg1xx_geoms[g].target,
+    };
+}
+
+static void
+check_shim(const struct pipe_resource *res, unsigned g, unsigned level, const char *helper,
+           uint64_t shim, uint64_t c)
+{
+    if (shim == c)
+        return;
+    fprintf(stderr, "format %u (%s), geom %u, level %u: %s C %llu, Rust %llu\n",
+            (unsigned)res->format, util_format_name(res->format), g, level, helper,
+            (unsigned long long)c, (unsigned long long)shim);
+    exit(EXIT_FAILURE);
+}
+
 int
 main(void)
 {
     unsigned g, f, l;
+    unsigned long long cases = 0;
 
     for (g = 0; g < sizeof(lg1xx_geoms) / sizeof(lg1xx_geoms[0]); g++) {
-        struct pipe_resource res;
+        struct pipe_resource res = resource(g);
 
-        memset(&res, 0, sizeof(res));
-        res.width0 = lg1xx_geoms[g].width0;
-        res.height0 = lg1xx_geoms[g].height0;
-        res.depth0 = lg1xx_geoms[g].depth0;
-        res.array_size = lg1xx_geoms[g].array_size;
-        res.target = lg1xx_geoms[g].target;
         for (f = 0; f < sizeof(lg1xx_formats) / sizeof(lg1xx_formats[0]); f++) {
             res.format = lg1xx_formats[f];
             for (l = 0; l < sizeof(lg1xx_levels) / sizeof(lg1xx_levels[0]); l++) {
@@ -252,13 +276,32 @@ main(void)
             }
         }
     }
+
+    for (g = 0; g < sizeof(lg1xx_geoms) / sizeof(lg1xx_geoms[0]); g++) {
+        struct pipe_resource res = resource(g);
+
+        for (f = 0; f < PIPE_FORMAT_COUNT; f++) {
+            res.format = f;
+            for (l = 0; l < sizeof(lg1xx_levels) / sizeof(lg1xx_levels[0]); l++) {
+                unsigned level = lg1xx_levels[l];
+
+                check_shim(&res, g, level, "offset", lg1xx_surface_level_offset(&res, level),
+                           lg1xx_resource_level_offset(&res, level));
+                check_shim(&res, g, level, "stride",
+                           lg1xx_surface_level_layer_stride(&res, level),
+                           lg1xx_resource_level_layer_stride(&res, level));
+                cases++;
+            }
+        }
+    }
+    printf("walk %u %llu\n", (unsigned)PIPE_FORMAT_COUNT, cases);
     return fflush(stdout) == EOF || ferror(stdout);
 }
 "#;
 
 fn generate_main() -> Result<String, std::fmt::Error> {
     let mut source = String::from(
-        "#include <stdio.h>\n#include <string.h>\n\n#include \"pipe/p_state.h\"\n#include \"lg1xx_surface.h\"\n",
+        "#include <stdio.h>\n#include <stdlib.h>\n\n#include \"pipe/p_state.h\"\n#include \"lg1xx_surface.h\"\n",
     );
     for (name, value) in FORMATS {
         writeln!(source, "_Static_assert({name} == {value}u, \"{name}\");")?;
@@ -321,6 +364,26 @@ fn check_case(line: &[u8], case: &str, offset: u64, stride: u64) -> Result<(), B
     Ok(())
 }
 
+fn check_walk(line: &[u8]) -> Result<u64, Box<dyn Error>> {
+    let text = std::str::from_utf8(line).map_err(|err| format!("walk line: {err}"))?;
+    let mut fields = text
+        .strip_prefix("walk ")
+        .ok_or_else(|| format!("expected the walk line, got {text:?}"))?
+        .split_whitespace();
+    let formats = parse_field(fields.next(), "PIPE_FORMAT_COUNT")?;
+    let cases = parse_field(fields.next(), "walk cases")?;
+    if fields.next().is_some() {
+        return Err("extra field in the walk line".into());
+    }
+    let expected = formats * u64::try_from(GEOMETRIES.len() * LEVELS.len())?;
+    if formats == 0 || cases != expected {
+        return Err(
+            format!("walked {cases} cases of {formats} formats, expected {expected}").into(),
+        );
+    }
+    Ok(cases)
+}
+
 fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
     let mut pos = 0;
     let mut count = 0;
@@ -335,7 +398,8 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
                 format: *format,
                 target: geom.target,
                 last_level: 0,
-            };
+            }
+            .layout();
             for &level in LEVELS {
                 let offset = surface::resource_level_offset(&res, level);
                 let stride = surface::resource_level_layer_stride(&res, level);
@@ -352,10 +416,14 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    let start = next_line(bytes, &mut pos).map_err(|err| format!("walk line: {err}"))?;
+    let walked = check_walk(&bytes[start..pos])?;
     if pos != bytes.len() {
         return Err(format!("{} trailing C bytes", bytes.len() - pos).into());
     }
-    eprintln!("surface-difftest: {count} cases match on loongarch64 under QEMU");
+    eprintln!(
+        "surface-difftest: {count} cases and {walked} shim cases match on loongarch64 under QEMU"
+    );
     Ok(())
 }
 
@@ -379,10 +447,13 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<Vec<u8
         &src.join("src"),
         &build.join("src"),
         &build.join("include"),
+        &paths.workspace.join(winsys_difftest::CAPI_INCLUDE_DIR),
     ] {
         cc.arg("-I").arg(include);
     }
     cc.arg(main)
+        .arg(driver.join(format!("{}.c", winsys_difftest::SURFACE_SHIM)))
+        .arg(winsys_difftest::archive(paths)?)
         .arg("-o")
         .arg(&bin)
         .arg("-L")
@@ -390,7 +461,7 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<Vec<u8
         .arg("-L")
         .arg(build.join("src/c11/impl"))
         .arg("-lmesa_util")
-        .arg("-lmesa_util_c11");
+        .args(["-lmesa_util_c11", "-lm", "-lpthread", "-ldl"]);
     capture_stdout(cc)?;
     capture_stdout(paths.qemu_command(&bin))
 }

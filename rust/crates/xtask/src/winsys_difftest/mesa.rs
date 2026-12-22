@@ -6,7 +6,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, SHIM, Target, WINSYS_DIR, device_info};
+use super::{
+    CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, SHIM, SURFACE_SHIM, Target, WINSYS_DIR, device_info,
+};
 use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
 
@@ -17,7 +19,7 @@ const HEADERS: [(&str, &str); 4] = [
     ("include", "drm-uapi/loonggpu_drm.h"),
 ];
 
-pub(super) fn archive(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
+pub(crate) fn archive(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
     let build = paths.repo.join(MESA_BUILD);
     let lib = build.join(DRV_DIR).join(format!("lib{CAPI_TARGET}.a"));
     let marker = paths.repo.join(Paths::DEV_ENV).join(".setup.sha256");
@@ -107,6 +109,7 @@ fn check_files(current: &str, stamp: &str) -> Result<(), Box<dyn Error>> {
 
 pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
     let shim = format!("{SHIM}.c");
+    let surface_shim = format!("{SURFACE_SHIM}.c");
     for (dir, name) in HEADERS.into_iter().chain([
         (WINSYS_DIR, "meson.build"),
         (WINSYS_DIR, shim.as_str()),
@@ -116,6 +119,8 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
         (DRV_DIR, "lg1xx_screen.c"),
         (DRV_DIR, "lg1xx_state.c"),
         (DRV_DIR, "lg1xx_state.h"),
+        (DRV_DIR, "lg1xx_surface.h"),
+        (DRV_DIR, surface_shim.as_str()),
     ]) {
         let read = |root: &str| {
             let path = paths.repo.join(root).join(dir).join(name);
@@ -130,6 +135,10 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
         .map_err(Into::into)
         .and_then(|bytes| extract(paths, &serde_json::from_slice::<Vec<Value>>(&bytes)?))
         .map_err(|e| format!("{}: {e}", db.display()).into())
+}
+
+pub(super) fn surface_shim_object() -> String {
+    format!("{DRV_DIR}/liblg1xx.a.p/{SURFACE_SHIM}.c.o")
 }
 
 fn extract(paths: &Paths, entries: &[Value]) -> Result<Vec<String>, Box<dyn Error>> {
@@ -346,12 +355,32 @@ mod tests {
     }
 
     #[test]
-    fn setup_invalidates_the_shim_object() {
+    fn setup_removes_each_object_that_includes_the_capi_header() {
         let setup = include_str!("../../../../../build/recipes/dev-env/setup.sh");
-        let shim = fixture(&Paths::locate().unwrap(), SHIM);
-        let output = shim["output"].as_str().unwrap();
-        let remove = format!(r#"rm -f -- "${{mesa_build:?}}/{output}""#);
-        assert!(setup.lines().any(|line| line.trim() == remove), "{remove}");
+        let paths = Paths::locate().unwrap();
+        let winsys_shim = fixture(&paths, SHIM);
+        let objects = [
+            (format!("{DRV_DIR}/{SURFACE_SHIM}.c"), surface_shim_object()),
+            (
+                format!("{WINSYS_DIR}/{SHIM}.c"),
+                winsys_shim["output"].as_str().unwrap().to_owned(),
+            ),
+        ];
+        let mut grep = Command::new("grep");
+        grep.current_dir(paths.repo.join(OVERLAY_DIR)).args([
+            "-rl",
+            "#include \"lg1xx_rs.h\"",
+            "src",
+        ]);
+        let files = String::from_utf8(capture_stdout(grep).unwrap()).unwrap();
+        assert_eq!(
+            files.lines().collect::<BTreeSet<_>>(),
+            objects.iter().map(|(source, _)| source.as_str()).collect()
+        );
+        for (_, object) in objects {
+            let remove = format!(r#"rm -f -- "${{mesa_build:?}}/{object}""#);
+            assert!(setup.lines().any(|line| line.trim() == remove), "{remove}");
+        }
     }
 
     #[test]

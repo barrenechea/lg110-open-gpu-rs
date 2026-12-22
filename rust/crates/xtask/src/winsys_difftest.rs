@@ -14,11 +14,14 @@ mod device_info;
 mod gallium;
 mod mesa;
 
+pub(crate) use mesa::archive;
+
 pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
 const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
 const C_UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
 const SHIM: &str = "winsys_shim_rs";
-const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
+pub(super) const SURFACE_SHIM: &str = "surface_shim_rs";
+pub(super) const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
 const DIFFTEST_DIR: &str = "target/winsys-difftest";
 const CROSS_CARGO_SUBDIR: &str = "cargo";
 const HOST_CARGO_SUBDIR: &str = "cargo-host";
@@ -1502,7 +1505,7 @@ fn build_binaries(
         Target::Host => None,
         Target::LoongArch => {
             use std::os::unix::fs::MetadataExt;
-            let archive = mesa::archive(paths)?;
+            let archive = archive(paths)?;
             let cargo_file = capi.0.metadata()?;
             let mesa_file = archive.metadata()?;
             if (mesa_file.dev(), mesa_file.ino()) == (cargo_file.dev(), cargo_file.ino()) {

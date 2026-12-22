@@ -480,7 +480,7 @@ lg1xx_state_map_image_srd_pow2pad(uint32_t out_srd[8], uint32_t pad)
  *   ac_build_texture_descriptor 写 S_008F1C_BASE_LEVEL(first_level) +
  *   S_008F1C_LAST_LEVEL(last_level) (ac_descriptors.c:440-441)，且 base_va 亦按
  *   base level 偏移 (ac_descriptors.c:656)。(b) 我方 base_va 已按
- *   lg1xx_resource_level_offset(first_level) 偏移 (context.c:2467) ⇒ 与 BASE_LEVEL 配套。
+ *   lg1xx_surface_level_offset(first_level) 偏移 (lg1xx_build_tex_srds) ⇒ 与 BASE_LEVEL 配套。
  * ⚠ 闭源语料 BASE_LEVEL 恒 0 ⇒ 本函数是**自洽性修复**，⛔ 不得声称为"闭源对齐"。 */
 void
 lg1xx_state_map_image_srd_level(uint32_t out_srd[8], uint32_t first_level,

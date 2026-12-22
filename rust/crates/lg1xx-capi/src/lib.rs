@@ -95,6 +95,13 @@
 //! prevented to avoid a double `munmap`. The bo accessors are `const` and the
 //! mutators `mut`, joining the unit 23 convention.
 //!
+//! Unit 36a opens the mip layout surface: the byte offset and the layer stride
+//! of a mip level, mirroring the C `lg1xx_resource_level_offset` and
+//! `lg1xx_resource_level_layer_stride` (`lg1xx_surface.h`). The C side fills
+//! `struct lg1xx_rs_resource_layout` with the block values Mesa knows for the
+//! format, so no format table crosses the ABI. A layout check pins the struct
+//! against the Rust `ResourceLayout`.
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -117,6 +124,7 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 
+use lg1xx_hw::surface::{ResourceLayout, resource_level_layer_stride, resource_level_offset};
 use lg1xx_winsys::bo::{Bo, BoInfo, lg1xx_bo_reference};
 use lg1xx_winsys::cs::Cs;
 use lg1xx_winsys::ctx::Ctx;
@@ -1870,6 +1878,40 @@ pub extern "C" fn lg1xx_rs_read_wait_deadline_ns() -> u64 {
     lg1xx_read_wait_deadline_ns()
 }
 
+/// Return the byte offset of a mip level, or zero for a NULL layout.
+///
+/// # Safety
+///
+/// Supply NULL or an aligned pointer valid for reading one [`ResourceLayout`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_resource_level_offset(
+    layout: *const ResourceLayout,
+    level: u32,
+) -> u64 {
+    // SAFETY: The pointer is NULL or aligned and valid, and read only during this call.
+    match unsafe { layout.as_ref() } {
+        Some(layout) => resource_level_offset(layout, level),
+        None => 0,
+    }
+}
+
+/// Return the byte stride of one layer of a mip level, or zero for a NULL layout.
+///
+/// # Safety
+///
+/// Supply NULL or an aligned pointer valid for reading one [`ResourceLayout`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_resource_level_layer_stride(
+    layout: *const ResourceLayout,
+    level: u32,
+) -> u64 {
+    // SAFETY: The pointer is NULL or aligned and valid, and read only during this call.
+    match unsafe { layout.as_ref() } {
+        Some(layout) => resource_level_layer_stride(layout, level),
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1905,6 +1947,9 @@ mod tests {
         const C_TYPE: &'static str;
     }
 
+    impl CType for u16 {
+        const C_TYPE: &'static str = "uint16_t";
+    }
     impl CType for u32 {
         const C_TYPE: &'static str = "uint32_t";
     }
@@ -2093,6 +2138,100 @@ mod tests {
         src
     }
 
+    const LAYOUT_63X65: ResourceLayout = ResourceLayout {
+        width0: 63,
+        height0: 65,
+        depth0: 1,
+        array_size: 1,
+        target: 2, // TEXTURE_2D
+        block_width: 4,
+        block_height: 4,
+        block_size: 8,
+    };
+
+    /// Build the C probe source that asserts the `lg1xx_rs_resource_layout`
+    /// layout against the Rust [`ResourceLayout`].
+    fn resource_layout_probe_source() -> String {
+        let mut probes: Vec<String> = vec![
+            String::from("#include \"lg1xx_rs.h\""),
+            String::from("#include <stddef.h>"),
+            format!(
+                "_Static_assert(sizeof(struct lg1xx_rs_resource_layout) == {}, \
+                 \"sizeof lg1xx_rs_resource_layout\");",
+                size_of::<ResourceLayout>()
+            ),
+            format!(
+                "_Static_assert(_Alignof(struct lg1xx_rs_resource_layout) == {}, \
+                 \"alignof lg1xx_rs_resource_layout\");",
+                align_of::<ResourceLayout>()
+            ),
+        ];
+        macro_rules! field {
+            ($field:ident) => {{
+                probes.extend(field_probe_lines(
+                    "struct lg1xx_rs_resource_layout",
+                    stringify!($field),
+                    offset_of!(ResourceLayout, $field),
+                    c_type_of(&LAYOUT_63X65.$field),
+                ));
+            }};
+        }
+        field!(width0);
+        field!(height0);
+        field!(depth0);
+        field!(array_size);
+        field!(target);
+        field!(block_width);
+        field!(block_height);
+        field!(block_size);
+        let mut src = probes.join("\n");
+        src.push('\n');
+        src
+    }
+
+    /// Compiles a layout probe against the header with the host C compiler.
+    fn assert_layout_probe(name: &str, source: &str) {
+        let _lock = lock_fds();
+        let probe = std::env::temp_dir().join(name).with_extension("c");
+        std::fs::write(&probe, source).expect("write the layout probe");
+        let status = std::process::Command::new("cc")
+            .args(["-std=gnu11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
+            .arg("-I")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/include"))
+            .arg(&probe)
+            .status()
+            .expect("run the host C compiler on the layout probe");
+        assert!(status.success(), "{name} differs between C and Rust");
+    }
+
+    /// Negative control: swapping two header fields fails the `offsetof` asserts.
+    #[test]
+    #[cfg_attr(miri, ignore = "compiles a C layout probe")]
+    fn the_capi_resource_layout_matches_the_rust_resource_layout() {
+        assert_layout_probe(
+            "lg1xx_capi_resource_layout",
+            &resource_layout_probe_source(),
+        );
+    }
+
+    #[test]
+    fn the_capi_resource_level_calls_return_the_layout_values() {
+        // SAFETY: The constant is a valid layout for the whole call.
+        let offset = unsafe { lg1xx_rs_resource_level_offset(&LAYOUT_63X65, 2) };
+        // SAFETY: The constant is a valid layout for the whole call.
+        let stride = unsafe { lg1xx_rs_resource_level_layer_stride(&LAYOUT_63X65, 1) };
+        assert_eq!((offset, stride), (2688, 512));
+    }
+
+    #[test]
+    fn the_capi_resource_level_calls_return_zero_for_null() {
+        // SAFETY: The entry accepts NULL.
+        let offset = unsafe { lg1xx_rs_resource_level_offset(ptr::null(), 1) };
+        // SAFETY: The entry accepts NULL.
+        let stride = unsafe { lg1xx_rs_resource_level_layer_stride(ptr::null(), 0) };
+        assert_eq!((offset, stride), (0, 0));
+    }
+
     /// The `lg1xx_rs_device_info` header struct matches the Rust [`DeviceInfo`]
     /// layout: size, alignment, every field offset and every field type, checked
     /// by compiling the header with the host C compiler against `_Static_assert`
@@ -2107,21 +2246,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_capi_device_info_layout_matches_the_rust_device_info() {
-        let _lock = lock_fds();
-        let probe = std::env::temp_dir().join("lg1xx_capi_device_info_layout.c");
-        std::fs::write(&probe, device_info_probe_source()).expect("write the layout probe");
-        let include_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
-        let status = std::process::Command::new("cc")
-            .args(["-std=gnu11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
-            .arg("-I")
-            .arg(include_dir)
-            .arg(&probe)
-            .status()
-            .expect("run the host C compiler on the layout probe");
-        assert!(
-            status.success(),
-            "the lg1xx_rs_device_info layout matches the Rust DeviceInfo"
-        );
+        assert_layout_probe("lg1xx_capi_device_info_layout", &device_info_probe_source());
     }
 
     /// The `lg1xx_rs_submit_sync` header struct matches the Rust [`SubmitSyncC`]
@@ -2138,21 +2263,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_capi_submit_sync_layout_matches_the_rust_submit_sync_c() {
-        let _lock = lock_fds();
-        let probe = std::env::temp_dir().join("lg1xx_capi_submit_sync_layout.c");
-        std::fs::write(&probe, submit_sync_probe_source()).expect("write the layout probe");
-        let include_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
-        let status = std::process::Command::new("cc")
-            .args(["-std=gnu11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
-            .arg("-I")
-            .arg(include_dir)
-            .arg(&probe)
-            .status()
-            .expect("run the host C compiler on the layout probe");
-        assert!(
-            status.success(),
-            "the lg1xx_rs_submit_sync layout matches the Rust SubmitSyncC"
-        );
+        assert_layout_probe("lg1xx_capi_submit_sync_layout", &submit_sync_probe_source());
     }
 
     /// The `lg1xx_rs_bo_info` header struct matches the Rust [`BoInfo`] layout:
@@ -2170,21 +2281,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_capi_bo_info_layout_matches_the_rust_bo_info() {
-        let _lock = lock_fds();
-        let probe = std::env::temp_dir().join("lg1xx_capi_bo_info_layout.c");
-        std::fs::write(&probe, bo_info_probe_source()).expect("write the layout probe");
-        let include_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
-        let status = std::process::Command::new("cc")
-            .args(["-std=gnu11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
-            .arg("-I")
-            .arg(include_dir)
-            .arg(&probe)
-            .status()
-            .expect("run the host C compiler on the layout probe");
-        assert!(
-            status.success(),
-            "the lg1xx_rs_bo_info layout matches the Rust BoInfo"
-        );
+        assert_layout_probe("lg1xx_capi_bo_info_layout", &bo_info_probe_source());
     }
 
     /// A device created over `/dev/null` returns a non-NULL handle whose fd is a

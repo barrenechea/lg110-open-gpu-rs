@@ -14,6 +14,7 @@ use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
 
 mod corner;
+mod layout;
 
 // lg1xx_state.c:208-229 puts two preamble and two DRAW words before the slots.
 const RED: usize = SLOT_DRAW1_CLEAR_R + 4;
@@ -106,6 +107,7 @@ pub(super) fn run(
         &sources.join("winsys_corner.c"),
         &gl,
     )?;
+    let (layout, layout_c) = layout::compile_objects(paths, &flags, sources, &obj)?;
 
     let c = target.join("bin/clear-c");
     let rust = target.join("bin/clear-mesa");
@@ -114,9 +116,15 @@ pub(super) fn run(
         Path::new(WINSYS_DIR).join("liblg1xxwinsys.a"),
         mesa::archive(paths)?,
     ];
-    for (binary, winsys, defines, lacks) in [
-        (&c, reference, C_SIDE_SYMBOL, RUST_SIDE_SYMBOL),
-        (&rust, candidate, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL),
+    for (binary, winsys, stand_in, defines, lacks) in [
+        (
+            &c,
+            reference,
+            Some(&layout_c),
+            C_SIDE_SYMBOL,
+            RUST_SIDE_SYMBOL,
+        ),
+        (&rust, candidate, None, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL),
     ] {
         let mut link = Command::new(paths.cross_tool(Paths::CROSS_GXX));
         link.current_dir(paths.repo.join(MESA_BUILD))
@@ -124,6 +132,9 @@ pub(super) fn run(
             .arg(&main)
             .arg("-Wl,--wrap=lg1xx_draw_state_emit_ib")
             .arg(&gl)
+            .arg(layout::WRAP_FLAG)
+            .arg(&layout)
+            .args(stand_in)
             .arg(obj.join("winsys_fake_kernel.o"))
             .arg("-Wl,--start-group")
             .arg(Path::new(DRV_DIR).join("liblg1xx.a"))
@@ -155,6 +166,7 @@ pub(super) fn run(
         check_side(paths, TARGET, binary, defines, lacks)?;
     }
     compare_direct(paths, work, &c, &rust)?;
+    layout::run(paths, work, &c, &rust)?;
     corner::run(paths, work, &c, &rust)
 }
 

@@ -94,6 +94,12 @@
  * Drop is prevented to avoid a double munmap. The bo accessors are const and
  * the mutators mut, joining the unit 23 convention.
  *
+ * Unit 36a opens the mip layout surface: the byte offset and the layer stride of
+ * a mip level, mirroring the C lg1xx_resource_level_offset and
+ * lg1xx_resource_level_layer_stride (lg1xx_surface.h). The caller fills
+ * lg1xx_rs_resource_layout with the block values of the format, and a layout
+ * check pins the struct against the Rust ResourceLayout.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -641,6 +647,32 @@ uint64_t lg1xx_rs_submit_last_seq(const lg1xx_rs_submit *submit);
  * value (:106). The readback path feeds this to lg1xx_rs_fence_wait and the
  * read path to lg1xx_rs_bo_wait_idle. */
 uint64_t lg1xx_rs_read_wait_deadline_ns(void);
+
+/* The pipe_resource size fields and the block values of its format, from
+ * util_format_get_blockwidth, util_format_get_blockheight and
+ * util_format_get_blocksize. target is an enum pipe_texture_target value. */
+struct lg1xx_rs_resource_layout {
+   uint32_t width0;
+   uint32_t height0;
+   uint16_t depth0;
+   uint16_t array_size;
+   uint32_t target;
+   uint32_t block_width;
+   uint32_t block_height;
+   uint32_t block_size;
+};
+
+/* Return the byte offset of a mip level, mirroring the C
+ * lg1xx_resource_level_offset (lg1xx_surface.h:34). NULL returns zero. */
+uint64_t
+lg1xx_rs_resource_level_offset(const struct lg1xx_rs_resource_layout *layout,
+                               uint32_t level);
+
+/* Return the byte stride of one layer of a mip level, mirroring the C
+ * lg1xx_resource_level_layer_stride (lg1xx_surface.h:62). NULL returns zero. */
+uint64_t
+lg1xx_rs_resource_level_layer_stride(const struct lg1xx_rs_resource_layout *layout,
+                                     uint32_t level);
 
 #ifdef __cplusplus
 }

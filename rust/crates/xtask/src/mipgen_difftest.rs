@@ -122,9 +122,9 @@ const GEOMETRIES: &[Geometry] = &[
 ];
 
 /// The 17 mirrored color formats, each named by its C enum
-/// symbol. The values mirror the C `pipe_format` enum, the Rust mirror at
-/// `surface.rs:75-102`. The nine depth/stencil formats are left out because the
-/// driver skips them and the util unpack is undefined for them.
+/// symbol. The values mirror the C `pipe_format` enum. The Rust copies are the
+/// `PIPE_FORMAT_*` constants in `surface.rs`. The nine depth/stencil formats are left
+/// out because the driver skips them and the util unpack is undefined for them.
 const FORMATS: &[(&str, u32)] = &[
     ("PIPE_FORMAT_R32_FLOAT", surface::PIPE_FORMAT_R32_FLOAT),
     (

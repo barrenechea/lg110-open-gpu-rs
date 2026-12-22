@@ -2590,7 +2590,7 @@ lg1xx_build_tex_srds_closed(struct pipe_sampler_view *view,
    if (!tex_va || !tres || !tres->bo)
       return false;
 
-   tex_va += lg1xx_resource_level_offset(tex, lg1xx_tex_forced_first_level(view));
+   tex_va += lg1xx_surface_level_offset(tex, lg1xx_tex_forced_first_level(view));
    lg1xx_texture_image_format(tex->format, &dfmt, &nfmt);
    if (lg1xx_tex_swizzle_enabled() && view) { /* GOV-0189 */
       sel[0] = view->swizzle_r; sel[1] = view->swizzle_g;
@@ -2660,7 +2660,7 @@ lg1xx_build_tex_srds(struct pipe_sampler_view *view,
       return true;
    }
 
-   tex_va += lg1xx_resource_level_offset(tex, lg1xx_tex_forced_first_level(view));
+   tex_va += lg1xx_surface_level_offset(tex, lg1xx_tex_forced_first_level(view));
    lg1xx_texture_image_format(tex->format, &dfmt, &nfmt);
    lg1xx_state_map_image_srd_ex(tex_va, tex->width0, tex->height0, tex->depth0,
                                 lg1xx_tex_pitch_el_level(tex, lg1xx_tex_forced_first_level(view)), dfmt, nfmt,
@@ -2828,7 +2828,7 @@ lg1xx_emit_fs_texture(struct lg1xx_context *ctx, struct lg1xx_draw_state *state)
    /* mip 视图：base_va 指向 first_level 的 BO 偏移，LAST_LEVEL 传相对 level 数
     * (last - first)。first_level==0 时 base_va 与既有 level0 路径一致（仅
     * LAST_LEVEL 由 8 硬编码改为实际 last_level）。 */
-   tex_va += lg1xx_resource_level_offset(tex, lg1xx_tex_forced_first_level(view));
+   tex_va += lg1xx_surface_level_offset(tex, lg1xx_tex_forced_first_level(view));
    lg1xx_texture_image_format(tex->format, &dfmt, &nfmt);
    lg1xx_texfmt_trace_unmapped(tex);
    if (lg1xx_closed_srd_enabled()) {
@@ -2923,7 +2923,7 @@ lg1xx_emit_draw1_fs_texture(struct lg1xx_context *ctx,
    /* mip 视图：base_va 指向 first_level 的 BO 偏移，LAST_LEVEL 传相对 level 数
     * (last - first)。first_level==0 时 base_va 与既有 level0 路径一致（仅
     * LAST_LEVEL 由 8 硬编码改为实际 last_level）。 */
-   tex_va += lg1xx_resource_level_offset(tex, lg1xx_tex_forced_first_level(view));
+   tex_va += lg1xx_surface_level_offset(tex, lg1xx_tex_forced_first_level(view));
    lg1xx_texture_image_format(tex->format, &dfmt, &nfmt);
    lg1xx_texfmt_trace_unmapped(tex);
    if (lg1xx_closed_srd_enabled()) {
@@ -5175,15 +5175,15 @@ lg1xx_clear_depth_stencil(struct pipe_context *pctx,
          uint32_t pe = lg1xx_pitch_uni_el(bw, res->stride);        /* T-DEPTH-CLEAR-TILED */
          uint64_t P = 16ull * (uint64_t)pe;                        /* T-DEPTH-CLEAR-TILED */
          uint64_t rowbytes = (uint64_t)pe * 4ull;                  /* T-DEPTH-CLEAR-TILED */
-         uint64_t need = (uint64_t)lg1xx_resource_level_offset(dst->texture, 0) + /* T-DEPTH-CLEAR-TILED */
+         uint64_t need = (uint64_t)lg1xx_surface_level_offset(dst->texture, 0) + /* T-DEPTH-CLEAR-TILED */
                          (uint64_t)dst->first_layer *
-                         lg1xx_resource_level_layer_stride(dst->texture, 0) + rowbytes * (uint64_t)bh; /* T-DEPTH-CLEAR-TILED */
+                         lg1xx_surface_level_layer_stride(dst->texture, 0) + rowbytes * (uint64_t)bh; /* T-DEPTH-CLEAR-TILED */
          uint8_t *tmp = (uint8_t *)malloc((size_t)(rowbytes * (uint64_t)bh)); /* T-DEPTH-CLEAR-TILED */
 
          if (pe && tmp && need <= lg1xx_bo_size(res->bo)) {        /* T-DEPTH-CLEAR-TILED */
-            uint64_t base = lg1xx_resource_level_offset(dst->texture, 0) +  /* T-DEPTH-CLEAR-TILED */
+            uint64_t base = lg1xx_surface_level_offset(dst->texture, 0) +  /* T-DEPTH-CLEAR-TILED */
                             (uint64_t)dst->first_layer *
-                            lg1xx_resource_level_layer_stride(dst->texture, 0); /* T-DEPTH-CLEAR-TILED */
+                            lg1xx_surface_level_layer_stride(dst->texture, 0); /* T-DEPTH-CLEAR-TILED */
             unsigned x, y;                                        /* T-DEPTH-CLEAR-TILED */
 
             /* T-DEPTH-CLEAR-TILED: (1) 既有线性路径生成 packed 图（同源打包/RMW）。 */ /* T-DEPTH-CLEAR-TILED */
@@ -5555,7 +5555,7 @@ lg1xx_generate_mipmap(struct pipe_context *pctx,
     * levels are laid out level-by-level (cube=6 / 3D=level depth / else
     * array_size), the same packing util_resource_size() assumes.  RGBA8/BGRA8
     * go through util_format_read_4ub / write_4ub; a straight 2x2 box average.
-    * Level/slice offsets and the per-layer downscale live in lg1xx_surface.h. */
+    * Offsets come from surface_shim_rs.c, the downscale from lg1xx_surface.h. */
    for (level = base_level + 1; level <= last_level; level++) {
       unsigned sw = u_minify(resource->width0, level - 1);
       unsigned sh = u_minify(resource->height0, level - 1);
@@ -5565,10 +5565,10 @@ lg1xx_generate_mipmap(struct pipe_context *pctx,
       unsigned src_layer_stride =
          (unsigned)util_format_get_2d_size(format, src_stride, sh);
       unsigned dst_stride = lg1xx_pad256_stride_level(format, dw, level); /* T-PAD-256-CPU */
-      uint64_t dst_level_off = lg1xx_resource_level_offset(resource, level);
-      uint64_t src_level_off = lg1xx_resource_level_offset(resource, level - 1);
+      uint64_t dst_level_off = lg1xx_surface_level_offset(resource, level);
+      uint64_t src_level_off = lg1xx_surface_level_offset(resource, level - 1);
       uint64_t dst_layer_stride =
-         lg1xx_resource_level_layer_stride(resource, level);
+         lg1xx_surface_level_layer_stride(resource, level);
 
       for (layer = first_layer; layer <= last_layer; layer++) {
          uint8_t *smap = (uint8_t *)map + src_level_off +

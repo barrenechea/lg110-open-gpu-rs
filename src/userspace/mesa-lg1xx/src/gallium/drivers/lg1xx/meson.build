@@ -23,6 +23,7 @@ files_lg1xx = files(
   'lg1xx_state_map.h',
   'lg1xx_texture.c',
   'lg1xx_texture.h',
+  'surface_shim_rs.c',
   'lg1xx_public.h',
 )
 
@@ -66,6 +67,16 @@ _liblg1xx_knobs = static_library(
   override_options : ['rust_std=2024'],
 )
 
+_liblg1xx_hw = static_library(
+  'lg1xx_hw',
+  files('../../../../../../../rust/crates/lg1xx-hw/src/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'rust',
+  rust_args : [rust_global_args, rust_2024_lint_args],
+  override_options : ['rust_std=2024'],
+  link_with : [_liblg1xx_knobs],
+)
+
 _liblg1xx_log = static_library(
   'lg1xx_log',
   files('../../../../../../../rust/crates/lg1xx-log/src/lib.rs'),
@@ -93,7 +104,7 @@ _liblg1xx_capi = static_library(
   rust_abi : 'c',
   rust_args : [rust_global_args, rust_2024_lint_args],
   override_options : ['rust_std=2024'],
-  link_with : [_liblg1xx_winsys],
+  link_with : [_liblg1xx_hw, _liblg1xx_winsys],
   dependencies : [dep_rustix],
 )
 
@@ -113,6 +124,7 @@ liblg1xx = static_library(
   cpp_args : ['-DLG1XX_HAVE_NIR', '-DLG1XX_ACO_LINKED'],
   include_directories : [
     inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys,
+    include_directories('../../../../../../../rust/crates/lg1xx-capi/include'),
   ],
   link_with : [liblg1xxwinsys, _liblg1xx_capi],
   dependencies : [idep_mesautil, idep_nir_headers],
