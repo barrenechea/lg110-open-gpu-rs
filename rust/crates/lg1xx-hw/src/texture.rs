@@ -20,8 +20,8 @@
 //! crate `lg1xx-knobs`, so by design it does not link Gallium. The types are
 //! carried as subset mirrors:
 //!
-//! - [`crate::surface::PipeResource`], the resource mirror the surface helpers
-//!   already own, extended with `last_level` for [`last_level`] and [`pow2_pad`].
+//! - [`crate::surface::PipeResource`], the resource mirror, with `last_level` for
+//!   [`last_level`] and [`pow2_pad`].
 //! - [`PipeSamplerState`], reduced to the one field [`filter`] reads,
 //!   `min_img_filter`. C: `pipe/p_state.h:470` `struct pipe_sampler_state`, the
 //!   `unsigned min_img_filter:1` bitfield at `:475`. The C `unsigned` bitfields

@@ -5178,9 +5178,9 @@ lg1xx_clear_depth_stencil(struct pipe_context *pctx,
          uint64_t need = (uint64_t)lg1xx_surface_level_offset(dst->texture, 0) + /* T-DEPTH-CLEAR-TILED */
                          (uint64_t)dst->first_layer *
                          lg1xx_surface_level_layer_stride(dst->texture, 0) + rowbytes * (uint64_t)bh; /* T-DEPTH-CLEAR-TILED */
-         uint8_t *tmp = (uint8_t *)malloc((size_t)(rowbytes * (uint64_t)bh)); /* T-DEPTH-CLEAR-TILED */
+         uint8_t *tmp = (uint8_t *)calloc((size_t)bh, (size_t)rowbytes); /* T-DEPTH-CLEAR-TILED */
 
-         if (pe && tmp && need <= lg1xx_bo_size(res->bo)) {        /* T-DEPTH-CLEAR-TILED */
+         if (pe >= bw && tmp && need <= lg1xx_bo_size(res->bo)) {        /* T-DEPTH-CLEAR-TILED */
             uint64_t base = lg1xx_surface_level_offset(dst->texture, 0) +  /* T-DEPTH-CLEAR-TILED */
                             (uint64_t)dst->first_layer *
                             lg1xx_surface_level_layer_stride(dst->texture, 0); /* T-DEPTH-CLEAR-TILED */
@@ -5188,8 +5188,8 @@ lg1xx_clear_depth_stencil(struct pipe_context *pctx,
 
             /* T-DEPTH-CLEAR-TILED: (1) 既有线性路径生成 packed 图（同源打包/RMW）。 */ /* T-DEPTH-CLEAR-TILED */
             /* T-DEPTH-CLEAR-TILED: 临时缓冲行距 = pe*4（显式 stride_override），宽度只写可见列 bw。 */ /* T-DEPTH-CLEAR-TILED */
-            lg1xx_clear_zs_region_strided(tmp, dst->texture, dst->format, 0, /* T-DEPTH-CLEAR-TILED */
-                                          dst->first_layer, dst->last_layer, /* T-DEPTH-CLEAR-TILED */
+            lg1xx_surface_clear_zs_region_strided(tmp, rowbytes * (uint64_t)bh, dst->texture, dst->format, 0, /* T-DEPTH-CLEAR-TILED */
+                                          0, 0, /* T-DEPTH-CLEAR-TILED */
                                           clear_flags, depth, stencil, /* T-DEPTH-CLEAR-TILED */
                                           0, 0, bw, bh, /* T-DEPTH-CLEAR-TILED */
                                           (unsigned)rowbytes, 0); /* T-DEPTH-CLEAR-TILED */
@@ -5218,7 +5218,7 @@ lg1xx_clear_depth_stencil(struct pipe_context *pctx,
          }                                                        /* T-DEPTH-CLEAR-TILED */
       }                                                           /* T-DEPTH-CLEAR-TILED */
    }                                                              /* T-DEPTH-CLEAR-TILED */
-   lg1xx_clear_zs_region_strided(map, dst->texture, dst->format, dst->level, /* T-PAD-256-CPU2 */
+   lg1xx_surface_clear_zs_region_strided(map, lg1xx_bo_size(res->bo), dst->texture, dst->format, dst->level, /* T-PAD-256-CPU2 */
                                  dst->first_layer, dst->last_layer, /* T-PAD-256-CPU2 */
                                  clear_flags, depth, stencil, /* T-PAD-256-CPU2 */
                                  dstx, dsty, width, height, /* T-PAD-256-CPU2 */

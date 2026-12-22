@@ -11,18 +11,18 @@
 //!
 //! # Mirror design
 //!
-//! The helpers read a `pipe_resource` and a `pipe_format` and call the Mesa
+//! The C helpers read a `pipe_resource` and a `pipe_format` and call the Mesa
 //! `util_format_*`, `util_pack*_z*` and `u_minify` families. `lg1xx-hw` is
 //! `no_std` with `forbid(unsafe_code)` and depends only on the workspace parse
 //! crate `lg1xx-knobs`, so it cannot link the C util library.
 //! Every util function the helpers reach is re-implemented
-//! here over a subset mirror. The mip layout helpers take a [`ResourceLayout`],
-//! whose block values Mesa fills for any format through `lg1xx-capi`. Two mirrors
-//! carry the rest of the data:
+//! here over a subset mirror. The mip layout and clear helpers take a
+//! [`ResourceLayout`], whose block values Mesa fills for any format through
+//! `lg1xx-capi`. Two mirrors carry the rest of the data:
 //!
 //! - [`PipeResource`], a subset of the gallium `pipe_resource` reduced to the
-//!   fields the helpers and the texture functions read: `width0`, `height0`,
-//!   `depth0`, `target`, `array_size`, `format` and `last_level`. C:
+//!   fields the texture functions and [`ResourceLayout`] need: `width0`,
+//!   `height0`, `depth0`, `target`, `array_size`, `format` and `last_level`. C:
 //!   `pipe/p_state.h:569` `struct pipe_resource`. The field types follow the C:
 //!   `width0`/`height0` are `uint32_t` (`u32`), `depth0`/`array_size` are
 //!   `uint16_t` (`u16`), `format`/`target` are bitfields (`format:16`,
@@ -54,8 +54,9 @@
 //! `util_format_get_blocksizebits`), but the C `util_format_description` returns
 //! a real description for every in-range format, so the two can differ there and
 //! a caller must not pass a format outside this set. The general 480-format
-//! table is out of scope. The mip layout helpers have no such limit, because a
-//! [`ResourceLayout`] carries the block values instead of a format.
+//! table is out of scope. The resource of the mip layout and clear helpers has no
+//! such limit, because a [`ResourceLayout`] carries the block values instead of a
+//! format.
 //!
 //! The mip downscale reaches `util_format_read_4ub` and `util_format_write_4ub`
 //! for every non-compressed, non-depth/stencil format (C: `lg1xx_context.c:5546`
@@ -128,7 +129,7 @@ const SWIZZLE_ONE: u8 = 5;
 const SWIZZLE_NONE: u8 = 6;
 
 /// Mirror of the gallium `pipe_resource` subset, reduced to the fields the
-/// surface helpers and the texture functions read. C: `pipe/p_state.h:569`
+/// texture functions and [`ResourceLayout`] need. C: `pipe/p_state.h:569`
 /// `struct pipe_resource`. The field types follow the C: `width0`/`height0`
 /// `uint32_t`, `depth0`/`array_size` `uint16_t`, and the `format:16` and
 /// `target:8` bitfields carried as `u32` enum values. The helpers widen
@@ -152,12 +153,12 @@ pub struct PipeResource {
     /// value. C: `pipe/p_state.h:580`.
     pub target: u32,
     /// `uint8_t last_level`. C: `pipe/p_state.h:581`. The texture functions read
-    /// it, the surface helpers do not.
+    /// it, [`ResourceLayout`] leaves it out.
     pub last_level: u8,
 }
 
 impl PipeResource {
-    /// Builds the mip layout input from the mirrored format table.
+    /// Builds the surface helper input from the mirrored format table.
     #[must_use]
     pub fn layout(&self) -> ResourceLayout {
         ResourceLayout {
@@ -173,8 +174,8 @@ impl PipeResource {
     }
 }
 
-/// The input of the mip layout helpers: the `struct pipe_resource` size fields
-/// and the block values of its format. The C mirror is
+/// The resource input of the mip layout and clear helpers: the `struct
+/// pipe_resource` size fields and the block values of its format. The C mirror is
 /// `struct lg1xx_rs_resource_layout` (`lg1xx_rs.h`).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1462,7 +1463,8 @@ pub fn mip_generate_layer(
 /// write, matching `util_fill_zs_rect`. The packed value follows the hardware
 /// depth layout (depth in the high 24 bits), so the `Z24_UNORM_S8_UINT` and
 /// `Z24X8_UNORM` formats repack through `S8_UINT_Z24_UNORM`, and the 24-bit
-/// fixed-point depth truncates rather than rounds to match the hardware.
+/// fixed-point depth truncates rather than rounds to match the hardware. A row
+/// that does not fit whole in `map` is skipped, where the C writes past the map.
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -1471,7 +1473,7 @@ pub fn mip_generate_layer(
 )]
 pub fn clear_zs_region_strided(
     map: &mut [u8],
-    res: &PipeResource,
+    res: &ResourceLayout,
     format: u32,
     level: u32,
     first_layer: u32,
@@ -1560,29 +1562,30 @@ pub fn clear_zs_region_strided(
     let layer_stride = if layer_stride_override != 0 {
         layer_stride_override
     } else {
-        resource_level_layer_stride(&res.layout(), level)
+        resource_level_layer_stride(res, level)
     };
-    let base = resource_level_offset(&res.layout(), level);
+    let base = resource_level_offset(res, level);
     let need_rmw = (clear_flags & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) != 0
         && (clear_flags & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) != PIPE_CLEAR_DEPTHSTENCIL
         && is_depth_and_stencil(format);
 
+    let row_bytes = u64::from(width) * u64::from(blocksize);
+    let dstx_bytes = u64::from(dstx) * u64::from(blocksize);
+
     for layer in first_layer..=last_layer {
-        let layer_off =
-            usize::try_from(base + u64::from(layer) * layer_stride).unwrap_or(usize::MAX);
+        let layer_off = base.wrapping_add(u64::from(layer).wrapping_mul(layer_stride));
         for y in 0..height {
-            // The row starts at the dsty offset, then the dstx element offset, so
-            // the fill of `width` elements begins at `dstx * blocksize` in the row.
-            let row_off = layer_off
-                + usize::try_from(dsty + y).unwrap_or(usize::MAX)
-                    * usize::try_from(stride).unwrap_or(usize::MAX)
-                + usize::try_from(dstx).unwrap_or(usize::MAX)
-                    * usize::try_from(blocksize).unwrap_or(usize::MAX);
-            // INFALLIBLE: the row offset and width stay inside the mapped BO.
-            let row = &mut map[row_off
-                ..row_off
-                    + usize::try_from(width).unwrap_or(usize::MAX)
-                        * usize::try_from(blocksize).unwrap_or(usize::MAX)];
+            let start = layer_off
+                .wrapping_add(u64::from(dsty.wrapping_add(y)) * u64::from(stride))
+                .wrapping_add(dstx_bytes);
+            let end = start.wrapping_add(row_bytes);
+            // INFALLIBLE: usize is 64 bits on every target. No slice ends at
+            // usize::MAX, so the fallback skips the row.
+            let start = usize::try_from(start).unwrap_or(usize::MAX);
+            let end = usize::try_from(end).unwrap_or(usize::MAX);
+            let Some(row) = map.get_mut(start..end) else {
+                continue;
+            };
 
             match blocksize {
                 1 => {
@@ -1592,70 +1595,58 @@ pub fn clear_zs_region_strided(
                     row.fill(byte);
                 }
                 2 => {
-                    for x in 0..usize::try_from(width).unwrap_or(usize::MAX) {
-                        // INFALLIBLE: the blocksize-2 whitelist format Z16_UNORM
-                        // packs to lrint(z * 0xffff) capped at 0xffff, so it fits
-                        // a u16.
-                        let v = u16::try_from(zstencil).unwrap_or(0);
-                        row[x * 2..x * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                    // INFALLIBLE: the blocksize-2 whitelist format Z16_UNORM packs
+                    // to lrint(z * 0xffff) capped at 0xffff, so it fits a u16.
+                    let v = u16::try_from(zstencil).unwrap_or(0);
+                    for px in row.chunks_exact_mut(2) {
+                        px.copy_from_slice(&v.to_le_bytes());
                     }
                 }
                 4 => {
-                    for x in 0..usize::try_from(width).unwrap_or(usize::MAX) {
-                        let px_off = x * 4;
-                        let old = u32::from_le_bytes([
-                            row[px_off],
-                            row[px_off + 1],
-                            row[px_off + 2],
-                            row[px_off + 3],
-                        ]);
-                        let new_val = if need_rmw {
-                            let dst_mask = if pack_fmt == PIPE_FORMAT_S8_UINT_Z24_UNORM
-                                || pack_fmt == PIPE_FORMAT_X8Z24_UNORM
-                            {
-                                0xffff_ff00
-                            } else {
-                                0x00ff_ffff
-                            };
-                            let dst_mask = if clear_flags & PIPE_CLEAR_DEPTH != 0 {
-                                !dst_mask
-                            } else {
-                                dst_mask
-                            };
-                            // INFALLIBLE: the 4-byte zstencil fits a u32.
-                            let z32 = u32::try_from(zstencil).unwrap_or(0);
-                            (old & dst_mask) | (z32 & !dst_mask)
+                    // INFALLIBLE: a 4-byte block format packs into a u32.
+                    let z32 = u32::try_from(zstencil).unwrap_or(0);
+                    if need_rmw {
+                        let depth_mask = if pack_fmt == PIPE_FORMAT_S8_UINT_Z24_UNORM
+                            || pack_fmt == PIPE_FORMAT_X8Z24_UNORM
+                        {
+                            0xffff_ff00
                         } else {
-                            // INFALLIBLE: a 4-byte block format packs into u32.
-                            u32::try_from(zstencil).unwrap_or(0)
+                            0x00ff_ffff
                         };
-                        row[px_off..px_off + 4].copy_from_slice(&new_val.to_le_bytes());
+                        let dst_mask = if clear_flags & PIPE_CLEAR_DEPTH != 0 {
+                            !depth_mask
+                        } else {
+                            depth_mask
+                        };
+                        for px in row.chunks_exact_mut(4) {
+                            let old = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                            let new_val = (old & dst_mask) | (z32 & !dst_mask);
+                            px.copy_from_slice(&new_val.to_le_bytes());
+                        }
+                    } else {
+                        for px in row.chunks_exact_mut(4) {
+                            px.copy_from_slice(&z32.to_le_bytes());
+                        }
                     }
                 }
                 8 => {
-                    for x in 0..usize::try_from(width).unwrap_or(usize::MAX) {
-                        let px_off = x * 8;
-                        let old = u64::from_le_bytes([
-                            row[px_off],
-                            row[px_off + 1],
-                            row[px_off + 2],
-                            row[px_off + 3],
-                            row[px_off + 4],
-                            row[px_off + 5],
-                            row[px_off + 6],
-                            row[px_off + 7],
-                        ]);
-                        let new_val = if need_rmw {
-                            let src_mask = if clear_flags & PIPE_CLEAR_DEPTH != 0 {
-                                0x0000_0000_ffff_ffff
-                            } else {
-                                0x0000_00ff_0000_0000
-                            };
-                            (old & !src_mask) | (zstencil & src_mask)
+                    if need_rmw {
+                        let src_mask = if clear_flags & PIPE_CLEAR_DEPTH != 0 {
+                            0x0000_0000_ffff_ffff
                         } else {
-                            zstencil
+                            0x0000_00ff_0000_0000
                         };
-                        row[px_off..px_off + 8].copy_from_slice(&new_val.to_le_bytes());
+                        for px in row.chunks_exact_mut(8) {
+                            let old = u64::from_le_bytes([
+                                px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7],
+                            ]);
+                            let new_val = (old & !src_mask) | (zstencil & src_mask);
+                            px.copy_from_slice(&new_val.to_le_bytes());
+                        }
+                    } else {
+                        for px in row.chunks_exact_mut(8) {
+                            px.copy_from_slice(&zstencil.to_le_bytes());
+                        }
                     }
                 }
                 _ => {}
@@ -1676,7 +1667,7 @@ pub fn clear_zs_region_strided(
 )]
 pub fn clear_zs_region(
     map: &mut [u8],
-    res: &PipeResource,
+    res: &ResourceLayout,
     format: u32,
     level: u32,
     first_layer: u32,
@@ -2800,7 +2791,7 @@ mod tests {
         let mut map = [0u8; 4];
         clear_zs_region(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z32_FLOAT,
             0,
             0,
@@ -2834,7 +2825,7 @@ mod tests {
         let mut map = [0x44, 0x33, 0x22, 0x11]; // old = 0x11223344
         clear_zs_region_strided(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z24_UNORM_S8_UINT,
             0,
             0,
@@ -2871,7 +2862,7 @@ mod tests {
         let mut map = [0x11, 0x22, 0x33, 0x44]; // old = 0x44332211
         clear_zs_region_strided(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z24_UNORM_S8_UINT,
             0,
             0,
@@ -2907,7 +2898,7 @@ mod tests {
         let mut b = [0u8; 16];
         clear_zs_region(
             &mut a,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z16_UNORM,
             0,
             1,
@@ -2922,7 +2913,7 @@ mod tests {
         );
         clear_zs_region_strided(
             &mut b,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z16_UNORM,
             0,
             1,
@@ -2958,7 +2949,7 @@ mod tests {
         let mut map = [0xaa, 0xbb, 0xcc, 0xdd];
         clear_zs_region(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_R8G8B8A8_UNORM,
             0,
             0,
@@ -2992,7 +2983,7 @@ mod tests {
         let mut map = [0u8; 4];
         clear_zs_region(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_S8_UINT,
             0,
             0,
@@ -3027,7 +3018,7 @@ mod tests {
         let mut map = [0u8; 8];
         clear_zs_region(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
             0,
             0,
@@ -3061,7 +3052,7 @@ mod tests {
         let mut map = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         clear_zs_region(
             &mut map,
-            &res,
+            &res.layout(),
             PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
             0,
             0,
@@ -3075,5 +3066,107 @@ mod tests {
             1,
         );
         assert_eq!(map, [0x00, 0x00, 0x00, 0x3f, 0x55, 0x66, 0x77, 0x88]);
+    }
+
+    /// Rows that do not fit in the map are skipped.
+    #[test]
+    fn clear_zs_region_strided_skips_rows_outside_the_map() {
+        const WRAP: u64 = u64::MAX;
+        struct Case {
+            level: u32,
+            layers: (u32, u32),
+            at: (u32, u32),
+            size: (u32, u32),
+            layer_stride: u64,
+            filled: core::ops::Range<usize>,
+        }
+        let case = |level, layers, at, size, layer_stride, filled| Case {
+            level,
+            layers,
+            at,
+            size,
+            layer_stride,
+            filled,
+        };
+        let layout = PipeResource {
+            width0: 4,
+            height0: 4,
+            depth0: 1,
+            array_size: 1,
+            format: PIPE_FORMAT_Z16_UNORM,
+            target: 2, // TEXTURE_2D
+            last_level: 0,
+        }
+        .layout();
+        for (index, case) in [
+            case(0, (0, 0), (0, 0), (4, 4), 0, 0..24),
+            case(0, (0, 2), (0, 1), (1, 1), WRAP, 6..10),
+            case(0, (0, 0), (0, u32::MAX), (4, 2), 0, 0..8),
+            case(0, (0, 0), (u32::MAX, 0), (1, 1), 0, 0..0),
+            case(0, (0, 0), (0, 0), (u32::MAX, 1), 0, 0..0),
+            case(0, (1, 1), (0, 0), (1, 1), WRAP, 0..0),
+            case(0, (1, 1), (1, 0), (1, 1), WRAP, 1..3),
+            case(1, (1, 1), (0, 0), (1, 1), 0u64.wrapping_sub(32), 0..2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut expected = [0x5a; 31];
+            expected[case.filled].fill(0xff);
+            let mut map = [0x5a; 31];
+            clear_zs_region_strided(
+                &mut map,
+                &layout,
+                PIPE_FORMAT_Z16_UNORM,
+                case.level,
+                case.layers.0,
+                case.layers.1,
+                PIPE_CLEAR_DEPTH,
+                1.0,
+                0,
+                case.at.0,
+                case.at.1,
+                case.size.0,
+                case.size.1,
+                0,
+                case.layer_stride,
+            );
+            assert_eq!(map, expected, "case {index}");
+        }
+    }
+
+    /// The level and layer offsets come from the resource blocks, not from the
+    /// view format.
+    #[test]
+    fn clear_zs_region_places_the_level_by_the_resource_blocks() {
+        let layout = ResourceLayout {
+            width0: 16,
+            height0: 16,
+            depth0: 1,
+            array_size: 2,
+            target: 2, // TEXTURE_2D
+            block_width: 4,
+            block_height: 4,
+            block_size: 8,
+        };
+        let mut expected = [0x5a; 640];
+        expected[288] = 0xc3;
+        let mut map = [0x5a; 640];
+        clear_zs_region(
+            &mut map,
+            &layout,
+            PIPE_FORMAT_S8_UINT,
+            1,
+            1,
+            1,
+            PIPE_CLEAR_STENCIL,
+            0.0,
+            0xc3,
+            0,
+            0,
+            1,
+            1,
+        );
+        assert_eq!(map, expected);
     }
 }

@@ -102,6 +102,10 @@
 //! format, so no format table crosses the ABI. A layout check pins the struct
 //! against the Rust `ResourceLayout`.
 //!
+//! Unit 36b adds the depth-stencil region clear, mirroring the C
+//! `lg1xx_clear_zs_region_strided` (`lg1xx_surface.h`). The entry also takes the
+//! size of the map, and skips every row that does not fit in it.
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -124,7 +128,9 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 
-use lg1xx_hw::surface::{ResourceLayout, resource_level_layer_stride, resource_level_offset};
+use lg1xx_hw::surface::{
+    ResourceLayout, clear_zs_region_strided, resource_level_layer_stride, resource_level_offset,
+};
 use lg1xx_winsys::bo::{Bo, BoInfo, lg1xx_bo_reference};
 use lg1xx_winsys::cs::Cs;
 use lg1xx_winsys::ctx::Ctx;
@@ -1912,6 +1918,74 @@ pub unsafe extern "C" fn lg1xx_rs_resource_level_layer_stride(
     }
 }
 
+/// Clear a depth-stencil region of a linear mip level.
+///
+/// Mirrors the C `lg1xx_clear_zs_region_strided` (`lg1xx_surface.h:125`). A row
+/// that does not fit in the first `map_size` bytes of `map` is skipped. A NULL
+/// `map` or `layout`, or a `map_size` above `isize::MAX`, does nothing.
+///
+/// # Safety
+///
+/// Supply NULL or, when `map_size` is at most `isize::MAX`, a `map` valid for reads
+/// and writes of `map_size` initialized bytes, which no other CPU code accesses
+/// during the call. Supply NULL or an aligned `layout` valid for reading one
+/// [`ResourceLayout`]. The GPU may still access a mapped BO, because the driver
+/// does not wait for it, as with the C helper.
+#[expect(
+    clippy::similar_names,
+    reason = "the C lg1xx_clear_zs_region_strided parameters, named as in C, and the map size"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_clear_zs_region_strided(
+    map: *mut u8,
+    map_size: u64,
+    layout: *const ResourceLayout,
+    format: u32,
+    level: u32,
+    first_layer: u32,
+    last_layer: u32,
+    clear_flags: u32,
+    depth: f64,
+    stencil: u32,
+    dstx: u32,
+    dsty: u32,
+    width: u32,
+    height: u32,
+    stride_override: u32,
+    layer_stride_override: u64,
+) {
+    // SAFETY: The pointer is NULL or aligned and valid, and read only during this call.
+    let Some(layout) = (unsafe { layout.as_ref() }) else {
+        return;
+    };
+    let Ok(map_size) = isize::try_from(map_size) else {
+        return;
+    };
+    if map.is_null() {
+        return;
+    }
+    // SAFETY: map is non-NULL and holds map_size initialized bytes that no other CPU
+    // code accesses during this call, and map_size is at most isize::MAX.
+    let map = unsafe { std::slice::from_raw_parts_mut(map, map_size.unsigned_abs()) };
+    clear_zs_region_strided(
+        map,
+        layout,
+        format,
+        level,
+        first_layer,
+        last_layer,
+        clear_flags,
+        depth,
+        stencil,
+        dstx,
+        dsty,
+        width,
+        height,
+        stride_override,
+        layer_stride_override,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2230,6 +2304,98 @@ mod tests {
         // SAFETY: The entry accepts NULL.
         let stride = unsafe { lg1xx_rs_resource_level_layer_stride(ptr::null(), 0) };
         assert_eq!((offset, stride), (0, 0));
+    }
+
+    const ZS_LAYOUT: ResourceLayout = ResourceLayout {
+        width0: 16,
+        height0: 16,
+        depth0: 1,
+        array_size: 3,
+        target: 2,
+        block_width: 1,
+        block_height: 1,
+        block_size: 4,
+    };
+
+    fn zs_pattern() -> Vec<u8> {
+        (0..4096u32)
+            .map(|index| (index * 37 + 11).to_le_bytes()[0])
+            .collect()
+    }
+
+    #[test]
+    fn the_capi_clear_passes_every_argument() {
+        let format = lg1xx_hw::surface::PIPE_FORMAT_Z24_UNORM_S8_UINT;
+        let pattern = zs_pattern();
+        for clear_flags in [1, 2] {
+            let mut expected = pattern.clone();
+            clear_zs_region_strided(
+                &mut expected,
+                &ZS_LAYOUT,
+                format,
+                1,
+                0,
+                2,
+                clear_flags,
+                0.25,
+                0xc3,
+                3,
+                6,
+                4,
+                5,
+                40,
+                260,
+            );
+            assert_ne!(expected, pattern);
+            let mut map = pattern.clone();
+            // SAFETY: The vector holds 4096 initialized bytes and the layout is valid.
+            unsafe {
+                lg1xx_rs_clear_zs_region_strided(
+                    map.as_mut_ptr(),
+                    4096,
+                    &ZS_LAYOUT,
+                    format,
+                    1,
+                    0,
+                    2,
+                    clear_flags,
+                    0.25,
+                    0xc3,
+                    3,
+                    6,
+                    4,
+                    5,
+                    40,
+                    260,
+                );
+            }
+            assert_eq!(map, expected, "clear flags {clear_flags}");
+        }
+    }
+
+    #[test]
+    fn the_capi_clear_ignores_null_and_oversized_maps() {
+        let format = lg1xx_hw::surface::PIPE_FORMAT_Z24_UNORM_S8_UINT;
+        let pattern = zs_pattern();
+        let mut map = pattern.clone();
+        let too_large = isize::MAX.unsigned_abs() + 1;
+        for (map, map_size, layout) in [
+            (ptr::null_mut(), 4096, ptr::from_ref(&ZS_LAYOUT)),
+            (map.as_mut_ptr(), 4096, ptr::null()),
+            (
+                map.as_mut_ptr(),
+                u64::try_from(too_large).unwrap(),
+                ptr::from_ref(&ZS_LAYOUT),
+            ),
+        ] {
+            // SAFETY: The entry accepts NULL and rejects the oversized map before use.
+            unsafe {
+                lg1xx_rs_clear_zs_region_strided(
+                    map, map_size, layout, format, 0, 0, 0, 3, 0.25, 0xc3, 0, 0, 16, 16, 0, 0,
+                );
+            }
+        }
+        assert_eq!(map, pattern);
     }
 
     /// The `lg1xx_rs_device_info` header struct matches the Rust [`DeviceInfo`]

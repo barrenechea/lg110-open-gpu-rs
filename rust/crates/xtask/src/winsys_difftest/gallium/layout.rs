@@ -7,29 +7,40 @@ use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, mesa,
 use crate::parity::MESA_BUILD;
 use crate::{Paths, capture_stdout};
 
-pub(super) const WRAP_FLAG: &str =
-    "-Wl,--wrap=lg1xx_surface_level_offset,--wrap=lg1xx_surface_level_layer_stride";
+pub(super) const WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_surface_level_offset,--wrap=lg1xx_surface_level_layer_stride,\
+     --wrap=lg1xx_surface_clear_zs_region_strided";
 const LAYOUT_C_SYMBOL: &str = "lg1xx_surface_c_side";
-const RUST_CALLS: [&str; 2] = [
+const RUST_CALLS: [&str; 3] = [
+    "lg1xx_rs_clear_zs_region_strided",
     "lg1xx_rs_resource_level_layer_stride",
     "lg1xx_rs_resource_level_offset",
 ];
 
 struct Run {
     mode: &'static str,
-    option: Option<&'static str>,
+    env: &'static [(&'static str, &'static str)],
     calls: &'static [&'static str],
 }
 
-const RUNS: [Run; 5] = [
+impl Run {
+    fn label(&self) -> String {
+        if self.env.is_empty() {
+            return "default".into();
+        }
+        let names: Vec<&str> = self.env.iter().map(|(name, _)| *name).collect();
+        names.join(" ")
+    }
+}
+
+const RUNS: [Run; 10] = [
     Run {
         mode: "layout-texture",
-        option: None,
+        env: &[],
         calls: &["layout_offset_1 0x4000", "layout_offset_1 0x4000"],
     },
     Run {
         mode: "layout-texture",
-        option: Some("LG1XX_CLOSED_SRD"),
+        env: &[("LG1XX_CLOSED_SRD", "1")],
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
@@ -38,22 +49,104 @@ const RUNS: [Run; 5] = [
     },
     Run {
         mode: "layout-texture",
-        option: Some("LG1XX_DRAW1_TEX"),
+        env: &[("LG1XX_DRAW1_TEX", "1")],
         calls: &["layout_offset_1 0x4000", "layout_offset_1 0x4000"],
     },
     Run {
-        mode: "layout-depth",
-        option: Some("LG1XX_DEPTH_CLEAR_TILED"),
+        mode: "layout-clear-level",
+        env: &[],
+        calls: &[
+            "layout_clear_size 0x8000",
+            "layout_clear_level 0x1",
+            "layout_clear_layers 0x100000001",
+            "layout_clear_stride 0x0",
+            "layout_clear_layer_stride 0x0",
+            "layout_clear_word 0x3fffff1b",
+            "layout_clear_hash 0x4834ea148a433985",
+        ],
+    },
+    Run {
+        mode: "layout-clear-padded",
+        env: &[("LG1XX_PAD_256", "1")],
+        calls: &[
+            "layout_clear_size 0x8000",
+            "layout_clear_level 0x0",
+            "layout_clear_layers 0x1",
+            "layout_clear_stride 0x100",
+            "layout_clear_layer_stride 0x4000",
+            "layout_clear_word 0x3fffff00",
+            "layout_clear_hash 0x3e1e0287c60c42a5",
+        ],
+    },
+    Run {
+        mode: "layout-clear-tiled",
+        env: &[("LG1XX_DEPTH_CLEAR_TILED", "1")],
         calls: &[
             "layout_offset_0 0x0",
             "layout_offset_0 0x0",
-            "layout_stride_0 0x4000",
-            "layout_stride_0 0x4000",
+            "layout_stride_0 0x3000",
+            "layout_stride_0 0x3000",
+            "layout_clear_size 0x4000",
+            "layout_clear_level 0x0",
+            "layout_clear_layers 0x0",
+            "layout_clear_stride 0x100",
+            "layout_clear_layer_stride 0x0",
+            "layout_clear_word 0x3fffffc3",
+            "layout_clear_hash 0xef421c58dd578325",
+        ],
+    },
+    Run {
+        mode: "layout-clear-tiled-merge",
+        env: &[("LG1XX_DEPTH_CLEAR_TILED", "1"), ("MALLOC_PERTURB_", "165")],
+        calls: &[
+            "layout_offset_0 0x0",
+            "layout_offset_0 0x0",
+            "layout_stride_0 0x3000",
+            "layout_stride_0 0x3000",
+            "layout_clear_size 0x4000",
+            "layout_clear_level 0x0",
+            "layout_clear_layers 0x0",
+            "layout_clear_stride 0x100",
+            "layout_clear_layer_stride 0x0",
+            "layout_clear_word 0x3fffff00",
+            "layout_clear_hash 0x69b9dc8cfdbda325",
+        ],
+    },
+    Run {
+        mode: "layout-clear-tiled-view",
+        env: &[("LG1XX_DEPTH_CLEAR_TILED", "1")],
+        calls: &[
+            "layout_offset_0 0x0",
+            "layout_offset_0 0x0",
+            "layout_stride_0 0x3000",
+            "layout_stride_0 0x3000",
+            "layout_clear_size 0x3000",
+            "layout_clear_level 0x0",
+            "layout_clear_layers 0x0",
+            "layout_clear_stride 0xc0",
+            "layout_clear_layer_stride 0x0",
+            "layout_clear_word 0x3fffff00",
+            "layout_clear_hash 0xe46c960454bda325",
+        ],
+    },
+    Run {
+        mode: "layout-clear-narrow",
+        env: &[("LG1XX_DEPTH_CLEAR_TILED", "1")],
+        calls: &[
+            "layout_offset_0 0x0",
+            "layout_stride_0 0x3000",
+            "layout_clear_size 0x8000",
+            "layout_clear_level 0x0",
+            "layout_clear_layers 0x0",
+            "layout_clear_stride 0x0",
+            "layout_clear_layer_stride 0x0",
+            "layout_clear_word 0x3fffffc3",
+            "layout_clear_hash 0x4c6fe72894978325",
         ],
     },
     Run {
         mode: "layout-mipmap",
-        option: None,
+        env: &[],
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_0 0x0",
@@ -65,7 +158,7 @@ const RUNS: [Run; 5] = [
     },
 ];
 
-/// Compiles the route driver and the C definitions of the two shim functions.
+/// Compiles the route driver and the C definitions of the three shim functions.
 pub(super) fn compile_objects(
     paths: &Paths,
     flags: &[String],
@@ -86,14 +179,19 @@ pub(super) fn compile_objects(
 }
 
 /// Compares the calls of each helper in call order. C leaves the order between the
-/// two helpers open in the depth clear.
+/// offset and stride helpers open in the depth clear.
 fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
     let mut calls: Vec<&str> = record
         .lines()
         .filter_map(|line| line.strip_prefix("obs "))
         .filter(|call| call.starts_with("layout_"))
         .collect();
-    calls.sort_by_key(|call| call.starts_with("layout_stride_"));
+    calls.sort_by_key(|call| {
+        (
+            call.starts_with("layout_clear_"),
+            call.starts_with("layout_stride_"),
+        )
+    });
     if calls != expected {
         return Err(format!("expected calls {expected:?}, got {calls:?}"));
     }
@@ -104,16 +202,14 @@ fn check_run(paths: &Paths, work: &Path, binary: &Path, run: &Run) -> Result<(),
     let (mut command, record) = record_command(paths, TARGET, work, binary, run.mode)?;
     command
         .env("LG1XX_NO_SUBMIT", "1")
-        .env("LG1XX_IB_DUMP_FILE", "/dev/null");
-    if let Some(option) = run.option {
-        command.env(option, "1");
-    }
+        .env("LG1XX_IB_DUMP_FILE", "/dev/null")
+        .envs(run.env.iter().copied());
     capture_stdout(command)?;
     let text = fs::read_to_string(&record).map_err(|e| format!("{}: {e}", record.display()))?;
     Ok(check_calls(&text, run.calls)?)
 }
 
-/// Fails unless Mesa's shim object calls both Rust helpers.
+/// Fails unless Mesa's shim object calls the three Rust helpers.
 fn check_shim(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let object = paths
         .repo
@@ -145,7 +241,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
                     "{} {} {}: {err}",
                     binary.display(),
                     run.mode,
-                    run.option.unwrap_or("default")
+                    run.label()
                 ));
             }
         }
@@ -154,7 +250,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout and depth clear calls match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())
@@ -166,16 +262,18 @@ mod tests {
 
     #[test]
     fn check_calls_keeps_the_order_within_a_helper() {
-        let record = "ioctl CREATE x\nobs layout_stride_0 0x2\nobs layout_offset_1 0x4\n\
+        let record = "ioctl CREATE x\nobs layout_clear_size 0x8\nobs layout_stride_0 0x2\n\
+                      obs layout_offset_1 0x4\n\
                       obs other 0x9\nobs layout_offset_0 0x0\n";
         let calls = [
             "layout_offset_1 0x4",
             "layout_offset_0 0x0",
             "layout_stride_0 0x2",
+            "layout_clear_size 0x8",
         ];
         check_calls(record, &calls).unwrap();
-        assert!(check_calls(record, &[calls[1], calls[0], calls[2]]).is_err());
-        assert!(check_calls(record, &calls[..2]).is_err());
+        assert!(check_calls(record, &[calls[1], calls[0], calls[2], calls[3]]).is_err());
+        assert!(check_calls(record, &calls[..3]).is_err());
         assert!(check_calls("", &calls).is_err());
     }
 }

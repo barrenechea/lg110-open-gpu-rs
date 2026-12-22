@@ -100,6 +100,10 @@
  * lg1xx_rs_resource_layout with the block values of the format, and a layout
  * check pins the struct against the Rust ResourceLayout.
  *
+ * Unit 36b adds the depth-stencil region clear, mirroring the C
+ * lg1xx_clear_zs_region_strided (lg1xx_surface.h). It also takes the size of the
+ * map, and skips every row that does not fit in it.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -673,6 +677,21 @@ lg1xx_rs_resource_level_offset(const struct lg1xx_rs_resource_layout *layout,
 uint64_t
 lg1xx_rs_resource_level_layer_stride(const struct lg1xx_rs_resource_layout *layout,
                                      uint32_t level);
+
+/* Clear a depth-stencil region, mirroring the C lg1xx_clear_zs_region_strided
+ * (lg1xx_surface.h:125). map holds map_size initialized bytes that no other CPU
+ * code accesses during the call. A row that does not fit in them is skipped. A
+ * NULL map or layout, or a map_size above INT64_MAX, does nothing. */
+void
+lg1xx_rs_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
+                                 const struct lg1xx_rs_resource_layout *layout,
+                                 uint32_t format, uint32_t level,
+                                 uint32_t first_layer, uint32_t last_layer,
+                                 uint32_t clear_flags, double depth, uint32_t stencil,
+                                 uint32_t dstx, uint32_t dsty,
+                                 uint32_t width, uint32_t height,
+                                 uint32_t stride_override,
+                                 uint64_t layer_stride_override);
 
 #ifdef __cplusplus
 }

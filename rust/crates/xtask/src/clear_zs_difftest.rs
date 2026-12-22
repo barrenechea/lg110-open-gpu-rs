@@ -11,7 +11,11 @@
 //! `lg1xx_clear_zs_region_strided` and prints the whole buffer. A case without
 //! stride overrides then runs again through the thin `lg1xx_clear_zs_region`,
 //! on a freshly filled buffer. The Rust side makes the same calls in the same
-//! order and compares each whole buffer in-process. The pattern repeats only
+//! order and compares each whole buffer in-process. The C `main` itself also runs
+//! every case through the driver's `surface_shim_rs.c`, linked with the
+//! `lg1xx-capi` archive of the Mesa build, and compares the whole buffer with the
+//! strided C result. Its last case clears past the end of a 31-byte map: C writes
+//! the last row, the shim skips it. The pattern repeats only
 //! every 256 bytes and no level 1 offset is a multiple of that, so stray writes
 //! and merges from the wrong level show. The 24-bit formats and `Z32_FLOAT`
 //! take the clear's own arms, so their `pack_z` arms are not reached.
@@ -256,6 +260,7 @@ struct lg1xx_case {
 
 const MAIN: &str = r#"
 static unsigned char lg1xx_map[MAP_BYTES];
+static unsigned char c_map[MAP_BYTES];
 
 static void
 fill_map(void)
@@ -279,10 +284,52 @@ print_map(unsigned c)
     printf("\n");
 }
 
+static void
+check_shim(unsigned c)
+{
+    unsigned j;
+
+    for (j = 0; j < MAP_BYTES; j++) {
+        if (lg1xx_map[j] != c_map[j]) {
+            fprintf(stderr, "shim case %u: map byte %u C %u, Rust %u\n", c, j,
+                    (unsigned)c_map[j], (unsigned)lg1xx_map[j]);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
+static void
+check_overrun(unsigned c)
+{
+    const struct pipe_resource res = {
+        .width0 = 4,
+        .height0 = 4,
+        .depth0 = 1,
+        .target = PIPE_TEXTURE_2D,
+        .format = PIPE_FORMAT_Z16_UNORM,
+    };
+
+    fill_map();
+    lg1xx_clear_zs_region_strided(lg1xx_map, &res, res.format, 0, 0, 0, PIPE_CLEAR_DEPTH, 1.0,
+                                  0, 0, 0, 4, 4, 0, 0);
+    memcpy(c_map, lg1xx_map, MAP_BYTES);
+    fill_map();
+    if (c_map[31] == lg1xx_map[31]) {
+        fprintf(stderr, "shim case %u: C left byte 31 alone\n", c);
+        exit(EXIT_FAILURE);
+    }
+    memcpy(c_map + 24, lg1xx_map + 24, MAP_BYTES - 24);
+    lg1xx_surface_clear_zs_region_strided(lg1xx_map, 31, &res, res.format, 0, 0, 0,
+                                          PIPE_CLEAR_DEPTH, 1.0, 0, 0, 0, 4, 4, 0, 0);
+    check_shim(c);
+    printf(" overrun\n");
+}
+
 int
 main(void)
 {
     unsigned c;
+    unsigned shims = 0;
 
     for (c = 0; c < sizeof(lg1xx_cases) / sizeof(lg1xx_cases[0]); c++) {
         const struct lg1xx_case *kase = &lg1xx_cases[c];
@@ -305,6 +352,18 @@ main(void)
                                       kase->layer_stride_override);
         print_map(c);
 
+        memcpy(c_map, lg1xx_map, MAP_BYTES);
+        fill_map();
+        lg1xx_surface_clear_zs_region_strided(lg1xx_map, MAP_BYTES, &res, kase->format,
+                                              kase->level, kase->first_layer,
+                                              kase->last_layer, kase->clear_flags,
+                                              kase->depth, kase->stencil, kase->dstx,
+                                              kase->dsty, kase->width, kase->height,
+                                              kase->stride_override,
+                                              kase->layer_stride_override);
+        check_shim(c);
+        shims++;
+
         if (!kase->stride_override && !kase->layer_stride_override) {
             fill_map();
             lg1xx_clear_zs_region(lg1xx_map, &res, kase->format, kase->level,
@@ -315,13 +374,15 @@ main(void)
             print_map(c);
         }
     }
+    printf("shim %u", shims);
+    check_overrun(c);
     return fflush(stdout) == EOF || ferror(stdout);
 }
 "#;
 
 fn generate_main() -> Result<String, std::fmt::Error> {
     let mut source = String::from(
-        "#include <stdio.h>\n#include <string.h>\n\n#include \"pipe/p_state.h\"\n#include \"lg1xx_surface.h\"\n",
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n#include \"pipe/p_state.h\"\n#include \"lg1xx_surface.h\"\n",
     );
     for (name, value) in ZS_FORMATS {
         writeln!(source, "_Static_assert({name} == {value}u, \"{name}\");")?;
@@ -428,7 +489,8 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             format: case.res_format,
             target: TARGET_2D,
             last_level: 0,
-        };
+        }
+        .layout();
         let mut map = (0..MAP_BYTES).map(pattern).collect::<Vec<u8>>();
         surface::clear_zs_region_strided(
             &mut map,
@@ -492,11 +554,18 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             wrapper_runs += 1;
         }
     }
+    let start = next_line(bytes, &mut pos).map_err(|err| format!("shim line: {err}"))?;
+    let shim_line = std::str::from_utf8(&bytes[start..pos])?;
+    let expected = format!("shim {} overrun\n", cases.len());
+    if shim_line != expected {
+        return Err(format!("expected {expected:?}, got {shim_line:?}").into());
+    }
     if pos != bytes.len() {
         return Err(format!("{} trailing C bytes", bytes.len() - pos).into());
     }
     eprintln!(
-        "clear-zs-difftest: {} strided and {wrapper_runs} wrapper runs match on loongarch64 under QEMU",
+        "clear-zs-difftest: {} strided, {wrapper_runs} wrapper and {} shim runs and the overrun case match on loongarch64 under QEMU",
+        cases.len(),
         cases.len()
     );
     Ok(())
@@ -522,10 +591,13 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<Vec<u8
         &src.join("src"),
         &build.join("src"),
         &build.join("include"),
+        &paths.workspace.join(winsys_difftest::CAPI_INCLUDE_DIR),
     ] {
         cc.arg("-I").arg(include);
     }
     cc.arg(main)
+        .arg(driver.join(format!("{}.c", winsys_difftest::SURFACE_SHIM)))
+        .arg(winsys_difftest::archive(paths)?)
         .arg("-o")
         .arg(&bin)
         .arg("-L")
@@ -533,8 +605,7 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<Vec<u8
         .arg("-L")
         .arg(build.join("src/c11/impl"))
         .arg("-lmesa_util")
-        .arg("-lmesa_util_c11")
-        .arg("-lm");
+        .args(["-lmesa_util_c11", "-lm", "-lpthread", "-ldl"]);
     capture_stdout(cc)?;
     capture_stdout(paths.qemu_command(&bin))
 }

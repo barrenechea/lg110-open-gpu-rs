@@ -6,7 +6,7 @@
  * P1 表面/纹理 CPU 路径的纯 helper（header-only，可被 lg1xx_context.c 与
  * tools/isa/p1 单测共享）。只依赖 pipe 头 + util/format + util/u_math +
  * util/u_pack_color（全部 header 或 libmesa_util.a），不依赖 winsys/arena/
- * state，因此可 standalone 单测。例外：文件末尾两个原型由 surface_shim_rs.c 定义。
+ * state，因此可 standalone 单测。例外：文件末尾三个原型由 surface_shim_rs.c 定义。
  *
  * 覆盖三类 P1 缺口：
  *   - lg1xx_resource_level_offset / _layer_stride：linear mip 布局的字节偏移
@@ -299,5 +299,15 @@ lg1xx_clear_zs_region(uint8_t *map, const struct pipe_resource *res, /* T-PAD-25
 /* 定义在 surface_shim_rs.c，经 lg1xx-capi 调用 Rust 实现。 */
 uint64_t lg1xx_surface_level_offset(const struct pipe_resource *res, unsigned level);
 uint64_t lg1xx_surface_level_layer_stride(const struct pipe_resource *res, unsigned level);
+void
+lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
+                                      const struct pipe_resource *res,
+                                      enum pipe_format format, unsigned level,
+                                      unsigned first_layer, unsigned last_layer,
+                                      unsigned clear_flags, double depth, unsigned stencil,
+                                      unsigned dstx, unsigned dsty,
+                                      unsigned width, unsigned height,
+                                      unsigned stride_override,
+                                      uint64_t layer_stride_override);
 
 #endif /* LG1XX_SURFACE_H */
