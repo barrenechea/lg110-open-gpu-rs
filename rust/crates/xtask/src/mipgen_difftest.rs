@@ -121,7 +121,7 @@ const GEOMETRIES: &[Geometry] = &[
     },
 ];
 
-/// The 17 color formats the driver's mip path uses, each named by its C enum
+/// The 17 mirrored color formats, each named by its C enum
 /// symbol. The values mirror the C `pipe_format` enum, the Rust mirror at
 /// `surface.rs:75-102`. The nine depth/stencil formats are left out because the
 /// driver skips them and the util unpack is undefined for them.

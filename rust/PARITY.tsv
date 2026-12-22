@@ -100,3 +100,4 @@ tex-level-offset	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1x
 tex-level-layer-stride	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_surface.h:62	rust/crates/lg1xx-hw/src/surface.rs:1338	parity-green	surface-difftest		resource_level_layer_stride
 tex-mip-generate	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_surface.h:76	rust/crates/lg1xx-hw/src/surface.rs:1354	parity-green	mipgen-difftest		mip_generate_layer
 tex-clear-zs	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_surface.h:125	rust/crates/lg1xx-hw/src/surface.rs:1425	parity-green	clear-zs-difftest		clear_zs_region_strided
+tex-clear-zs-region	Texture	src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx/lg1xx_surface.h:285	rust/crates/lg1xx-hw/src/surface.rs:1630	parity-green	clear-zs-difftest		clear_zs_region

@@ -5,9 +5,9 @@
 //! `lg1xx_mip_generate_layer`, `lg1xx_clear_zs_region_strided` and
 //! `lg1xx_clear_zs_region`. C: `lg1xx_surface.h:34`, `:62`, `:76`, `:125` and
 //! `:285`. They are the CPU path behind resource mip layout, the 2x2 box mipmap
-//! downscale and the depth/stencil region clear, called from `lg1xx_context.c`
-//! in the depth clear (`:5178`, `:5191`, `:5221`), the mip generate (`:5568`,
-//! `:5579`) and the texture bind path (`:2593`).
+//! downscale and the depth/stencil region clear. In `lg1xx_context.c` the first
+//! four serve `lg1xx_clear_depth_stencil`, `lg1xx_generate_mipmap` and the
+//! functions that build the texture descriptors.
 //!
 //! # Mirror design
 //!
@@ -31,8 +31,8 @@
 //!   `block.bits`, `colorspace`, `swizzle[0..3]` and the per-channel `type`,
 //!   `size` and `shift`. C: `util/format/u_format.h:154` `struct
 //!   util_format_description`. The C bitfields `type:5`, `size:9` and `shift:16`
-//!   are carried as plain fields. The driver's channels are whole bytes so no
-//!   bit packing is needed. The C `normalized` and `pure_integer` channel flags
+//!   are carried as plain fields. The mirrored channels are whole bytes, so there
+//!   is no bit packing. The C `normalized` and `pure_integer` channel flags
 //!   are not read by any helper and are omitted, as are the description's
 //!   `layout`, `nr_channels`, `is_array`, `block.depth` and the function pointers
 //!   of `util_format_pack_description` and `util_format_unpack_description`.
@@ -41,17 +41,17 @@
 //!
 //! The C `util_format_description` indexes a 480-entry table for every valid
 //! format. C: `util/format/u_format_table.c:54129`. This mirror covers the
-//! formats the driver can actually produce, which is the union of the texture
-//! format spec table (C: `lg1xx_texture.c:43`, 20 formats) and the depth/stencil
-//! clear whitelist (C: `lg1xx_surface.h:140`, 9 formats), 26 distinct formats.
+//! union of the texture format spec table (C: `lg1xx_texture.c:43`, 20 formats)
+//! and the depth/stencil clear whitelist (C: `lg1xx_surface.h:140`, 9 formats),
+//! 26 distinct formats. The C driver accepts more: `lg1xx_is_format_supported`
+//! (C: `lg1xx_screen.c:332`) allows a sampler view of any format.
 //! A format outside this set is approximated with the C's NULL-description
 //! defaults (block size 1, block 1x1). The C util family applies those defaults
 //! only when its description is NULL (C: `util/format/u_format.h:901`
 //! `util_format_get_blocksizebits`), but the C `util_format_description` returns
-//! a real description for every in-range format, so its `if (!desc)` arms are
-//! unreachable for the driver. The driver never produces a format outside the
-//! set, so the subset is faithful for every reachable case. The general
-//! 480-format table is out of scope and recorded in `RUST_PORT.md`.
+//! a real description for every in-range format, so the two can differ there and
+//! a caller must not pass a format outside this set. The general 480-format
+//! table is out of scope.
 //!
 //! The mip downscale reaches `util_format_read_4ub` and `util_format_write_4ub`
 //! for every non-compressed, non-depth/stencil format (C: `lg1xx_context.c:5546`
@@ -69,7 +69,7 @@ use core::cmp::Ordering;
 
 /// A `pipe_format` value. C: the generated `util/format/u_format_gen.h:40`
 /// `enum pipe_format`, implicit from `PIPE_FORMAT_NONE = 0`. The values below
-/// are the driver's format set.
+/// are the mirrored format set.
 ///
 /// The texture format spec table. C: `lg1xx_texture.c:43`.
 pub const PIPE_FORMAT_R32_FLOAT: u32 = 21;
@@ -168,7 +168,7 @@ pub(crate) enum ChannelType {
 }
 
 /// A `util_format_colorspace` value. C: `util/format/u_format.h:126`
-/// `enum util_format_colorspace`. Only the sRGB and ZS colorspaces the driver's
+/// `enum util_format_colorspace`. Only the sRGB and ZS colorspaces the mirrored
 /// format set uses are represented. The RGB default covers the rest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Colorspace {
@@ -209,7 +209,7 @@ const fn ch(ty: ChannelType, size: u32, shift: u32) -> Channel {
 /// has fewer than four channels.
 const CH_VOID: Channel = ch(ChannelType::Void, 0, 0);
 
-/// Mirror of the `util_format_descriptions[]` entries for the driver's format
+/// Mirror of the `util_format_descriptions[]` entries for the mirrored format
 /// set. C: `util/format/u_format_table.c`. The little-endian swizzle and channel
 /// values are the `#else` arm of each entry's `#if UTIL_ARCH_BIG_ENDIAN`, and
 /// the host is little-endian. Each entry cites its format constant.
@@ -520,7 +520,7 @@ static DESC_Z32_FLOAT_S8X24_UINT: FormatDesc = FormatDesc {
 /// The mirror of `util_format_description`. C: `util/format/u_format_table.c:54129`
 /// `util_format_description`, which asserts the format is in range and returns
 /// `&util_format_descriptions[format]`. This returns the mirrored description
-/// for the driver's format set and `None` otherwise, the C no-description case
+/// for the mirrored format set and `None` otherwise, the C no-description case
 /// the util family guards with `if (!desc)`.
 #[must_use]
 pub(crate) fn description(format: u32) -> Option<&'static FormatDesc> {
@@ -930,7 +930,7 @@ const fn uint_n_max(n: u32) -> u64 {
 #[expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,
-    reason = "the C casts u_uintN_max to unsigned and divides; for the driver's channel widths the u64 ratio fits a u32"
+    reason = "the C casts u_uintN_max to unsigned and divides; for the mirrored channel widths the u64 ratio fits a u32"
 )]
 const fn extend_normalized_int(x: u32, src_bits: u32, dst_bits: u32) -> u32 {
     let scale = (uint_n_max(dst_bits) / uint_n_max(src_bits)) as u32;
@@ -951,8 +951,8 @@ pub(crate) fn unorm_to_unorm(x: u32, src_bits: u32, dst_bits: u32) -> u32 {
             let max_dst = uint_n_max(dst_bits);
             let max_src = uint_n_max(src_bits);
             let result = (u64::from(x) * max_dst + src_half) / max_src;
-            // INFALLIBLE: the driver only narrows 8-bit channels, so the rescale
-            // of an in-range unsigned fits a u32.
+            // INFALLIBLE: the rescale of an in-range unsigned is at most `max_dst`,
+            // which fits a u32.
             u32::try_from(result).unwrap_or(u32::MAX)
         }
         Ordering::Equal => x,
@@ -977,7 +977,7 @@ pub(crate) fn snorm_to_unorm(x: i32, src_bits: u32, dst_bits: u32) -> u32 {
 pub(crate) fn unorm_to_snorm(x: u32, src_bits: u32, dst_bits: u32) -> i32 {
     let r = unorm_to_unorm(x, src_bits, dst_bits - 1);
     // INFALLIBLE: the rescale of an in-range unsigned fits an i32 for the
-    // driver's channel widths.
+    // mirrored channel widths.
     i32::try_from(r).unwrap_or(i32::MAX)
 }
 
@@ -1037,7 +1037,7 @@ pub(crate) fn linear_to_srgb_8unorm(x: u8) -> u8 {
 // generic unpack and pack over the format description
 // --------------------------------------------------------------------------
 
-/// Read one channel of a pixel as the raw integer bits. The driver's channels
+/// Read one channel of a pixel as the raw integer bits. The mirrored channels
 /// are whole bytes at byte-aligned shifts, so the read is a byte slice
 /// assembled little-endian, matching the C `memcpy` of the pixel and the
 /// per-byte extraction of the emitted functions.
@@ -1213,8 +1213,8 @@ fn pack_rgba_8unorm(
 /// C: `util/format/u_format.c:504` `util_format_read_4ub`. It asserts the
 /// coordinates are block aligned, computes the source row offset
 /// `y * src_stride + x * (block.bits / 8)` and calls
-/// `util_format_unpack_rgba_8unorm_rect`. The driver's mip path passes one
-/// texel (`w = h = 1`) of a 1x1 block format, so the alignment holds.
+/// `util_format_unpack_rgba_8unorm_rect`. The mip path passes one texel
+/// (`w = h = 1`) and every mirrored format has a 1x1 block, so the alignment holds.
 #[expect(
     clippy::too_many_arguments,
     reason = "the C util_format_read_4ub signature has these nine parameters"
@@ -1233,8 +1233,8 @@ pub(crate) fn read_4ub(
     let Some(desc) = description(format) else {
         return;
     };
-    // INFALLIBLE: the mip path passes block-aligned coordinates of 1x1 block
-    // formats, so both modulos are zero as the C assert requires.
+    // INFALLIBLE: every mirrored format has a 1x1 block, so both modulos are zero
+    // as the C assert requires.
     debug_assert_eq!(x % get_blockwidth(format), 0);
     debug_assert_eq!(y % get_blockheight(format), 0);
     let bits_per_texel = usize::try_from(desc.block_bits / 8).unwrap_or(usize::MAX);
@@ -1285,8 +1285,8 @@ pub(crate) fn write_4ub(
     let Some(desc) = description(format) else {
         return;
     };
-    // INFALLIBLE: the mip path passes block-aligned coordinates of 1x1 block
-    // formats, so both modulos are zero as the C assert requires.
+    // INFALLIBLE: every mirrored format has a 1x1 block, so both modulos are zero
+    // as the C assert requires.
     debug_assert_eq!(x % get_blockwidth(format), 0);
     debug_assert_eq!(y % get_blockheight(format), 0);
     let bits_per_texel = usize::try_from(desc.block_bits / 8).unwrap_or(usize::MAX);
@@ -2749,55 +2749,56 @@ mod tests {
     }
 
     /// `clear_zs_region` is the zero-override wrapper over the strided version, the
-    /// compact derivation. Negative control: a non-zero override in the wrapper
-    /// fails the equality.
+    /// compact derivation. Negative control: a row or layer override other than the
+    /// tight stride in the wrapper fails the test.
     #[test]
     fn clear_zs_region_wrapper_matches_strided() {
         let res = PipeResource {
             width0: 2,
-            height0: 1,
+            height0: 2,
             depth0: 1,
-            array_size: 1,
+            array_size: 2,
             format: PIPE_FORMAT_Z16_UNORM,
             target: 2,
             last_level: 0,
         };
-        let mut a = [0u8; 4];
-        let mut b = [0u8; 4];
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
         clear_zs_region(
             &mut a,
             &res,
             PIPE_FORMAT_Z16_UNORM,
             0,
-            0,
-            0,
+            1,
+            1,
             PIPE_CLEAR_DEPTH,
             1.0,
             0,
             0,
             0,
             2,
-            1,
+            2,
         );
         clear_zs_region_strided(
             &mut b,
             &res,
             PIPE_FORMAT_Z16_UNORM,
             0,
-            0,
-            0,
+            1,
+            1,
             PIPE_CLEAR_DEPTH,
             1.0,
             0,
             0,
             0,
             2,
-            1,
+            2,
             0,
             0,
         );
         assert_eq!(a, b);
-        assert_eq!(a, [0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(a[..8], [0u8; 8]);
+        assert_eq!(a[8..], [0xffu8; 8]);
     }
 
     /// `clear_zs_region` skips a format outside the depth/stencil whitelist, so the

@@ -1,31 +1,33 @@
 //! The depth-stencil clear differential harness: the Rust `lg1xx-hw` surface
-//! helper `clear_zs_region_strided` against the C `lg1xx_surface.h`
-//! `lg1xx_clear_zs_region_strided`, byte for byte, on `LoongArch` under QEMU.
+//! helpers `clear_zs_region_strided` and `clear_zs_region` against the C
+//! `lg1xx_surface.h` `lg1xx_clear_zs_region_strided` and
+//! `lg1xx_clear_zs_region`, byte for byte, on `LoongArch` under QEMU.
 //!
 //! `lg1xx-hw` is `no_std` with `forbid(unsafe_code)` and sits in the mesa
 //! profile, which forbids build scripts, so the C header cannot be linked into
 //! it. This harness lives in `xtask`, `forbid(unsafe_code)` too, so there is no
 //! FFI: it generates a small C `main` that walks a case table, fills the
 //! depth-stencil buffer with a byte pattern, calls the C
-//! `lg1xx_clear_zs_region_strided` and prints the whole buffer. The Rust side
-//! fills the same buffer, calls the Rust `clear_zs_region_strided` and compares
-//! the whole buffer in-process. The pattern repeats only every 256 bytes and no
-//! level 1 offset is a multiple of that, so stray writes and merges from the
-//! wrong level show. The 24-bit formats and `Z32_FLOAT` take the clear's own
-//! arms, so their `pack_z` arms are not reached.
+//! `lg1xx_clear_zs_region_strided` and prints the whole buffer. A case without
+//! stride overrides then runs again through the thin `lg1xx_clear_zs_region`,
+//! on a freshly filled buffer. The Rust side makes the same calls in the same
+//! order and compares each whole buffer in-process. The pattern repeats only
+//! every 256 bytes and no level 1 offset is a multiple of that, so stray writes
+//! and merges from the wrong level show. The 24-bit formats and `Z32_FLOAT`
+//! take the clear's own arms, so their `pack_z` arms are not reached.
 //!
 //! The clear reaches `util_format_description` in `libmesa_util.a`, a `LoongArch`
 //! thin archive the host `cc` cannot link, and `lrint` and `llrint` from libm
 //! through the util pack functions, so the harness cross-compiles with the dev env
 //! gcc, links `libmesa_util.a`, `libmesa_util_c11.a` and `-lm`, and runs under QEMU.
-//! A host run is not possible, a recorded limitation. The thin wrapper
-//! `lg1xx_clear_zs_region` is not called.
+//! A host run is not possible, a recorded limitation.
 //!
 //! The case matrix crosses the nine whitelisted depth-stencil formats with six
-//! geometries and seven flag values, sweeps seven depths per format with a
-//! stencil wider than 8 bits, and adds a no-op control on a color format, a
-//! level one texel wide, two views whose format differs from the resource
-//! format and a color bit alone. The nine depth-stencil format constants, the
+//! geometries and seven flag values. It sweeps seven depths per format with a
+//! stencil wider than 8 bits. Its low byte differs from the other cases, so a
+//! fixed stencil shows. It also adds a no-op control on a color format, a level
+//! one texel wide, two views whose format differs from the resource format and a
+//! color bit alone. The nine depth-stencil format constants, the
 //! clear flags and the texture target are pinned against the C enums and macros
 //! at compile time. The harness checks function results only, not Gallium struct
 //! layouts or rendering on hardware.
@@ -194,7 +196,7 @@ fn cases() -> Vec<Case> {
                 format: *format,
                 format_name,
                 depth,
-                stencil: 0x1A5,
+                stencil: 0x15A,
                 ..TIGHT
             });
         }
@@ -255,10 +257,32 @@ struct lg1xx_case {
 const MAIN: &str = r#"
 static unsigned char lg1xx_map[MAP_BYTES];
 
+static void
+fill_map(void)
+{
+    unsigned j;
+
+    for (j = 0; j < MAP_BYTES; j++) {
+        lg1xx_map[j] = (unsigned char)(j * 37u + 11u);
+    }
+}
+
+static void
+print_map(unsigned c)
+{
+    unsigned j;
+
+    printf("%u", c);
+    for (j = 0; j < MAP_BYTES; j++) {
+        printf(" %u", (unsigned)lg1xx_map[j]);
+    }
+    printf("\n");
+}
+
 int
 main(void)
 {
-    unsigned c, j;
+    unsigned c;
 
     for (c = 0; c < sizeof(lg1xx_cases) / sizeof(lg1xx_cases[0]); c++) {
         const struct lg1xx_case *kase = &lg1xx_cases[c];
@@ -272,21 +296,24 @@ main(void)
         res.target = PIPE_TEXTURE_2D;
         res.format = kase->res_format;
 
-        for (j = 0; j < MAP_BYTES; j++) {
-            lg1xx_map[j] = (unsigned char)(j * 37u + 11u);
-        }
+        fill_map();
         lg1xx_clear_zs_region_strided(lg1xx_map, &res, kase->format, kase->level,
                                       kase->first_layer, kase->last_layer,
                                       kase->clear_flags, kase->depth, kase->stencil,
                                       kase->dstx, kase->dsty, kase->width,
                                       kase->height, kase->stride_override,
                                       kase->layer_stride_override);
+        print_map(c);
 
-        printf("%u", c);
-        for (j = 0; j < MAP_BYTES; j++) {
-            printf(" %u", (unsigned)lg1xx_map[j]);
+        if (!kase->stride_override && !kase->layer_stride_override) {
+            fill_map();
+            lg1xx_clear_zs_region(lg1xx_map, &res, kase->format, kase->level,
+                                  kase->first_layer, kase->last_layer,
+                                  kase->clear_flags, kase->depth, kase->stencil,
+                                  kase->dstx, kase->dsty, kase->width,
+                                  kase->height);
+            print_map(c);
         }
-        printf("\n");
     }
     return fflush(stdout) == EOF || ferror(stdout);
 }
@@ -390,6 +417,7 @@ fn check_case(
 
 fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
     let mut pos = 0;
+    let mut wrapper_runs = 0;
     let cases = cases();
     for (ci, case) in cases.iter().enumerate() {
         let res = surface::PipeResource {
@@ -435,15 +463,40 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             case.stride_override,
             case.layer_stride_override
         );
-        let start = next_line(bytes, &mut pos).map_err(|err| format!("{case_name}: {err}"))?;
         let expected_id = u32::try_from(ci).unwrap_or(u32::MAX);
-        check_case(&bytes[start..pos], &case_name, expected_id, &map)?;
+        let strided_run = format!("{case_name}, strided");
+        let start = next_line(bytes, &mut pos).map_err(|err| format!("{strided_run}: {err}"))?;
+        check_case(&bytes[start..pos], &strided_run, expected_id, &map)?;
+
+        if case.stride_override == 0 && case.layer_stride_override == 0 {
+            let mut map = (0..MAP_BYTES).map(pattern).collect::<Vec<u8>>();
+            surface::clear_zs_region(
+                &mut map,
+                &res,
+                case.format,
+                case.level,
+                case.first_layer,
+                case.last_layer,
+                case.clear_flags,
+                case.depth,
+                case.stencil,
+                case.dstx,
+                case.dsty,
+                case.width,
+                case.height,
+            );
+            let wrapper_run = format!("{case_name}, wrapper");
+            let start =
+                next_line(bytes, &mut pos).map_err(|err| format!("{wrapper_run}: {err}"))?;
+            check_case(&bytes[start..pos], &wrapper_run, expected_id, &map)?;
+            wrapper_runs += 1;
+        }
     }
     if pos != bytes.len() {
         return Err(format!("{} trailing C bytes", bytes.len() - pos).into());
     }
     eprintln!(
-        "clear-zs-difftest: {} cases match on loongarch64 under QEMU",
+        "clear-zs-difftest: {} strided and {wrapper_runs} wrapper runs match on loongarch64 under QEMU",
         cases.len()
     );
     Ok(())

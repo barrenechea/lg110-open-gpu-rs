@@ -47,7 +47,7 @@ cargo xtask apply-difftest      # compare the Rust apply slot writer against the
 cargo xtask texture-difftest    # compare ten texture and sampler helpers against lg1xx_texture.c on the host
 cargo xtask surface-difftest    # compare the two surface mip layout helpers against lg1xx_surface.h on LoongArch under QEMU
 cargo xtask mipgen-difftest     # compare the surface mip generation helper against lg1xx_surface.h on LoongArch under QEMU
-cargo xtask clear-zs-difftest   # compare the strided depth-stencil clear helper against lg1xx_surface.h on LoongArch under QEMU
+cargo xtask clear-zs-difftest   # compare the two depth-stencil clear helpers against lg1xx_surface.h on LoongArch under QEMU
 cargo xtask arena-difftest      # compare six arena helpers against lg1xx_arena.c on the host
 cargo xtask readback-difftest   # compare readback helpers and result layout on the host and LoongArch under QEMU
 cargo xtask winsys-difftest     # compare C and Rust winsys records and output on the host and LoongArch under QEMU, plus a threaded VA test on the host
@@ -96,12 +96,13 @@ real `libmesa_util.a` and `libmesa_util_c11.a`, plus `-lm` for `lrint` and `llri
 and runs under QEMU, because the host compiler cannot link the LoongArch thin
 archive. It pins the nine depth-stencil format constants, the clear flags and the
 texture target against the C enums and macros. It compares the whole buffer after
-the strided depth-stencil clear. The matrix crosses the nine whitelisted formats
-with six geometries and seven flag values. It then sweeps seven depths from -0.5 to
-1.5 per format, and adds a no-op control, a level one texel wide, two views whose
-format differs from the resource format and a color bit alone. It checks function
-results only. It does not check Gallium struct layouts, the thin
-`lg1xx_clear_zs_region` wrapper or rendering on hardware.
+the strided depth-stencil clear. Every case without stride overrides also runs
+through the thin `lg1xx_clear_zs_region` wrapper. The matrix crosses the nine
+whitelisted formats with six geometries and seven flag values. It then sweeps seven
+depths from -0.5 to 1.5 per format, and adds a no-op control, a level one texel
+wide, two views whose format differs from the resource format and a color bit alone.
+It checks function results only. It does not check Gallium struct layouts or
+rendering on hardware.
 
 `arena-difftest` checks the mirrored arena and texture constants against the
 overlay headers. It compares returned GPU addresses and the full 64 KiB map
