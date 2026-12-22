@@ -1009,7 +1009,6 @@ impl Drop for Bo {
 mod tests {
     use super::*;
     use crate::device::null_device;
-    use rustix::mm::{MprotectFlags, mprotect};
     use std::sync::Mutex;
 
     /// Serializes the tests that drive `LG1XX_VA_FREE`, so one test's `set_var`
@@ -1094,14 +1093,14 @@ mod tests {
 
     /// Maps an anonymous region and wraps it as a `CpuMap`, a valid mapping for
     /// the cache and unmap tests, which need a mapped BO without a kernel GEM.
-    fn anon_map(len: usize) -> CpuMap {
-        // SAFETY: a null pointer lets the kernel pick the address, the length
-        // and the protections are the caller's, and a private anonymous mapping
-        // needs no descriptor, so the mmap is valid.
+    fn anon_map() -> CpuMap {
+        const LEN: usize = 4096;
+        // SAFETY: a null pointer lets the kernel pick the address, and a private
+        // anonymous mapping needs no descriptor, so the mmap is valid.
         let ptr = unsafe {
             rustix::mm::mmap_anonymous(
                 core::ptr::null_mut(),
-                len,
+                LEN,
                 ProtFlags::READ | ProtFlags::WRITE,
                 MapFlags::PRIVATE,
             )
@@ -1109,7 +1108,7 @@ mod tests {
         .expect("anonymous mmap");
         CpuMap {
             ptr: ptr.cast::<u8>(),
-            len,
+            len: LEN,
         }
     }
 
@@ -1150,7 +1149,7 @@ mod tests {
     #[test]
     fn bo_map_returns_the_cached_mapping_without_an_ioctl() {
         let b = sized_bo();
-        *b.map.lock().unwrap() = Some(anon_map(4096));
+        *b.map.lock().unwrap() = Some(anon_map());
         let cached = b.map.lock().unwrap().as_ref().expect("cached").as_ptr();
         let result = b.map();
         assert!(result.is_ok());
@@ -1163,39 +1162,48 @@ mod tests {
     #[test]
     fn bo_unmap_releases_the_mapping_so_the_next_map_retries() {
         let b = sized_bo();
-        *b.map.lock().unwrap() = Some(anon_map(4096));
+        *b.map.lock().unwrap() = Some(anon_map());
         b.unmap();
         assert_map_errno(b.map(), Errno::NOTTY);
     }
 
     /// The `CpuMap` `Drop` releases the region with `munmap`, matching the C
-    /// `munmap` at `lg1xx_winsys.c:727` and `:602`. An unmapped region makes
-    /// `mprotect` return ENOMEM, while a leaked region would succeed. The length
-    /// is 1 MiB, above the largest mapping any parallel test makes, the ring BO
-    /// at `RING_SIZE` 192 KiB, so no single mapping re-covers the whole dropped
-    /// range. A concurrent test can still re-map it before the `mprotect`, a
-    /// race this size makes unlikely, and it surfaced as a rare flake under ci
-    /// load.
+    /// `munmap` at `lg1xx_winsys.c:727` and `:602`. The test looks for the name of
+    /// the mapped file in `/proc/self/maps`, because a parallel test or a thread
+    /// stack can take the freed address at once.
     /// Negative control: removing the `munmap` from `Drop` leaves the region
-    /// mapped, the post-drop `mprotect` succeeds, which fails the `is_err`
-    /// assert.
+    /// mapped, which fails the last assert.
     #[test]
-    #[cfg_attr(miri, ignore = "requires mprotect after munmap")]
+    #[cfg_attr(miri, ignore = "requires memfd_create")]
     fn cpu_map_drop_releases_the_region() {
-        let map = anon_map(1_048_576);
-        let ptr = map.as_ptr();
-        drop(map);
-        // SAFETY: `ptr` is a page-aligned region of 1048576 bytes that the `Drop`
-        // unmapped, so `mprotect` on the now-unmapped range is a valid call.
-        let result = unsafe {
-            mprotect(
-                ptr.cast::<core::ffi::c_void>(),
-                1_048_576,
-                MprotectFlags::READ,
-            )
+        const NAME: &str = "lg1xx-cpu-map-drop";
+        const LEN: usize = 4096;
+        let is_mapped = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .expect("read the maps")
+                .contains(NAME)
         };
-        assert!(result.is_err(), "the dropped region should be unmapped");
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+        let file = rustix::fs::memfd_create(NAME, rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
+        // SAFETY: a null pointer lets the kernel pick the address, and nothing
+        // accesses the memory.
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                LEN,
+                ProtFlags::READ,
+                MapFlags::SHARED,
+                &file,
+                0,
+            )
+        }
+        .expect("mmap");
+        let map = CpuMap {
+            ptr: ptr.cast::<u8>(),
+            len: LEN,
+        };
+        assert!(is_mapped());
+        drop(map);
+        assert!(!is_mapped());
     }
 
     /// When the kernel does not answer the `GEM_VA`, the map fails and the

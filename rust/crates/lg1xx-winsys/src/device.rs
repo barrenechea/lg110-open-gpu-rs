@@ -177,7 +177,7 @@ enum Vamgr {
 /// identity, refcounted so the last release destroys it. The residual risk the
 /// C states rather than hides (`:177` to `:180`) is that closing the fd while a
 /// device from it is alive and reusing the number for the same node makes the new
-/// device wrongly share. The parallel tests inherit it through null devices.
+/// device wrongly share.
 #[derive(Debug)]
 struct VaShareEntry {
     /// The caller-visible fd that created the entry (`lg1xx_winsys.c:188`).
@@ -315,7 +315,7 @@ impl Device {
         let handles = Arc::default();
         let mut info = DeviceInfo::default();
         query_dev_info(&owned, &mut info);
-        let vamgr = seed_vamgr(caller, &owned, &info)?;
+        let vamgr = seed_vamgr(caller, &owned, &info, env_knob_on("LG1XX_VA_MGR_SHARED"))?;
         Ok(Device {
             fd: owned,
             handles,
@@ -696,7 +696,12 @@ impl Drop for Device {
 /// (`LG1XX_VA_MGR_SHARED`) it aliases the registry manager, falling back to a
 /// private one on any acquire failure (`:428` to `:447`). The C returns NULL when
 /// the manager init fails (`:448` to `:453`), the port returns `Err`.
-fn seed_vamgr(caller: RawFd, owned: impl AsFd, info: &DeviceInfo) -> std::io::Result<Vamgr> {
+fn seed_vamgr(
+    caller: RawFd,
+    owned: impl AsFd,
+    info: &DeviceInfo,
+    shared: bool,
+) -> std::io::Result<Vamgr> {
     let low_base = info.virtual_address_offset;
     let mut low_max = info.virtual_address_max;
     let high_base = info.high_va_offset;
@@ -718,7 +723,7 @@ fn seed_vamgr(caller: RawFd, owned: impl AsFd, info: &DeviceInfo) -> std::io::Re
     // (lg1xx_vamgr.c:214-216).
     let size = low_max.wrapping_sub(low_base);
 
-    if env_knob_on("LG1XX_VA_MGR_SHARED") {
+    if shared {
         if let Some(entry) = va_share_acquire(caller, owned, low_base, size, align, high_base) {
             return Ok(Vamgr::Shared(entry));
         }
@@ -1171,9 +1176,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "requires fstat on a device node")]
     fn va_share_registry_find_or_create_and_release() {
-        // The registry keys on the fd number plus the fstat identity, and test
-        // fds are recycled, so a parallel /dev/null entry can match a reused
-        // fd. No other test acquires a VA manager for /dev/zero.
         let fd = rustix::fs::open(
             "/dev/zero",
             rustix::fs::OFlags::RDONLY,
@@ -1204,19 +1206,20 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "requires fstat on a device node")]
     fn device_shared_mode_aliases_the_registry_manager() {
-        // SAFETY: edition 2024 makes set_var unsafe because setenv can
-        // reallocate the environ array while another thread reads it in var_os.
-        // The suite runs in parallel, so the race exists. It is test-only, a
-        // concurrent read may see a stale or absent entry, and it is accepted.
-        unsafe { std::env::set_var("LG1XX_VA_MGR_SHARED", "1") };
         let fd = rustix::fs::open(
             "/dev/null",
             rustix::fs::OFlags::RDONLY,
             rustix::fs::Mode::empty(),
         )
         .expect("open /dev/null");
-        let d1 = Device::new(&fd).expect("device");
-        let d2 = Device::new(&fd).expect("device");
+        let shared_device = || {
+            let mut device = Device::new(&fd).expect("device");
+            device.vamgr =
+                seed_vamgr(fd.as_raw_fd(), &device.fd, &device.info, true).expect("shared manager");
+            device
+        };
+        let d1 = shared_device();
+        let d2 = shared_device();
         let a1 = d1.with_vamgr(|m| m.alloc(16384));
         let a2 = d2.with_vamgr(|m| m.alloc(16384));
         assert_eq!(a1, 0x1_0000_0000);
@@ -1228,8 +1231,6 @@ mod tests {
         drop(d1);
         drop(d2);
         assert!(!lock(&VA_SHARES).iter().any(|x| Arc::ptr_eq(x, &entry)));
-        // SAFETY: as above, remove_var races unsetenv against a concurrent var_os.
-        unsafe { std::env::remove_var("LG1XX_VA_MGR_SHARED") };
     }
 
     /// The `va_alloc` accessor reaches the device's VA manager and allocates from
