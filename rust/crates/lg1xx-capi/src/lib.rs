@@ -106,6 +106,11 @@
 //! `lg1xx_clear_zs_region_strided` (`lg1xx_surface.h`). The entry also takes the
 //! size of the map, and skips every row that does not fit in it.
 //!
+//! Unit 36c adds the mip downscale of one layer, mirroring the C
+//! `lg1xx_mip_generate_layer` (`lg1xx_surface.h`). The C side passes two functions
+//! that convert one texel, so the format conversion stays Mesa's and Rust never
+//! touches the map.
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -122,14 +127,15 @@
 //! panic on external input, and returns the C error convention, a NULL handle on
 //! a failed create.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
 
 use rustix::io::Errno;
 
 use lg1xx_hw::surface::{
-    ResourceLayout, clear_zs_region_strided, resource_level_layer_stride, resource_level_offset,
+    ResourceLayout, clear_zs_region_strided, mip_generate_layer_in_map,
+    resource_level_layer_stride, resource_level_offset,
 };
 use lg1xx_winsys::bo::{Bo, BoInfo, lg1xx_bo_reference};
 use lg1xx_winsys::cs::Cs;
@@ -1930,7 +1936,7 @@ pub unsafe extern "C" fn lg1xx_rs_resource_level_layer_stride(
 /// and writes of `map_size` initialized bytes, which no other CPU code accesses
 /// during the call. Supply NULL or an aligned `layout` valid for reading one
 /// [`ResourceLayout`]. The GPU may still access a mapped BO, because the driver
-/// does not wait for it, as with the C helper.
+/// does not wait for it. That is a known gap, shared with the C helper.
 #[expect(
     clippy::similar_names,
     reason = "the C lg1xx_clear_zs_region_strided parameters, named as in C, and the map size"
@@ -1983,6 +1989,69 @@ pub unsafe extern "C" fn lg1xx_rs_clear_zs_region_strided(
         height,
         stride_override,
         layer_stride_override,
+    );
+}
+
+/// Reads the texel at a byte offset of the caller's map as RGBA8.
+pub type TexelRead = unsafe extern "C" fn(data: *mut c_void, offset: u64, texel: *mut u8);
+
+/// Writes an RGBA8 texel at a byte offset of the caller's map.
+pub type TexelWrite = unsafe extern "C" fn(data: *mut c_void, offset: u64, texel: *const u8);
+
+/// Downscale one layer of a linear mip level into the next level.
+///
+/// Mirrors the C `lg1xx_mip_generate_layer` (`lg1xx_surface.h:76`), with byte
+/// offsets into one map, for a format with a block of one pixel. A texel that does
+/// not fit in `map_size` bytes is neither read nor written. A NULL `read` or `write`
+/// does nothing.
+///
+/// # Safety
+///
+/// `read` and `write` must be safe to call with `data` and any offset whose
+/// `block_size` bytes end within `map_size`, and must not unwind. `read` may write
+/// only the 4 bytes of its texel, `write` may only read them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_mip_generate_layer(
+    map_size: u64,
+    block_size: u32,
+    src_offset: u64,
+    src_stride: u32,
+    sw: u32,
+    sh: u32,
+    dst_offset: u64,
+    dst_stride: u32,
+    dw: u32,
+    dh: u32,
+    read: Option<TexelRead>,
+    write: Option<TexelWrite>,
+    data: *mut c_void,
+) {
+    let (Some(read), Some(write)) = (read, write) else {
+        return;
+    };
+    mip_generate_layer_in_map(
+        map_size,
+        block_size,
+        src_offset,
+        src_stride,
+        sw,
+        sh,
+        dst_offset,
+        dst_stride,
+        dw,
+        dh,
+        |offset| {
+            let mut texel = [0; 4];
+            // SAFETY: The caller allows this call for data and every offset whose
+            // texel ends within map_size, and texel holds the 4 bytes it may write.
+            unsafe { read(data, offset, texel.as_mut_ptr()) };
+            texel
+        },
+        |offset, texel| {
+            // SAFETY: The caller allows this call for data and every offset whose
+            // texel ends within map_size, and texel holds the 4 bytes it may read.
+            unsafe { write(data, offset, texel.as_ptr()) };
+        },
     );
 }
 
@@ -2317,7 +2386,7 @@ mod tests {
         block_size: 4,
     };
 
-    fn zs_pattern() -> Vec<u8> {
+    fn map_pattern() -> Vec<u8> {
         (0..4096u32)
             .map(|index| (index * 37 + 11).to_le_bytes()[0])
             .collect()
@@ -2326,7 +2395,7 @@ mod tests {
     #[test]
     fn the_capi_clear_passes_every_argument() {
         let format = lg1xx_hw::surface::PIPE_FORMAT_Z24_UNORM_S8_UINT;
-        let pattern = zs_pattern();
+        let pattern = map_pattern();
         for clear_flags in [1, 2] {
             let mut expected = pattern.clone();
             clear_zs_region_strided(
@@ -2376,7 +2445,7 @@ mod tests {
     #[test]
     fn the_capi_clear_ignores_null_and_oversized_maps() {
         let format = lg1xx_hw::surface::PIPE_FORMAT_Z24_UNORM_S8_UINT;
-        let pattern = zs_pattern();
+        let pattern = map_pattern();
         let mut map = pattern.clone();
         let too_large = isize::MAX.unsigned_abs() + 1;
         for (map, map_size, layout) in [
@@ -2396,6 +2465,121 @@ mod tests {
             }
         }
         assert_eq!(map, pattern);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct TexelMap {
+        bytes: Vec<u8>,
+        reads: Vec<u64>,
+        writes: Vec<u64>,
+    }
+
+    impl TexelMap {
+        fn new() -> Self {
+            Self {
+                bytes: map_pattern(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+            }
+        }
+
+        fn read(&mut self, offset: u64) -> [u8; 4] {
+            self.reads.push(offset);
+            let start = usize::try_from(offset).unwrap();
+            self.bytes[start..start + 4].try_into().unwrap()
+        }
+
+        fn write(&mut self, offset: u64, texel: [u8; 4]) {
+            self.writes.push(offset);
+            let start = usize::try_from(offset).unwrap();
+            self.bytes[start..start + 4].copy_from_slice(&texel);
+        }
+    }
+
+    unsafe extern "C" fn read_texel(data: *mut c_void, offset: u64, texel: *mut u8) {
+        // SAFETY: The tests pass a TexelMap no one else uses during the call.
+        let map = unsafe { &mut *data.cast::<TexelMap>() };
+        // SAFETY: The entry passes 4 writable bytes.
+        unsafe { texel.cast::<[u8; 4]>().write(map.read(offset)) };
+    }
+
+    unsafe extern "C" fn write_texel(data: *mut c_void, offset: u64, texel: *const u8) {
+        // SAFETY: The tests pass a TexelMap no one else uses during the call.
+        let map = unsafe { &mut *data.cast::<TexelMap>() };
+        // SAFETY: The entry passes 4 initialized bytes.
+        map.write(offset, unsafe { texel.cast::<[u8; 4]>().read() });
+    }
+
+    #[test]
+    fn the_capi_mip_downscale_passes_every_argument() {
+        let expected = std::cell::RefCell::new(TexelMap::new());
+        mip_generate_layer_in_map(
+            337,
+            6,
+            8,
+            40,
+            5,
+            4,
+            300,
+            20,
+            3,
+            2,
+            |offset| expected.borrow_mut().read(offset),
+            |offset, texel| expected.borrow_mut().write(offset, texel),
+        );
+        let expected = expected.into_inner();
+        assert_eq!(expected.reads.len(), 20);
+        assert_eq!(expected.writes, [300, 306, 312, 320, 326]);
+
+        let mut map = TexelMap::new();
+        // SAFETY: Both functions take a TexelMap of 4096 bytes, more than map_size.
+        unsafe {
+            lg1xx_rs_mip_generate_layer(
+                337,
+                6,
+                8,
+                40,
+                5,
+                4,
+                300,
+                20,
+                3,
+                2,
+                Some(read_texel),
+                Some(write_texel),
+                (&raw mut map).cast(),
+            );
+        }
+        assert_eq!(map, expected);
+    }
+
+    #[test]
+    fn the_capi_mip_downscale_ignores_a_null_function() {
+        let untouched = TexelMap::new();
+        let functions: [(Option<TexelRead>, Option<TexelWrite>); 2] =
+            [(None, Some(write_texel)), (Some(read_texel), None)];
+        for (read, write) in functions {
+            let mut map = untouched.clone();
+            // SAFETY: Both functions take a TexelMap of 4096 bytes, as map_size says.
+            unsafe {
+                lg1xx_rs_mip_generate_layer(
+                    4096,
+                    4,
+                    0,
+                    16,
+                    4,
+                    4,
+                    64,
+                    8,
+                    2,
+                    2,
+                    read,
+                    write,
+                    (&raw mut map).cast(),
+                );
+            }
+            assert_eq!(map, untouched);
+        }
     }
 
     /// The `lg1xx_rs_device_info` header struct matches the Rust [`DeviceInfo`]

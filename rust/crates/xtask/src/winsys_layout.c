@@ -17,6 +17,8 @@ __typeof__(lg1xx_surface_level_layer_stride) __real_lg1xx_surface_level_layer_st
    __wrap_lg1xx_surface_level_layer_stride;
 __typeof__(lg1xx_surface_clear_zs_region_strided) __real_lg1xx_surface_clear_zs_region_strided,
    __wrap_lg1xx_surface_clear_zs_region_strided;
+__typeof__(lg1xx_surface_mip_generate_layer) __real_lg1xx_surface_mip_generate_layer,
+   __wrap_lg1xx_surface_mip_generate_layer;
 
 static uint64_t
 observe(const char *kind, unsigned level, uint64_t value)
@@ -60,6 +62,26 @@ __wrap_lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                                 last_layer, clear_flags, depth, stencil, dstx,
                                                 dsty, width, height, stride_override,
                                                 layer_stride_override);
+}
+
+void
+__wrap_lg1xx_surface_mip_generate_layer(uint8_t *map, uint64_t map_size,
+                                        uint64_t src_offset, unsigned src_stride,
+                                        unsigned sw, unsigned sh,
+                                        uint64_t dst_offset, unsigned dst_stride,
+                                        unsigned dw, unsigned dh,
+                                        enum pipe_format format)
+{
+   fake_kernel_observe("layout_mip_size", map_size);
+   fake_kernel_observe("layout_mip_src", src_offset);
+   fake_kernel_observe("layout_mip_src_stride", src_stride);
+   fake_kernel_observe("layout_mip_src_extent", (uint64_t)sw << 32 | sh);
+   fake_kernel_observe("layout_mip_dst", dst_offset);
+   fake_kernel_observe("layout_mip_dst_stride", dst_stride);
+   fake_kernel_observe("layout_mip_dst_extent", (uint64_t)dw << 32 | dh);
+   fake_kernel_observe("layout_mip_format", format);
+   __real_lg1xx_surface_mip_generate_layer(map, map_size, src_offset, src_stride, sw, sh,
+                                           dst_offset, dst_stride, dw, dh, format);
 }
 
 static bool counts_sleeps;
@@ -354,8 +376,45 @@ out:
    return result;
 }
 
+static int
+generate_mipmap(struct pipe_context *ctx, enum pipe_format view_format)
+{
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 48,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 4,
+      .last_level = 3,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *res = ctx->screen->resource_create(ctx->screen, &templ);
+   int result = 0;
+
+   if (!res)
+      return 21;
+
+   struct lg1xx_bo *bo = lg1xx_resource(res)->bo;
+   const uint64_t size = lg1xx_bo_size(bo);
+   uint8_t *map = lg1xx_bo_map(bo);
+
+   if (map == MAP_FAILED) {
+      result = 25;
+   } else {
+      for (uint64_t j = 0; j < size; j++)
+         map[j] = (uint8_t)(j * 37u + 11u);
+      for (unsigned base = 0; base < 2; base++)
+         fake_kernel_observe("layout_mip_result",
+                             ctx->generate_mipmap(ctx, res, view_format, base, base + 1, 1, 2));
+      fake_kernel_observe("layout_mip_hash", hash_bytes(map, size));
+   }
+   pipe_resource_reference(&res, NULL);
+   return result;
+}
+
 static struct pipe_resource *
-create_color(struct pipe_context *ctx, unsigned last_level)
+create_color(struct pipe_context *ctx)
 {
    const struct pipe_resource templ = {
       .target = PIPE_TEXTURE_2D,
@@ -364,7 +423,7 @@ create_color(struct pipe_context *ctx, unsigned last_level)
       .height0 = 64,
       .depth0 = 1,
       .array_size = 1,
-      .last_level = last_level,
+      .last_level = 3,
       .bind = PIPE_BIND_SAMPLER_VIEW,
    };
 
@@ -400,9 +459,8 @@ draw_textured(struct pipe_context *ctx, struct pipe_resource *res)
 int
 run_layout(struct pipe_context *ctx, const char *mode)
 {
-   const bool texture = strcmp(mode, "layout-texture") == 0;
    struct pipe_resource *res;
-   int result = 0;
+   int result;
 
    for (unsigned i = 0; i < ARRAY_SIZE(depth_routes); i++) {
       if (strcmp(mode, depth_routes[i].mode) == 0)
@@ -410,17 +468,19 @@ run_layout(struct pipe_context *ctx, const char *mode)
    }
    if (strncmp(mode, "layout-access-", 14) == 0)
       return access_level(ctx, mode + 14);
-   if (!texture && strcmp(mode, "layout-mipmap") != 0)
+   if (strcmp(mode, "layout-mipmap") == 0)
+      return generate_mipmap(ctx, PIPE_FORMAT_R8G8B8A8_SRGB);
+   if (strcmp(mode, "layout-mipmap-integer") == 0)
+      return generate_mipmap(ctx, PIPE_FORMAT_R8G8B8A8_UINT);
+   if (strcmp(mode, "layout-mipmap-2x1") == 0)
+      return generate_mipmap(ctx, PIPE_FORMAT_R8G8_B8G8_422_UNORM);
+   if (strcmp(mode, "layout-texture") != 0)
       return 23;
-   res = create_color(ctx, texture ? 3 : 2);
+   res = create_color(ctx);
    if (!res)
       return 21;
 
-   if (texture) {
-      result = draw_textured(ctx, res);
-   } else if (!ctx->generate_mipmap(ctx, res, res->format, 0, 2, 0, 0)) {
-      result = 24;
-   }
+   result = draw_textured(ctx, res);
    pipe_resource_reference(&res, NULL);
    return result;
 }

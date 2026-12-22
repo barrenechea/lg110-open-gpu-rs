@@ -18,7 +18,8 @@
 //! Every util function the helpers reach is re-implemented
 //! here over a subset mirror. The mip layout and clear helpers take a
 //! [`ResourceLayout`], whose block values Mesa fills for any format through
-//! `lg1xx-capi`. Two mirrors carry the rest of the data:
+//! `lg1xx-capi`. The driver's mip downscale takes its texel conversion from Mesa
+//! too. Two mirrors carry the rest of the data:
 //!
 //! - [`PipeResource`], a subset of the gallium `pipe_resource` reduced to the
 //!   fields the texture functions and [`ResourceLayout`] need: `width0`,
@@ -58,9 +59,10 @@
 //! such limit, because a [`ResourceLayout`] carries the block values instead of a
 //! format.
 //!
-//! The mip downscale reaches `util_format_read_4ub` and `util_format_write_4ub`
-//! for every non-compressed, non-depth/stencil format (C: `lg1xx_context.c:5546`
-//! skips compressed and depth/stencil). Those are re-implemented as a generic
+//! The driver's mip downscale, [`mip_generate_layer_in_map`], gets its texel
+//! conversion from Mesa through `lg1xx-capi`, so it takes any one-pixel block. The
+//! slice version [`mip_generate_layer`] uses `util_format_read_4ub` and
+//! `util_format_write_4ub`, re-implemented here as a generic
 //! channel-driven unpack and pack over `FormatDesc`, reproducing the emitted
 //! per-format functions of `u_format_table.c` for the mirrored set. Every
 //! mirrored format is a PLAIN 1x1 block, so the compressed block-rect path of
@@ -1390,6 +1392,48 @@ pub fn resource_level_layer_stride(res: &ResourceLayout, level: u32) -> u64 {
     get_2d_size(res.block_height, stride, h)
 }
 
+/// Averages the valid parent texels of the 2x2 window of each child texel, row by
+/// row. A window without a valid texel is skipped. The reads of a window come just
+/// before its write, as in C, because two mip levels can overlap in the driver.
+fn average_2x2(
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    mut read: impl FnMut(u32, u32) -> Option<[u8; 4]>,
+    mut write: impl FnMut(u32, u32, [u8; 4]),
+) {
+    let window = |child: u32, step: u32, size: u32| {
+        child
+            .checked_mul(2)
+            .map(|start| start + step)
+            .filter(|&parent| parent < size)
+    };
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut acc = [0u32; 4];
+            let mut nvalid = 0u32;
+            for k in 0..4 {
+                let Some(texel) = window(x, k & 1, sw)
+                    .zip(window(y, k >> 1, sh))
+                    .and_then(|(sx, sy)| read(sx, sy))
+                else {
+                    continue;
+                };
+                for (sum, value) in acc.iter_mut().zip(texel) {
+                    *sum += u32::from(value);
+                }
+                nvalid += 1;
+            }
+            if nvalid == 0 {
+                continue;
+            }
+            let out = acc.map(|sum| u8::try_from(sum / nvalid).unwrap_or(u8::MAX));
+            write(x, y, out);
+        }
+    }
+}
+
 /// C: `lg1xx_surface.h:76` `lg1xx_mip_generate_layer`. The CPU 2x2 box
 /// downscale from one parent layer (`src`, `sw` x `sh`) to one child layer
 /// (`dst`, `dw` x `dh`). Each child texel averages the valid parent texels in
@@ -1410,50 +1454,70 @@ pub fn mip_generate_layer(
     dh: u32,
     format: u32,
 ) {
-    for y in 0..dh {
-        for x in 0..dw {
-            let mut acc = [0u32; 4];
-            let mut nvalid = 0u32;
-            let mut valid = [false; 4];
-            let mut pixels = [[0u8; 4]; 4];
+    average_2x2(
+        sw,
+        sh,
+        dw,
+        dh,
+        |x, y| {
+            let mut texel = [0; 4];
+            read_4ub(format, &mut texel, 4, src, src_stride, x, y, 1, 1);
+            Some(texel)
+        },
+        |x, y, texel| write_4ub(format, &texel, 4, dst, dst_stride, x, y, 1, 1),
+    );
+}
 
-            for k in 0..4usize {
-                let sy = usize::try_from(y).unwrap_or(usize::MAX) * 2 + (k >> 1);
-                let sx = usize::try_from(x).unwrap_or(usize::MAX) * 2 + (k & 1);
-                valid[k] = sx < usize::try_from(sw).unwrap_or(usize::MAX)
-                    && sy < usize::try_from(sh).unwrap_or(usize::MAX);
-                if valid[k] {
-                    read_4ub(
-                        format,
-                        &mut pixels[k],
-                        4,
-                        src,
-                        src_stride,
-                        u32::try_from(sx).unwrap_or(u32::MAX),
-                        u32::try_from(sy).unwrap_or(u32::MAX),
-                        1,
-                        1,
-                    );
-                    nvalid += 1;
-                }
+/// The byte offset of a texel whose `block_size` bytes end within `map_size`.
+fn texel_offset(
+    map_size: u64,
+    block_size: u32,
+    offset: u64,
+    stride: u32,
+    x: u32,
+    y: u32,
+) -> Option<u64> {
+    let start = offset
+        .checked_add(u64::from(y) * u64::from(stride))?
+        .checked_add(u64::from(x) * u64::from(block_size))?;
+    let end = start.checked_add(u64::from(block_size))?;
+    (end <= map_size).then_some(start)
+}
+
+/// [`mip_generate_layer`] between two byte offsets of one map, with the caller's
+/// texel conversion. `read` and `write` get the byte offset of a texel that ends
+/// within `map_size`. A parent texel outside the map is not valid and a child texel
+/// outside is not written, where the C accesses memory past the map.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the C lg1xx_mip_generate_layer parameters as offsets into one map, and the conversion"
+)]
+pub fn mip_generate_layer_in_map(
+    map_size: u64,
+    block_size: u32,
+    src_offset: u64,
+    src_stride: u32,
+    sw: u32,
+    sh: u32,
+    dst_offset: u64,
+    dst_stride: u32,
+    dw: u32,
+    dh: u32,
+    mut read: impl FnMut(u64) -> [u8; 4],
+    mut write: impl FnMut(u64, [u8; 4]),
+) {
+    average_2x2(
+        sw,
+        sh,
+        dw,
+        dh,
+        |x, y| texel_offset(map_size, block_size, src_offset, src_stride, x, y).map(&mut read),
+        |x, y, texel| {
+            if let Some(offset) = texel_offset(map_size, block_size, dst_offset, dst_stride, x, y) {
+                write(offset, texel);
             }
-            if nvalid == 0 {
-                continue;
-            }
-            for k in 0..4usize {
-                if valid[k] {
-                    for c in 0..4 {
-                        acc[c] += u32::from(pixels[k][c]);
-                    }
-                }
-            }
-            let mut out = [0u8; 4];
-            for c in 0..4 {
-                out[c] = u8::try_from(acc[c] / nvalid).unwrap_or(u8::MAX);
-            }
-            write_4ub(format, &out, 4, dst, dst_stride, x, y, 1, 1);
-        }
-    }
+        },
+    );
 }
 
 /// C: `lg1xx_surface.h:125` `lg1xx_clear_zs_region_strided`. The depth/stencil
@@ -1702,6 +1766,7 @@ pub fn clear_zs_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::RefCell;
 
     /// The mirror constants pin the C values: `pipe_format` from the generated
     /// `u_format_gen.h` enum, `pipe_texture_target` from the `p_defines.h:104`
@@ -2498,6 +2563,116 @@ mod tests {
         // x=0 averages (10,20,30,40) and (50,60,70,80) -> (30,40,50,60).
         // x=1 averages only (90,100,110,120) -> (90,100,110,120).
         assert_eq!(dst, [30, 40, 50, 60, 90, 100, 110, 120]);
+    }
+
+    fn pattern<const N: usize>() -> [u8; N] {
+        core::array::from_fn(|j| (j * 37 + 11).to_le_bytes()[0])
+    }
+
+    struct Rgba8Layer {
+        offset: u64,
+        stride: u32,
+        width: u32,
+        height: u32,
+    }
+
+    fn downscale_rgba8<const N: usize>(
+        map: [u8; N],
+        map_size: u64,
+        src: &Rgba8Layer,
+        dst: &Rgba8Layer,
+    ) -> [u8; N] {
+        let bytes = RefCell::new(map);
+        let at = |offset: u64| {
+            let start = usize::try_from(offset).unwrap();
+            start..start + 4
+        };
+        mip_generate_layer_in_map(
+            map_size,
+            4,
+            src.offset,
+            src.stride,
+            src.width,
+            src.height,
+            dst.offset,
+            dst.stride,
+            dst.width,
+            dst.height,
+            |offset| bytes.borrow()[at(offset)].try_into().unwrap(),
+            |offset, texel| bytes.borrow_mut()[at(offset)].copy_from_slice(&texel),
+        );
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn mip_generate_layer_in_map_skips_texels_outside_the_map() {
+        let map = pattern::<80>();
+        let src = |offset| Rgba8Layer {
+            offset,
+            stride: 16,
+            width: 4,
+            height: 4,
+        };
+        let dst = |offset| Rgba8Layer {
+            offset,
+            stride: 8,
+            width: 2,
+            height: 2,
+        };
+        let from_slices = |start: usize| {
+            let mut child = [0; 16];
+            mip_generate_layer(
+                &map[start..start + 64],
+                16,
+                4,
+                4,
+                &mut child,
+                8,
+                2,
+                2,
+                PIPE_FORMAT_R8G8B8A8_UNORM,
+            );
+            child
+        };
+
+        let mut whole = map;
+        whole[64..].copy_from_slice(&from_slices(0));
+        assert_eq!(downscale_rgba8(map, 80, &src(0), &dst(64)), whole);
+
+        let mut child_cut = whole;
+        child_cut[76..].copy_from_slice(&map[76..]);
+        assert_eq!(downscale_rgba8(map, 79, &src(0), &dst(64)), child_cut);
+
+        let mut parent_cut = map;
+        parent_cut[..16].copy_from_slice(&from_slices(16));
+        parent_cut[12..16].copy_from_slice(&[111, 148, 99, 136]);
+        assert_eq!(downscale_rgba8(map, 79, &src(16), &dst(0)), parent_cut);
+
+        assert_eq!(downscale_rgba8(map, 80, &src(u64::MAX), &dst(64)), map);
+        assert_eq!(downscale_rgba8(map, 80, &src(0), &dst(u64::MAX - 3)), map);
+    }
+
+    #[test]
+    fn mip_generate_layer_in_map_reads_the_rows_it_has_overwritten() {
+        let map = pattern::<512>();
+        let src = Rgba8Layer {
+            offset: 0,
+            stride: 64,
+            width: 4,
+            height: 8,
+        };
+        let dst = Rgba8Layer {
+            offset: 128,
+            stride: 8,
+            width: 2,
+            height: 4,
+        };
+        let mut expected = map;
+        expected[128..160].copy_from_slice(&[
+            117, 90, 127, 100, 93, 130, 103, 140, 127, 148, 105, 126, 144, 113, 130, 163, 117, 90,
+            127, 100, 93, 130, 103, 140, 117, 154, 127, 164, 157, 130, 167, 140,
+        ]);
+        assert_eq!(downscale_rgba8(map, 512, &src, &dst), expected);
     }
 
     /// `read_4ub` and `write_4ub` are identity for RGBA8, the staging the mip path

@@ -30,10 +30,10 @@ Result on 2026-12-22 (meson 1.12.1, bindgen 0.73.2, Mesa 26.3.1, GCC 16.2):
 | meson setup with Rust on, bindgen accepted | yes | yes |
 | rustc warnings | 0 | 0 |
 | `--edition=2024` on all seven lg1xx Rust targets | yes | yes |
-| capi exports defined in `liblg1xx_capi.a` | 70 of 70 | 70 of 70 |
+| capi exports defined in `liblg1xx_capi.a` | 71 of 71 | 71 of 71 |
 | Local Rust winsys functions checked in each driver, C VA manager definitions | 3 and 0 | 3 and 0 |
 | Probe symbols in `libgallium` | 3, all local (`t`) | 3, all local (`t`) |
 | Exported symbol differences vs the C baseline | 0 | 0 |
 | `NEEDED` differences vs the C baseline | 0 | 0 |
-| `libgallium` size vs the dev env build (113233648 bytes) | +6912 bytes | +398928 bytes |
+| `libgallium` size vs the dev env build (113348248 bytes) | +6928 bytes | +328984 bytes |
 | Probe under QEMU | `ioctl=0xc0206440 size=32 MATCH` | same |

@@ -13,6 +13,12 @@
 //! `pub(crate)` `read_4ub` and `write_4ub` mirrors, so it exercises the downscale
 //! logic and both mirrors end to end against the real `libmesa_util`.
 //!
+//! The C `main` itself also runs the driver's `surface_shim_rs.c`, linked with the
+//! `lg1xx-capi` archive of the Mesa build, for every format the driver
+//! accepts and every geometry, with both layers in one map, and compares the whole
+//! map with the C helper. Its last case writes past the end of a 79-byte map: C
+//! writes the last texel, the shim skips it.
+//!
 //! The C helper calls `util_format_read_4ub` and `util_format_write_4ub`, declared
 //! in `u_format.h` and defined in `u_format.c`, and the util chain behind them
 //! resolves against the real
@@ -44,13 +50,21 @@ use crate::{capture_stdout, parity, winsys_difftest};
 /// bits. The per-geometry row strides size against it, so every format fits.
 const MAX_BLOCK_BYTES: u32 = 16;
 
-/// The byte gap added past the widest tight row packing. The row stride is
-/// larger than the tight packing of every format, so the row gap is exercised.
+/// The byte gap added past the tight row packing: of the widest format in the table cases,
+/// of the case's own format in the shim cases.
 const STRIDE_PAD: u32 = 16;
 
 /// The fill value of the child buffer before the downscale, so a byte the helper
 /// leaves untouched on one side but not the other fails the comparison.
 const DST_SENTINEL: u8 = 0xAB;
+
+/// The size of the map that holds both layers of a shim case. The largest case,
+/// a 32-byte block from 8x8 to 4x4, needs 2736 bytes.
+const SHIM_MAP_BYTES: usize = 4096;
+
+/// The formats of Mesa 26.3.1, `PIPE_FORMAT_NONE` included, with the conversion
+/// functions the driver needs.
+const SHIM_FORMATS: usize = 190;
 
 /// One layer geometry of the case matrix: a parent layer `sw` x `sh` downscaled
 /// to a child layer `dw` x `dh`. The row strides and buffer sizes derive from
@@ -199,11 +213,78 @@ struct lg1xx_geom {
 const MAIN: &str = r#"
 static unsigned char lg1xx_src[LG1XX_MAX_SRC];
 static unsigned char lg1xx_dst[LG1XX_MAX_DST];
+static unsigned char c_map[LG1XX_SHIM_MAP];
+static unsigned char rust_map[LG1XX_SHIM_MAP];
+
+static void
+compare_maps(const char *name, unsigned g)
+{
+    unsigned j;
+
+    for (j = 0; j < LG1XX_SHIM_MAP; j++) {
+        if (c_map[j] != rust_map[j]) {
+            fprintf(stderr, "shim %s geometry %u: map byte %u C %u, Rust %u\n", name, g, j,
+                    (unsigned)c_map[j], (unsigned)rust_map[j]);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
+static void
+fill_maps(void)
+{
+    unsigned j;
+
+    for (j = 0; j < LG1XX_SHIM_MAP; j++) {
+        c_map[j] = rust_map[j] = (unsigned char)(j * 37u + 11u);
+    }
+}
+
+static void
+check_shim(enum pipe_format format, unsigned g)
+{
+    const struct lg1xx_geom *geom = &lg1xx_geoms[g];
+    const unsigned block = util_format_get_blocksize(format);
+    const unsigned src_stride = geom->sw * block + STRIDE_PAD;
+    const unsigned dst_stride = geom->dw * block + STRIDE_PAD;
+    const unsigned dst = geom->sh * src_stride;
+    const unsigned map_size = dst + (geom->dh - 1) * dst_stride + geom->dw * block;
+
+    if (map_size > LG1XX_SHIM_MAP) {
+        fprintf(stderr, "shim %s geometry %u needs %u bytes\n", util_format_name(format), g,
+                map_size);
+        exit(EXIT_FAILURE);
+    }
+    fill_maps();
+    lg1xx_mip_generate_layer(c_map, src_stride, geom->sw, geom->sh, c_map + dst, dst_stride,
+                             geom->dw, geom->dh, format);
+    lg1xx_surface_mip_generate_layer(rust_map, map_size, 0, src_stride, geom->sw, geom->sh,
+                                     dst, dst_stride, geom->dw, geom->dh, format);
+    compare_maps(util_format_name(format), g);
+}
+
+static void
+check_overrun(void)
+{
+    const enum pipe_format format = PIPE_FORMAT_R8G8B8A8_UNORM;
+
+    fill_maps();
+    lg1xx_mip_generate_layer(c_map, 16, 4, 4, c_map + 64, 8, 2, 2, format);
+    if (c_map[79] == rust_map[79]) {
+        fprintf(stderr, "shim overrun: C left byte 79 alone\n");
+        exit(EXIT_FAILURE);
+    }
+    memcpy(c_map + 76, rust_map + 76, 4);
+    lg1xx_surface_mip_generate_layer(rust_map, 79, 0, 16, 4, 4, 64, 8, 2, 2, format);
+    compare_maps("overrun", 0);
+    printf(" overrun\n");
+}
 
 int
 main(void)
 {
     unsigned g, f, i, j;
+    unsigned shim_formats = 0, shim_cases = 0;
 
     for (i = 0; i < LG1XX_MAX_SRC; i++) {
         lg1xx_src[i] = (unsigned char)(i * 37u + 11u);
@@ -223,6 +304,19 @@ main(void)
             printf("\n");
         }
     }
+
+    for (f = 0; f < PIPE_FORMAT_COUNT; f++) {
+        if (!lg1xx_format_has_4ub(f)) {
+            continue;
+        }
+        shim_formats++;
+        for (g = 0; g < sizeof(lg1xx_geoms) / sizeof(lg1xx_geoms[0]); g++) {
+            check_shim(f, g);
+            shim_cases++;
+        }
+    }
+    printf("shim %u %u", shim_formats, shim_cases);
+    check_overrun();
     return fflush(stdout) == EOF || ferror(stdout);
 }
 "#;
@@ -258,7 +352,7 @@ pub(crate) fn pattern(i: usize) -> u8 {
 
 fn generate_main() -> Result<String, std::fmt::Error> {
     let mut source = String::from(
-        "#include <stdio.h>\n#include <string.h>\n\n#include \"pipe/p_state.h\"\n#include \"lg1xx_surface.h\"\n",
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n#include \"pipe/p_state.h\"\n#include \"lg1xx_surface.h\"\n",
     );
     for (name, value) in FORMATS {
         writeln!(source, "_Static_assert({name} == {value}u, \"{name}\");")?;
@@ -271,6 +365,8 @@ fn generate_main() -> Result<String, std::fmt::Error> {
     }
     writeln!(source, "\n#define LG1XX_MAX_SRC {max_src}")?;
     writeln!(source, "#define LG1XX_MAX_DST {max_dst}")?;
+    writeln!(source, "#define LG1XX_SHIM_MAP {SHIM_MAP_BYTES}")?;
+    writeln!(source, "#define STRIDE_PAD {STRIDE_PAD}u")?;
     writeln!(source, "#define DST_SENTINEL {DST_SENTINEL:#04x}u")?;
     source.push_str(GEOM_STRUCT);
     source.push_str("\nstatic const struct lg1xx_geom lg1xx_geoms[] = {\n");
@@ -377,10 +473,19 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             count += 1;
         }
     }
+    let start = next_line(bytes, &mut pos).map_err(|err| format!("shim line: {err}"))?;
+    let shim_line = std::str::from_utf8(&bytes[start..pos])?;
+    let shim_cases = SHIM_FORMATS * GEOMETRIES.len();
+    let expected = format!("shim {SHIM_FORMATS} {shim_cases} overrun\n");
+    if shim_line != expected {
+        return Err(format!("expected {expected:?}, got {shim_line:?}").into());
+    }
     if pos != bytes.len() {
         return Err(format!("{} trailing C bytes", bytes.len() - pos).into());
     }
-    eprintln!("mipgen-difftest: {count} cases match on loongarch64 under QEMU");
+    eprintln!(
+        "mipgen-difftest: {count} cases, {shim_cases} shim cases and the overrun case match on loongarch64 under QEMU"
+    );
     Ok(())
 }
 
@@ -404,10 +509,13 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<Vec<u8
         &src.join("src"),
         &build.join("src"),
         &build.join("include"),
+        &paths.workspace.join(winsys_difftest::CAPI_INCLUDE_DIR),
     ] {
         cc.arg("-I").arg(include);
     }
     cc.arg(main)
+        .arg(driver.join(format!("{}.c", winsys_difftest::SURFACE_SHIM)))
+        .arg(winsys_difftest::archive(paths)?)
         .arg("-o")
         .arg(&bin)
         .arg("-L")
@@ -415,7 +523,7 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<Vec<u8
         .arg("-L")
         .arg(build.join("src/c11/impl"))
         .arg("-lmesa_util")
-        .arg("-lmesa_util_c11");
+        .args(["-lmesa_util_c11", "-lm", "-lpthread", "-ldl"]);
     capture_stdout(cc)?;
     capture_stdout(paths.qemu_command(&bin))
 }
@@ -426,9 +534,9 @@ pub(crate) fn run(paths: &crate::Paths) -> Result<(), Box<dyn Error>> {
         .join("target/mipgen-difftest")
         .join(format!("work-{}", std::process::id()));
     let main = dir.join("main.c");
-    let bytes = build_and_run(paths, &dir, &main)
+    build_and_run(paths, &dir, &main)
+        .and_then(|bytes| compare(&bytes))
         .map_err(|err| format!("mipgen-difftest ({}): {err}", main.display()))?;
-    compare(&bytes)?;
     drop(fs::remove_dir_all(dir));
     Ok(())
 }

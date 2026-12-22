@@ -104,6 +104,11 @@
  * lg1xx_clear_zs_region_strided (lg1xx_surface.h). It also takes the size of the
  * map, and skips every row that does not fit in it.
  *
+ * Unit 36c adds the mip downscale of one layer, mirroring the C
+ * lg1xx_mip_generate_layer (lg1xx_surface.h). The caller passes two functions that
+ * convert one texel, so the format conversion stays Mesa's and Rust never touches
+ * the map.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -692,6 +697,24 @@ lg1xx_rs_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                  uint32_t width, uint32_t height,
                                  uint32_t stride_override,
                                  uint64_t layer_stride_override);
+
+/* Read or write the texel at a byte offset of the caller's map as RGBA8. */
+typedef void (*lg1xx_rs_texel_read)(void *data, uint64_t offset, uint8_t texel[4]);
+typedef void (*lg1xx_rs_texel_write)(void *data, uint64_t offset, const uint8_t texel[4]);
+
+/* Downscale one layer into the next mip level, mirroring the C
+ * lg1xx_mip_generate_layer (lg1xx_surface.h:76), with byte offsets into one map,
+ * for a format with a block of one pixel. read and write get data and the offset of
+ * a texel whose block_size bytes end within map_size. Other texels are neither read
+ * nor written. A NULL read or write does nothing. */
+void
+lg1xx_rs_mip_generate_layer(uint64_t map_size, uint32_t block_size,
+                            uint64_t src_offset, uint32_t src_stride,
+                            uint32_t sw, uint32_t sh,
+                            uint64_t dst_offset, uint32_t dst_stride,
+                            uint32_t dw, uint32_t dh,
+                            lg1xx_rs_texel_read read, lg1xx_rs_texel_write write,
+                            void *data);
 
 #ifdef __cplusplus
 }

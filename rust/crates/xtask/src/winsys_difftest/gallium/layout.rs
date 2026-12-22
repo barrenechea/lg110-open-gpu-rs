@@ -8,10 +8,11 @@ use crate::parity::MESA_BUILD;
 use crate::{Paths, capture_stdout};
 
 pub(super) const WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_surface_level_offset,--wrap=lg1xx_surface_level_layer_stride,\
-     --wrap=lg1xx_surface_clear_zs_region_strided,--wrap=usleep";
+     --wrap=lg1xx_surface_clear_zs_region_strided,--wrap=lg1xx_surface_mip_generate_layer,--wrap=usleep";
 const LAYOUT_C_SYMBOL: &str = "lg1xx_surface_c_side";
-const RUST_CALLS: [&str; 3] = [
+const RUST_CALLS: [&str; 4] = [
     "lg1xx_rs_clear_zs_region_strided",
+    "lg1xx_rs_mip_generate_layer",
     "lg1xx_rs_resource_level_layer_stride",
     "lg1xx_rs_resource_level_offset",
 ];
@@ -32,7 +33,7 @@ impl Run {
     }
 }
 
-const RUNS: [Run; 16] = [
+const RUNS: [Run; 18] = [
     Run {
         mode: "layout-texture",
         env: &[],
@@ -148,12 +149,65 @@ const RUNS: [Run; 16] = [
         mode: "layout-mipmap",
         env: &[],
         calls: &[
-            "layout_offset_1 0x4000",
+            "layout_offset_1 0xc000",
             "layout_offset_0 0x0",
-            "layout_offset_2 0x5000",
-            "layout_offset_1 0x4000",
-            "layout_stride_1 0x1000",
-            "layout_stride_2 0x400",
+            "layout_offset_2 0xf000",
+            "layout_offset_1 0xc000",
+            "layout_stride_1 0xc00",
+            "layout_stride_2 0x300",
+            "layout_mip_size 0x10000",
+            "layout_mip_src 0x4000",
+            "layout_mip_src_stride 0x100",
+            "layout_mip_src_extent 0x3000000040",
+            "layout_mip_dst 0xcc00",
+            "layout_mip_dst_stride 0x60",
+            "layout_mip_dst_extent 0x1800000020",
+            "layout_mip_format 0x15a",
+            "layout_mip_size 0x10000",
+            "layout_mip_src 0x8000",
+            "layout_mip_src_stride 0x100",
+            "layout_mip_src_extent 0x3000000040",
+            "layout_mip_dst 0xd800",
+            "layout_mip_dst_stride 0x60",
+            "layout_mip_dst_extent 0x1800000020",
+            "layout_mip_format 0x15a",
+            "layout_mip_result 0x1",
+            "layout_mip_size 0x10000",
+            "layout_mip_src 0xcc00",
+            "layout_mip_src_stride 0x60",
+            "layout_mip_src_extent 0x1800000020",
+            "layout_mip_dst 0xf300",
+            "layout_mip_dst_stride 0x30",
+            "layout_mip_dst_extent 0xc00000010",
+            "layout_mip_format 0x15a",
+            "layout_mip_size 0x10000",
+            "layout_mip_src 0xd800",
+            "layout_mip_src_stride 0x60",
+            "layout_mip_src_extent 0x1800000020",
+            "layout_mip_dst 0xf600",
+            "layout_mip_dst_stride 0x30",
+            "layout_mip_dst_extent 0xc00000010",
+            "layout_mip_format 0x15a",
+            "layout_mip_result 0x1",
+            "layout_mip_hash 0xba875c6e8050aee5",
+        ],
+    },
+    Run {
+        mode: "layout-mipmap-integer",
+        env: &[],
+        calls: &[
+            "layout_mip_result 0x0",
+            "layout_mip_result 0x0",
+            "layout_mip_hash 0xa2cde04e37602325",
+        ],
+    },
+    Run {
+        mode: "layout-mipmap-2x1",
+        env: &[],
+        calls: &[
+            "layout_mip_result 0x0",
+            "layout_mip_result 0x0",
+            "layout_mip_hash 0xa2cde04e37602325",
         ],
     },
     Run {
@@ -275,7 +329,7 @@ const RUNS: [Run; 16] = [
     },
 ];
 
-/// Compiles the route driver and the C definitions of the three shim functions.
+/// Compiles the route driver and the C definitions of the four shim functions.
 pub(super) fn compile_objects(
     paths: &Paths,
     flags: &[String],
@@ -305,7 +359,7 @@ fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
         .collect();
     calls.sort_by_key(|call| {
         (
-            call.starts_with("layout_clear_"),
+            call.starts_with("layout_clear_") || call.starts_with("layout_mip_"),
             call.starts_with("layout_stride_"),
         )
     });
@@ -326,7 +380,7 @@ fn check_run(paths: &Paths, work: &Path, binary: &Path, run: &Run) -> Result<(),
     Ok(check_calls(&text, run.calls)?)
 }
 
-/// Fails unless Mesa's shim object calls the three Rust helpers.
+/// Fails unless Mesa's shim object calls the four Rust helpers.
 fn check_shim(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let object = paths
         .repo
@@ -367,7 +421,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout, depth clear and texture access calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, mip downscale, depth clear and texture access calls match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())

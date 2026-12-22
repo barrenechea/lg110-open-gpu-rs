@@ -309,6 +309,15 @@ lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                       unsigned width, unsigned height,
                                       unsigned stride_override,
                                       uint64_t layer_stride_override);
+/* format must pass lg1xx_format_has_4ub. The shim reads at x 0, so Mesa's block
+ * assert does not catch a 2x1 format. */
+void
+lg1xx_surface_mip_generate_layer(uint8_t *map, uint64_t map_size,
+                                 uint64_t src_offset, unsigned src_stride,
+                                 unsigned sw, unsigned sh,
+                                 uint64_t dst_offset, unsigned dst_stride,
+                                 unsigned dw, unsigned dh,
+                                 enum pipe_format format);
 
 static inline uint64_t
 lg1xx_surface_layer_offset(const struct pipe_resource *res, unsigned level,

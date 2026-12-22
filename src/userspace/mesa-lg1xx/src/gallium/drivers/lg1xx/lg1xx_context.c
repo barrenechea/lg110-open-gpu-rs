@@ -5543,8 +5543,8 @@ lg1xx_generate_mipmap(struct pipe_context *pctx,
    if (!res || !res->bo)
       return true;   /* nothing to do; report success (headless safety net) */
 
-   if (util_format_is_compressed(format) ||
-       util_format_is_depth_or_stencil(format))
+   /* Also false for every compressed and depth/stencil format (Mesa 26.3.1). */
+   if (!lg1xx_format_has_4ub(format))
       return false;
 
    map = lg1xx_bo_map(res->bo);
@@ -5553,9 +5553,9 @@ lg1xx_generate_mipmap(struct pipe_context *pctx,
 
    /* CPU 2x2 box downscale, one mip level at a time.  Linear packing: mip
     * levels are laid out level-by-level (cube=6 / 3D=level depth / else
-    * array_size), the same packing util_resource_size() assumes.  RGBA8/BGRA8
-    * go through util_format_read_4ub / write_4ub; a straight 2x2 box average.
-    * Offsets come from surface_shim_rs.c, the downscale from lg1xx_surface.h. */
+    * array_size), the same packing util_resource_size() assumes.  Every format
+    * goes through util_format_read_4ub / write_4ub; a straight 2x2 box average.
+    * Offsets and the downscale come from surface_shim_rs.c. */
    for (level = base_level + 1; level <= last_level; level++) {
       unsigned sw = u_minify(resource->width0, level - 1);
       unsigned sh = u_minify(resource->height0, level - 1);
@@ -5571,13 +5571,13 @@ lg1xx_generate_mipmap(struct pipe_context *pctx,
          lg1xx_surface_level_layer_stride(resource, level);
 
       for (layer = first_layer; layer <= last_layer; layer++) {
-         uint8_t *smap = (uint8_t *)map + src_level_off +
-                         (uint64_t)layer * src_layer_stride;
-         uint8_t *dmap = (uint8_t *)map + dst_level_off +
-                         (uint64_t)layer * dst_layer_stride;
+         uint64_t src_off = src_level_off + (uint64_t)layer * src_layer_stride;
+         uint64_t dst_off = dst_level_off + (uint64_t)layer * dst_layer_stride;
 
-         lg1xx_mip_generate_layer(smap, src_stride, sw, sh,
-                                  dmap, dst_stride, dw, dh, format);
+         lg1xx_surface_mip_generate_layer(map, lg1xx_bo_size(res->bo),
+                                          src_off, src_stride, sw, sh,
+                                          dst_off, dst_stride, dw, dh,
+                                          format);
       }
    }
    return true;

@@ -68,3 +68,40 @@ lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                     last_layer, clear_flags, depth, stencil, dstx, dsty,
                                     width, height, stride_override, layer_stride_override);
 }
+
+struct mip_map {
+   uint8_t *map;
+   enum pipe_format format;
+};
+
+static void
+read_texel(void *data, uint64_t offset, uint8_t texel[4])
+{
+   const struct mip_map *mip = data;
+
+   util_format_read_4ub(mip->format, texel, 4, mip->map + offset, 0, 0, 0, 1, 1);
+}
+
+static void
+write_texel(void *data, uint64_t offset, const uint8_t texel[4])
+{
+   const struct mip_map *mip = data;
+
+   util_format_write_4ub(mip->format, texel, 4, mip->map + offset, 0, 0, 0, 1, 1);
+}
+
+void
+lg1xx_surface_mip_generate_layer(uint8_t *map, uint64_t map_size,
+                                 uint64_t src_offset, unsigned src_stride,
+                                 unsigned sw, unsigned sh,
+                                 uint64_t dst_offset, unsigned dst_stride,
+                                 unsigned dw, unsigned dh,
+                                 enum pipe_format format)
+{
+   struct mip_map mip = { .map = map, .format = format };
+
+   lg1xx_rs_mip_generate_layer(map_size, util_format_get_blocksize(format),
+                               src_offset, src_stride, sw, sh,
+                               dst_offset, dst_stride, dw, dh,
+                               read_texel, write_texel, &mip);
+}

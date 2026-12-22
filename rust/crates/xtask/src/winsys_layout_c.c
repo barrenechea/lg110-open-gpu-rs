@@ -31,3 +31,16 @@ lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                  depth, stencil, dstx, dsty, width, height, stride_override,
                                  layer_stride_override);
 }
+
+void
+lg1xx_surface_mip_generate_layer(uint8_t *map, uint64_t map_size,
+                                 uint64_t src_offset, unsigned src_stride,
+                                 unsigned sw, unsigned sh,
+                                 uint64_t dst_offset, unsigned dst_stride,
+                                 unsigned dw, unsigned dh,
+                                 enum pipe_format format)
+{
+   (void)map_size;
+   lg1xx_mip_generate_layer(map + src_offset, src_stride, sw, sh, map + dst_offset, dst_stride,
+                            dw, dh, format);
+}
