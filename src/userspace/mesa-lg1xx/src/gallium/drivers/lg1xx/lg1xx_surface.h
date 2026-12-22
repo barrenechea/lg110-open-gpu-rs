@@ -6,7 +6,7 @@
  * P1 表面/纹理 CPU 路径的纯 helper（header-only，可被 lg1xx_context.c 与
  * tools/isa/p1 单测共享）。只依赖 pipe 头 + util/format + util/u_math +
  * util/u_pack_color（全部 header 或 libmesa_util.a），不依赖 winsys/arena/
- * state，因此可 standalone 单测。例外：文件末尾三个原型由 surface_shim_rs.c 定义。
+ * state，因此可 standalone 单测。例外：lg1xx_surface_* 函数依赖 surface_shim_rs.c。
  *
  * 覆盖三类 P1 缺口：
  *   - lg1xx_resource_level_offset / _layer_stride：linear mip 布局的字节偏移
@@ -309,5 +309,30 @@ lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                       unsigned width, unsigned height,
                                       unsigned stride_override,
                                       uint64_t layer_stride_override);
+
+static inline uint64_t
+lg1xx_surface_layer_offset(const struct pipe_resource *res, unsigned level,
+                           unsigned layer, uint64_t layer_stride)
+{
+   return lg1xx_surface_level_offset(res, level) + layer * layer_stride;
+}
+
+static inline bool
+lg1xx_format_has_4ub(enum pipe_format format)
+{
+   return util_format_unpack_description(format)->unpack_rgba_8unorm &&
+          util_format_pack_description(format)->pack_rgba_8unorm;
+}
+
+/* util_format_read_4ub/_write_4ub（u_format.c，Mesa 26.3.1）用像素 x 乘块字节数，
+ * 故 2x1 块格式只有 x == 0 且不缩放时地址才对。 */
+static inline bool
+lg1xx_blit_format_supported(enum pipe_format format, int x, bool is_unscaled)
+{
+   return lg1xx_format_has_4ub(format) ||
+          (is_unscaled && x == 0 &&
+           util_format_unpack_description(format)->unpack_rgba_8unorm_rect &&
+           util_format_pack_description(format)->pack_rgba_8unorm);
+}
 
 #endif /* LG1XX_SURFACE_H */

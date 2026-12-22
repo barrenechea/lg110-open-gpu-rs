@@ -8,7 +8,7 @@ use crate::parity::MESA_BUILD;
 use crate::{Paths, capture_stdout};
 
 pub(super) const WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_surface_level_offset,--wrap=lg1xx_surface_level_layer_stride,\
-     --wrap=lg1xx_surface_clear_zs_region_strided";
+     --wrap=lg1xx_surface_clear_zs_region_strided,--wrap=usleep";
 const LAYOUT_C_SYMBOL: &str = "lg1xx_surface_c_side";
 const RUST_CALLS: [&str; 3] = [
     "lg1xx_rs_clear_zs_region_strided",
@@ -32,7 +32,7 @@ impl Run {
     }
 }
 
-const RUNS: [Run; 10] = [
+const RUNS: [Run; 16] = [
     Run {
         mode: "layout-texture",
         env: &[],
@@ -156,6 +156,123 @@ const RUNS: [Run; 10] = [
             "layout_stride_2 0x400",
         ],
     },
+    Run {
+        mode: "layout-access-subdata",
+        env: &[],
+        calls: &[
+            "layout_offset_3 0x7e00",
+            "layout_offset_3 0x7e00",
+            "layout_access_sleeps 0x0",
+            "layout_access_size 0x7f80",
+            "layout_access_hash 0xee56d155b87f4625",
+        ],
+    },
+    Run {
+        mode: "layout-access-map",
+        env: &[],
+        calls: &[
+            "layout_offset_1 0x6000",
+            "layout_access_stride 0x80",
+            "layout_access_layer_stride 0x800",
+            "layout_offset_3 0x7e00",
+            "layout_access_stride 0x20",
+            "layout_access_layer_stride 0x80",
+            "layout_offset_0 0x0",
+            "layout_access_stride 0x140",
+            "layout_access_layer_stride 0x2800",
+            "layout_offset_0 0x0",
+            "layout_access_stride 0x3fc",
+            "layout_access_layer_stride 0x3fc",
+            "layout_access_buffer_at 0x5",
+            "layout_access_sleeps 0x0",
+            "layout_access_size 0x7f80",
+            "layout_access_hash 0xbfeb8d626d55db65",
+        ],
+    },
+    Run {
+        mode: "layout-access-copy",
+        env: &[],
+        calls: &[
+            "layout_offset_1 0x6000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x6000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_3 0x7e00",
+            "layout_offset_2 0x7800",
+            "layout_offset_3 0x7e00",
+            "layout_offset_2 0x7800",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x3000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x3000",
+            "layout_offset_2 0x3c00",
+            "layout_offset_1 0x6000",
+            "layout_offset_2 0x3c00",
+            "layout_offset_1 0x6000",
+            "layout_access_small_hash 0xd9543c3a30b6c69d",
+            "layout_access_sleeps 0x0",
+            "layout_access_size 0x7f80",
+            "layout_access_hash 0xa6f0fe2006496ead",
+        ],
+    },
+    Run {
+        mode: "layout-access-buffer",
+        env: &[],
+        calls: &[
+            "layout_offset_3 0x7e00",
+            "layout_offset_3 0x7e00",
+            "layout_offset_3 0x7e00",
+            "layout_offset_3 0x7e00",
+            "layout_offset_0 0x0",
+            "layout_access_buffer 0x9a2bc2e0958581c1",
+            "layout_access_sleeps 0x4b",
+            "layout_access_size 0x7f80",
+            "layout_access_hash 0x74a1aac385fae3e1",
+        ],
+    },
+    Run {
+        mode: "layout-access-blit",
+        env: &[],
+        calls: &[
+            "layout_offset_0 0x0",
+            "layout_offset_1 0x6000",
+            "layout_offset_0 0x0",
+            "layout_offset_1 0x6000",
+            "layout_offset_1 0x6000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x6000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_3 0x7e00",
+            "layout_offset_2 0x7800",
+            "layout_offset_3 0x7e00",
+            "layout_offset_2 0x7800",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x3000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x3000",
+            "layout_offset_2 0x3c00",
+            "layout_offset_1 0x6000",
+            "layout_offset_2 0x3c00",
+            "layout_offset_1 0x6000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x3000",
+            "layout_offset_3 0x7e00",
+            "layout_offset_1 0x3000",
+            "layout_access_small_hash 0x93580133dc6ebe1d",
+            "layout_access_sleeps 0x0",
+            "layout_access_size 0x7f80",
+            "layout_access_hash 0x42b313397406bded",
+        ],
+    },
+    Run {
+        mode: "layout-access-refuse",
+        env: &[],
+        calls: &[
+            "layout_access_sleeps 0x0",
+            "layout_access_size 0x7f80",
+            "layout_access_hash 0x68e013c3ce050da5",
+        ],
+    },
 ];
 
 /// Compiles the route driver and the C definitions of the three shim functions.
@@ -250,7 +367,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout and depth clear calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, depth clear and texture access calls match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())

@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -61,6 +62,20 @@ __wrap_lg1xx_surface_clear_zs_region_strided(uint8_t *map, uint64_t map_size,
                                                 layer_stride_override);
 }
 
+static bool counts_sleeps;
+static unsigned sleeps;
+int __real_usleep(useconds_t usec);
+int __wrap_usleep(useconds_t usec);
+
+int
+__wrap_usleep(useconds_t usec)
+{
+   if (!counts_sleeps)
+      return __real_usleep(usec);
+   sleeps++;
+   return 0;
+}
+
 struct depth_route {
    const char *mode;
    enum pipe_format format;
@@ -84,6 +99,16 @@ static const struct depth_route depth_routes[] = {
    { "layout-clear-narrow", PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 0, 0, PIPE_CLEAR_DEPTHSTENCIL,
      0, 0, 48, 64, 160, 0 },
 };
+
+static uint64_t
+hash_bytes(const uint8_t *bytes, uint64_t size)
+{
+   uint64_t hash = 0xcbf29ce484222325ull;
+
+   for (uint64_t j = 0; j < size; j++)
+      hash = (hash ^ bytes[j]) * 0x100000001b3ull;
+   return hash;
+}
 
 static int
 clear_depth(struct pipe_context *ctx, const struct depth_route *route)
@@ -118,7 +143,6 @@ clear_depth(struct pipe_context *ctx, const struct depth_route *route)
          .first_layer = route->first_layer,
          .last_layer = route->last_layer,
       };
-      uint64_t hash = 0xcbf29ce484222325ull;
       uint32_t word;
 
       for (uint64_t j = 0; j < size; j++)
@@ -128,11 +152,204 @@ clear_depth(struct pipe_context *ctx, const struct depth_route *route)
       ctx->clear_depth_stencil(ctx, &surface, route->flags, 0.25, 0xc3,
                                route->x, route->y, route->width, route->height, false);
       memcpy(&word, map + route->word_at, sizeof(word));
-      for (uint64_t j = 0; j < size; j++)
-         hash = (hash ^ map[j]) * 0x100000001b3ull;
       fake_kernel_observe("layout_clear_word", word);
-      fake_kernel_observe("layout_clear_hash", hash);
+      fake_kernel_observe("layout_clear_hash", hash_bytes(map, size));
    }
+   pipe_resource_reference(&res, NULL);
+   return result;
+}
+
+static void
+run_blit(struct pipe_context *ctx, struct pipe_resource *src, enum pipe_format src_format,
+         unsigned src_level, const struct pipe_box *src_box, struct pipe_resource *dst,
+         enum pipe_format dst_format, unsigned dst_level, const struct pipe_box *dst_box)
+{
+   const struct pipe_blit_info blit = {
+      .src = { .resource = src, .level = src_level, .box = *src_box, .format = src_format },
+      .dst = { .resource = dst, .level = dst_level, .box = *dst_box, .format = dst_format },
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+
+   ctx->blit(ctx, &blit);
+}
+
+static uint8_t *
+map_texels(struct pipe_context *ctx, struct pipe_resource *res, unsigned level,
+           const struct pipe_box *box, struct pipe_transfer **transfer)
+{
+   uint8_t *texels = res->target == PIPE_BUFFER
+                        ? ctx->buffer_map(ctx, res, level, PIPE_MAP_WRITE, box, transfer)
+                        : ctx->texture_map(ctx, res, level, PIPE_MAP_WRITE, box, transfer);
+
+   if (texels) {
+      fake_kernel_observe("layout_access_stride", (*transfer)->stride);
+      fake_kernel_observe("layout_access_layer_stride", (*transfer)->layer_stride);
+   }
+   return texels;
+}
+
+static int
+access_level(struct pipe_context *ctx, const char *path)
+{
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D_ARRAY,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 32,
+      .depth0 = 1,
+      .array_size = 3,
+      .last_level = 3,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   const struct pipe_box part1 = { .x = 3, .y = 1, .z = 1, .width = 5, .height = 3, .depth = 2 };
+   const struct pipe_box part2 = { .x = 4, .y = 3, .z = 1, .width = 6, .height = 4, .depth = 2 };
+   const struct pipe_box part3 = { .x = 1, .y = 1, .z = 0, .width = 5, .height = 3, .depth = 2 };
+   const struct pipe_box wide3 = { .x = 1, .y = 0, .z = 1, .width = 6, .height = 4, .depth = 2 };
+   const struct pipe_box upload3 = { .x = 2, .y = 1, .z = 1, .width = 4, .height = 2, .depth = 2 };
+   const struct pipe_box small1 = { .x = 5, .y = 6, .z = 0, .width = 6, .height = 4, .depth = 2 };
+   const struct pipe_box small2 = { .x = 2, .y = 1, .z = 0, .width = 5, .height = 3, .depth = 2 };
+   const struct pipe_box large1 = { .x = 9, .y = 7, .z = 1, .width = 5, .height = 3, .depth = 2 };
+   struct pipe_resource small_templ = templ;
+   struct pipe_resource *res = ctx->screen->resource_create(ctx->screen, &templ);
+   struct pipe_resource *small, *buffer;
+
+   small_templ.width0 = 32;
+   small_templ.last_level = 2;
+   small = ctx->screen->resource_create(ctx->screen, &small_templ);
+   buffer = pipe_buffer_create(ctx->screen, 0, PIPE_USAGE_DEFAULT, 1020);
+   int result = 0;
+
+   if (!res || !small || !buffer) {
+      result = 21;
+      goto out;
+   }
+
+   const uint64_t size = lg1xx_bo_size(lg1xx_resource(res)->bo);
+   uint8_t *map = lg1xx_bo_map(lg1xx_resource(res)->bo);
+   const uint64_t small_size = lg1xx_bo_size(lg1xx_resource(small)->bo);
+   uint8_t *small_map = lg1xx_bo_map(lg1xx_resource(small)->bo);
+   uint8_t *bytes = lg1xx_bo_map(lg1xx_resource(buffer)->bo);
+   uint8_t data[256];
+
+   if (map == MAP_FAILED || small_map == MAP_FAILED || bytes == MAP_FAILED) {
+      result = 25;
+      goto out;
+   }
+   for (uint64_t j = 0; j < size; j++)
+      map[j] = (uint8_t)(j * 37u + (j >> 8) * 11u);
+   for (uint64_t j = 0; j < small_size; j++)
+      small_map[j] = (uint8_t)(j * 29u + 7u);
+   for (unsigned j = 0; j < buffer->width0; j++)
+      bytes[j] = (uint8_t)(j * 5u + 3u);
+   for (unsigned j = 0; j < sizeof(data); j++)
+      data[j] = (uint8_t)(j * 3u + 1u);
+   counts_sleeps = true;
+
+   if (strcmp(path, "subdata") == 0) {
+      ctx->texture_subdata(ctx, res, 3, PIPE_MAP_WRITE, &upload3, data, 40, 96);
+   } else if (strcmp(path, "map") == 0) {
+      const struct {
+         unsigned level;
+         struct pipe_box box;
+      } maps[] = {
+         { 1, { .x = 4, .y = 2, .z = 1, .width = 8, .height = 4, .depth = 2 } },
+         { 3, upload3 },
+         { 0, { .x = 4, .y = 2, .z = 1, .width = 8, .height = 4, .depth = 1 } },
+      };
+      const struct pipe_box range = { .x = 5, .width = 8, .height = 1, .depth = 1 };
+      struct pipe_transfer *transfer;
+      uint8_t *texels;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(maps); i++) {
+         const struct pipe_box *box = &maps[i].box;
+
+         if (maps[i].level == 0)
+            lg1xx_resource(res)->stride = 0x140;
+         texels = map_texels(ctx, res, maps[i].level, box, &transfer);
+         if (!texels) {
+            result = 26;
+            goto out;
+         }
+         for (int z = 0; z < box->depth; z++) {
+            for (int y = 0; y < box->height; y++)
+               memcpy(texels + z * transfer->layer_stride + y * transfer->stride,
+                      data + z * 16 + y * 40, box->width * 4);
+         }
+         ctx->texture_unmap(ctx, transfer);
+      }
+      texels = map_texels(ctx, buffer, 0, &range, &transfer);
+      if (!texels) {
+         result = 26;
+         goto out;
+      }
+      fake_kernel_observe("layout_access_buffer_at", texels - bytes);
+      ctx->buffer_unmap(ctx, transfer);
+   } else if (strcmp(path, "copy") == 0) {
+      memset(map, 0, 4);
+      memset(small_map, 0, 4);
+      ctx->resource_copy_region(ctx, res, 3, 1, 1, 0, res, 1, &part1);
+      ctx->resource_copy_region(ctx, res, 2, 4, 3, 1, res, 3, &wide3);
+      ctx->resource_copy_region(ctx, small, 1, 5, 6, 0, res, 3, &wide3);
+      ctx->resource_copy_region(ctx, res, 1, 9, 7, 1, small, 2, &small2);
+      fake_kernel_observe("layout_access_small_hash", hash_bytes(small_map, small_size));
+   } else if (strcmp(path, "buffer") == 0) {
+      const struct pipe_box box = { .x = 1, .y = 1, .z = 0, .width = 6, .height = 3, .depth = 2 };
+      const struct pipe_box base = { .x = 2, .y = 3, .z = 1, .width = 4, .height = 2, .depth = 1 };
+
+      memset(map, 0, 4);
+      ctx->image_copy_buffer(ctx, res, buffer, 16, 48, 0, 3, &upload3);
+      ctx->image_copy_buffer(ctx, buffer, res, 512, 40, 0, 3, &box);
+      ctx->image_copy_buffer(ctx, buffer, res, 800, 16, 0, 0, &base);
+      fake_kernel_observe("layout_access_buffer", hash_bytes(bytes, buffer->width0));
+   } else if (strcmp(path, "blit") == 0) {
+      const struct pipe_box level0 = { .z = 1, .width = 64, .height = 32, .depth = 2 };
+      const struct pipe_box block3 = { .z = 1, .width = 8, .height = 4, .depth = 2 };
+      const struct pipe_box block1 = { .y = 11, .z = 1, .width = 8, .height = 4, .depth = 2 };
+      const struct pipe_box level1 = { .z = 1, .width = 32, .height = 16, .depth = 2 };
+
+      run_blit(ctx, res, res->format, 0, &level0, res, res->format, 1, &level1);
+      memset(map, 0, 4);
+      memset(small_map, 0, 4);
+      run_blit(ctx, res, res->format, 1, &part1, res, res->format, 3, &part3);
+      run_blit(ctx, res, res->format, 3, &wide3, res, res->format, 2, &part2);
+      run_blit(ctx, res, PIPE_FORMAT_B8G8R8A8_UNORM, 3, &wide3, small, small->format, 1, &small1);
+      run_blit(ctx, small, small->format, 2, &small2, res, res->format, 1, &large1);
+      run_blit(ctx, res, PIPE_FORMAT_R8G8_B8G8_422_UNORM, 3, &block3, small,
+               PIPE_FORMAT_R8G8_B8G8_422_UNORM, 1, &block1);
+      fake_kernel_observe("layout_access_small_hash", hash_bytes(small_map, small_size));
+   } else if (strcmp(path, "refuse") == 0) {
+      const struct pipe_box src = { .width = 8, .height = 8, .depth = 1 };
+      const struct pipe_box right = { .x = 2, .width = 4, .height = 4, .depth = 1 };
+      const struct pipe_box deep = { .width = 8, .height = 8, .depth = 2 };
+      const struct pipe_box mirrored = { .x = 16, .width = -8, .height = 8, .depth = 1 };
+      const struct pipe_box dst = { .y = 8, .width = 4, .height = 4, .depth = 1 };
+      const struct pipe_box scaled[] = {
+         { .y = 8, .width = 8, .height = 4, .depth = 1 },
+         { .y = 8, .width = 4, .height = 8, .depth = 1 },
+      };
+
+      run_blit(ctx, res, PIPE_FORMAT_R8_G8B8_420_UNORM, 0, &src, res, res->format, 0, &dst);
+      run_blit(ctx, res, res->format, 0, &src, res, PIPE_FORMAT_R8_G8B8_420_UNORM, 0, &dst);
+      for (unsigned i = 0; i < ARRAY_SIZE(scaled); i++) {
+         run_blit(ctx, res, PIPE_FORMAT_R8G8_B8G8_422_UNORM, 0, &src, res, res->format, 0,
+                  &scaled[i]);
+         run_blit(ctx, res, res->format, 0, &src, res, PIPE_FORMAT_R8G8_B8G8_422_UNORM, 0,
+                  &scaled[i]);
+      }
+      run_blit(ctx, res, PIPE_FORMAT_R8G8_B8G8_422_UNORM, 0, &right, res, res->format, 0, &dst);
+      run_blit(ctx, res, res->format, 0, &dst, res, PIPE_FORMAT_R8G8_B8G8_422_UNORM, 0, &right);
+      run_blit(ctx, res, res->format, 0, &deep, res, res->format, 0, &dst);
+      run_blit(ctx, res, res->format, 0, &mirrored, res, res->format, 0, &dst);
+   } else {
+      result = 23;
+   }
+   fake_kernel_observe("layout_access_sleeps", sleeps);
+   fake_kernel_observe("layout_access_size", size);
+   fake_kernel_observe("layout_access_hash", hash_bytes(map, size));
+out:
+   pipe_resource_reference(&buffer, NULL);
+   pipe_resource_reference(&small, NULL);
    pipe_resource_reference(&res, NULL);
    return result;
 }
@@ -191,6 +408,8 @@ run_layout(struct pipe_context *ctx, const char *mode)
       if (strcmp(mode, depth_routes[i].mode) == 0)
          return clear_depth(ctx, &depth_routes[i]);
    }
+   if (strncmp(mode, "layout-access-", 14) == 0)
+      return access_level(ctx, mode + 14);
    if (!texture && strcmp(mode, "layout-mipmap") != 0)
       return 23;
    res = create_color(ctx, texture ? 3 : 2);

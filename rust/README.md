@@ -137,18 +137,24 @@ the device and the test reports no optional DRM capabilities. Each clear must
 produce the same indirect buffer (IB) and kernel records on both sides without
 submitting work. Changing red must change only its designated word.
 
-Ten more LoongArch runs call the Gallium callbacks that reach the switched mip layout
-and clear calls: a textured draw with its default options, with `LG1XX_CLOSED_SRD=1`
-and with `LG1XX_DRAW1_TEX=1`, six depth clears, and a mipmap generation. The depth
-clears are the second layer of a mip level, a padded pitch (`LG1XX_PAD_256=1`), and
-with `LG1XX_DEPTH_CLEAR_TILED=1` a second layer, a depth-only clear, a view with a
-pitch equal to the width and a pitch below the width. The padded clear and the view
-use a `Z24X8_UNORM` view of the `Z24_UNORM_S8_UINT` buffer. For each helper, the calls
-and their values must equal a fixed list in call order. The order between the helpers
-is not checked. The depth clears also compare one word and a hash of the whole buffer
-with fixed values. The C reference runs the same routes with C definitions of the
-three shim functions. Mesa's `surface_shim_rs.c` object must also call the three Rust
-helpers.
+Sixteen more LoongArch runs call Gallium callbacks that use the mip layout: ten check
+the switched layout and clear calls, and six check CPU access to mip levels. The ten are
+a textured draw with its default options, with `LG1XX_CLOSED_SRD=1` and with
+`LG1XX_DRAW1_TEX=1`, six depth clears, and a mipmap generation. The depth clears are the
+second layer of a mip level, a padded pitch (`LG1XX_PAD_256=1`), and with
+`LG1XX_DEPTH_CLEAR_TILED=1` a second layer, a depth-only clear, a view with a pitch
+equal to the width and a pitch below the width. The padded clear and the view use a
+`Z24X8_UNORM` view of the `Z24_UNORM_S8_UINT` buffer. For each helper, the calls and
+their values must equal a fixed list in call order. The order between the helpers is not
+checked. The depth clears also compare one word and a hash of the whole buffer with
+fixed values. The six access runs upload to a mip level, map three levels and a buffer,
+copy between levels and between two textures, copy a level from and to a buffer, blit
+the same way with and without scaling, and try blits the driver must skip: a format
+without conversion functions, a depth mismatch, a source mirrored in x, and a 2x1 block
+that is scaled or not at x 0. They compare the transfer strides, how often the driver
+waits for the GPU data, and a hash of each written buffer with fixed values. The C
+reference runs the same routes with C definitions of the three shim functions. Mesa's
+`surface_shim_rs.c` object must also call the three Rust helpers.
 
 A separate LoongArch case runs the 256 by 256 framebuffer sequence from
 [`CORNER.c`](../demos/CORNER.c) through Mesa's OpenGL ES 2.0 state tracker.

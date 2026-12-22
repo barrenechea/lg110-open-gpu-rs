@@ -6,8 +6,8 @@
 //! `lg1xx_clear_zs_region`. C: `lg1xx_surface.h:34`, `:62`, `:76`, `:125` and
 //! `:285`. They are the CPU path behind resource mip layout, the 2x2 box mipmap
 //! downscale and the depth/stencil region clear. In `lg1xx_context.c` the first
-//! four serve `lg1xx_clear_depth_stencil`, `lg1xx_generate_mipmap` and the
-//! functions that build the texture descriptors.
+//! four serve `lg1xx_clear_depth_stencil`, `lg1xx_generate_mipmap`, the CPU
+//! copies, blits, uploads and maps, and the texture descriptor functions.
 //!
 //! # Mirror design
 //!

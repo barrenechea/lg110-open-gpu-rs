@@ -5238,7 +5238,7 @@ lg1xx_clear_depth_stencil(struct pipe_context *pctx,
  * lg1xx_transfer_map 的 PIPE_MAP_READ 分支、lg1xx_cb_read 完全对齐。返回
  * lg1xx_bo_map 的映射（调用方无需再 map），MAP_FAILED 表示失败。 */
 static void *
-lg1xx_bo_map_for_read(struct lg1xx_context *ctx, struct lg1xx_bo *bo)
+lg1xx_bo_map_for_read(struct lg1xx_context *ctx, struct lg1xx_bo *bo, unsigned level)
 {
    void *map = lg1xx_bo_map(bo);
    unsigned t;
@@ -5256,11 +5256,11 @@ lg1xx_bo_map_for_read(struct lg1xx_context *ctx, struct lg1xx_bo *bo)
    /* S1 修复：LG110 fence 信号（CP 直写 GTT 槽、旁路 L2）≠ CB 的 L2→DRAM
     * 写回已落地。glReadPixels 在 clear 提交后立即读，单次 msync 可能命中
     * 尚未落地的全零。对齐 lg1xx_cb_read 的 settle：轮询 msync+dbar 直到首
-    * dword 非零（clear 测试判据）或 deadline。 */
+    * dword 非零（clear 测试判据）或 deadline。level>0 无 GPU 写入（渲染目标恒在 offset 0），不轮询。 */
    for (t = 0; t < LG1XX_CB_DEADLINE_MS; t += LG1XX_CB_POLL_MS) {
       __builtin_loongarch_dbar(0);
       msync(map, lg1xx_bo_size(bo), MS_SYNC | MS_INVALIDATE);
-      if (*(volatile uint32_t *)map != 0)
+      if (level || *(volatile uint32_t *)map != 0)
          break;
       usleep((useconds_t)LG1XX_CB_POLL_MS * 1000);
    }
@@ -5298,7 +5298,7 @@ lg1xx_resource_copy_region(struct pipe_context *pctx,
       return;
 
    /* 等 src 最近一次提交落地（fence + dbar + msync，对齐 transfer_map）。 */
-   smap = lg1xx_bo_map_for_read(ctx, sres->bo);
+   smap = lg1xx_bo_map_for_read(ctx, sres->bo, src_level);
    if (smap == MAP_FAILED)
       return;
 
@@ -5319,9 +5319,9 @@ lg1xx_resource_copy_region(struct pipe_context *pctx,
 
    for (z = 0; z < src_box->depth; z++) {
       const uint8_t *srow =
-         smap + (uint64_t)(src_box->z + z) * src_layer_stride;
+         smap + lg1xx_surface_layer_offset(src, src_level, src_box->z + z, src_layer_stride);
       uint8_t *drow =
-         dmap + (uint64_t)(dstz + z) * dst_layer_stride;
+         dmap + lg1xx_surface_layer_offset(dst, dst_level, dstz + z, dst_layer_stride);
 
       for (y = 0; y < src_box->height; y++) {
          memcpy(drow + (uint64_t)(dsty + y) * dst_stride +
@@ -5367,7 +5367,7 @@ lg1xx_image_copy_buffer(struct pipe_context *pctx,
       tmap = lg1xx_bo_map(tres->bo);
    } else {
       bmap = lg1xx_bo_map(bres->bo);
-      tmap = lg1xx_bo_map_for_read(ctx, tres->bo);
+      tmap = lg1xx_bo_map_for_read(ctx, tres->bo, level);
    }
    if (bmap == MAP_FAILED || tmap == MAP_FAILED)
       return;
@@ -5386,7 +5386,7 @@ lg1xx_image_copy_buffer(struct pipe_context *pctx,
 
    for (z = 0; z < box->depth; z++) {
       uint8_t *brow = bmap + buffer_offset + (uint64_t)z * buffer_layer_stride;
-      uint8_t *trow = tmap + (uint64_t)(box->z + z) * tex_layer_stride;
+      uint8_t *trow = tmap + lg1xx_surface_layer_offset(tex, level, box->z + z, tex_layer_stride);
 
       for (y = 0; y < box->height; y++) {
          uint8_t *bp = brow + (uint64_t)y * buffer_stride;
@@ -5432,21 +5432,21 @@ lg1xx_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
    if (!sres || !dres || !sres->bo || !dres->bo)
       return;
 
-   /* 只支持全 RGBA 通道、未压缩、非 depth/stencil、非纯整数、非负 box 的
-    * 颜色格式转换；其余（Z/S、部分 mask、压缩）no-op。Y 翻转与缩放均支持。 */
+   /* 只支持全 RGBA 通道、未压缩、非 depth/stencil、可与 RGBA8 互转（见 lg1xx_blit_format_supported）、非负 box 的
+    * 颜色格式转换；其余（Z/S、部分 mask、压缩）no-op。Y 翻转与 x/y 缩放均支持，x 镜像（src 宽度为负）不支持，z 不缩放（src/dst 深度须相等）。 */
    if (info->mask != PIPE_MASK_RGBA ||
        util_format_is_compressed(sfmt) || util_format_is_compressed(dfmt) ||
        util_format_is_depth_or_stencil(sfmt) ||
        util_format_is_depth_or_stencil(dfmt) ||
-       util_format_is_pure_integer(sfmt) || util_format_is_pure_integer(dfmt) ||
-       w <= 0 || info->src.box.height == 0 || d <= 0 ||
+       !lg1xx_blit_format_supported(sfmt, info->src.box.x, w == dst_w && h == dst_h) || !lg1xx_blit_format_supported(dfmt, info->dst.box.x, w == dst_w && h == dst_h) ||
+       info->src.box.width <= 0 || info->src.box.height == 0 || d <= 0 || d != info->dst.box.depth ||
        dst_w <= 0 || info->dst.box.height == 0 ||
        info->src.box.x < 0 || info->src.box.z < 0 ||
        info->dst.box.x < 0 || info->dst.box.y < 0 || info->dst.box.z < 0)
       return;
 
    /* 等 src 最近一次提交落地（fence + dbar + msync，对齐 transfer_map）。 */
-   smap = lg1xx_bo_map_for_read(ctx, sres->bo);
+   smap = lg1xx_bo_map_for_read(ctx, sres->bo, info->src.level);
    if (smap == MAP_FAILED)
       return;
 
@@ -5479,9 +5479,9 @@ lg1xx_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
    for (z = 0; z < d; z++) {
       uint8_t *sbase =
-         smap + (uint64_t)(info->src.box.z + z) * src_layer_stride;
+         smap + lg1xx_surface_layer_offset(info->src.resource, info->src.level, info->src.box.z + z, src_layer_stride);
       uint8_t *dbase =
-         dmap + (uint64_t)(info->dst.box.z + z) * dst_layer_stride;
+         dmap + lg1xx_surface_layer_offset(info->dst.resource, info->dst.level, info->dst.box.z + z, dst_layer_stride);
 
       if (w == dst_w && h == dst_h) {
          for (y = 0; y < h; y++) {
@@ -5982,21 +5982,21 @@ lg1xx_transfer_map(struct pipe_context *pctx,
    transfer->box = *box;
 
    blocksize = util_format_get_blocksize(resource->format);
-   /* T-PITCH-POW2: unify 档也走 `res->stride` —— 对**表面**它是 pow2 行距（与 slot38/SRD 同源）；
+   /* T-PITCH-POW2: unify 档的 level 0 也走 `res->stride` —— 对**表面**它是 pow2 行距（与 slot38/SRD 同源）；
     * 对 **PIPE_BUFFER** 它是创建时设的 `templ->width0`，**不可**走 pad256/pow2
     * （否则 300 B 的 buffer 会报 stride 512 ⇒ 传输语义被改）。 */
-   stride = ((os_get_option("LG1XX_STRIDE_TRUTH") || /* T-PITCH-POW2 */
+   stride = (!level && (os_get_option("LG1XX_STRIDE_TRUTH") || /* T-PITCH-POW2 */
               lg1xx_pitch_unify_enabled()) && lg1xx_resource(resource)->stride) /* T-STRIDE-TRUTH */
                ? lg1xx_resource(resource)->stride /* T-STRIDE-TRUTH */
-               : lg1xx_pad256_stride(resource->format, resource->width0); /* T-STRIDE-TRUTH */
+               : lg1xx_pad256_stride_level(resource->format, u_minify(resource->width0, level), level); /* T-STRIDE-TRUTH */
    layer_stride = util_format_get_2d_size(resource->format, stride,
-                                          resource->height0);
+                                          u_minify(resource->height0, level));
 
    transfer->stride = stride;
    transfer->layer_stride = layer_stride;
 
    *ptransfer = transfer;
-   /* SRD-ALIGN: CPU 写经本指针 ⇒ 该 BO 物理布局变为线性（最后写者胜），
+   /* SRD-ALIGN: CPU 写经本指针 ⇒ 声明整个 BO 为线性（最后写者胜；level>0 也如此，尽管 level 0 未被写），
     * 并同步声明给 DDX/DC。 */
    if (usage & PIPE_MAP_WRITE)
       lg1xx_resource_set_layout(res, LG1XX_SURF_MODE_LINEAR);
@@ -6046,7 +6046,7 @@ lg1xx_transfer_map(struct pipe_context *pctx,
 
    /* Linear layout: offset by layer/row, and x within the block. */
    return (uint8_t *)map +
-          (uint64_t)box->z * layer_stride +
+          lg1xx_surface_layer_offset(resource, level, box->z, layer_stride) +
           (uint64_t)box->y * stride +
           (uint64_t)box->x * blocksize;
 }
@@ -6123,7 +6123,7 @@ lg1xx_texture_subdata(struct pipe_context *pctx,
    map = lg1xx_bo_map(res->bo);
    if (map == MAP_FAILED)
       return;
-   /* SRD-ALIGN: 逐行线性 memcpy ⇒ 该 BO 物理布局变为线性（最后写者胜），
+   /* SRD-ALIGN: 逐行线性 memcpy ⇒ 声明整个 BO 为线性（最后写者胜；level>0 也如此，尽管 level 0 未被写），
     * 并同步声明给 DDX/DC。 */
    lg1xx_resource_set_layout(res, LG1XX_SURF_MODE_LINEAR);
 
@@ -6144,7 +6144,7 @@ lg1xx_texture_subdata(struct pipe_context *pctx,
    for (z = 0; z < box->depth; z++) {
       const uint8_t *srow = (const uint8_t *)data + (uintptr_t)z * layer_stride;
       uint8_t *drow = (uint8_t *)map +
-                      (uint64_t)(box->z + z) * dst_layer_stride;
+                      lg1xx_surface_layer_offset(resource, level, box->z + z, dst_layer_stride);
 
       for (y = 0; y < box->height; y++) {
          memcpy(drow + (uint64_t)(box->y + y) * dst_stride +
