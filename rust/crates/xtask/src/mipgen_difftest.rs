@@ -19,8 +19,7 @@
 //! `libmesa_util.a`, a `LoongArch` thin archive the host `cc` cannot link, so the
 //! harness cross-compiles with the dev env gcc, links `libmesa_util.a` and
 //! `libmesa_util_c11.a` and runs under QEMU, the shape the unit 35a probe
-//! validated. A host run is not possible, a recorded limitation, and the two
-//! depth/stencil clear helpers stay open.
+//! validated. A host run is not possible, a recorded limitation.
 //!
 //! The case matrix covers the 17 color formats of the mirrored set and nine
 //! layer geometries that reach every valid-texel count of the 2x2 window (0, 1,
@@ -249,10 +248,10 @@ fn dst_size(geom: &Geometry) -> usize {
     dh * stride + usize::try_from(STRIDE_PAD).unwrap_or(usize::MAX)
 }
 
-/// The fixed source byte pattern, `(i * 37 + 11) mod 256`, matching the C
+/// The fixed byte pattern, `(i * 37 + 11) mod 256`, matching the C
 /// `unsigned` arithmetic for every index. The low byte comes from `to_le_bytes`,
 /// so there is no `as` conversion and the result is host-endianness independent.
-fn pattern(i: usize) -> u8 {
+pub(crate) fn pattern(i: usize) -> u8 {
     let idx = u32::try_from(i).unwrap_or(u32::MAX);
     idx.wrapping_mul(37).wrapping_add(11).to_le_bytes()[0]
 }

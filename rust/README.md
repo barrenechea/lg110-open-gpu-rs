@@ -36,7 +36,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 Run them on the build host from this directory:
 
 ```bash
-cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, texture differential test, surface differential test, mip generation differential test, arena differential test, readback and winsys differential tests (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
+cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, texture differential test, surface differential test, mip generation differential test, depth-stencil clear differential test, arena differential test, readback and winsys differential tests (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
 cargo xtask uapi-layout         # check the Rust uAPI against both C copies of gsgpu_drm.h
 cargo xtask encoder-difftest    # compare the Rust lg1xx-isa family encoders against the C lg1xx_encoder.c, word for word, on the host
 cargo xtask srd-difftest        # compare the Rust SRD encoders against the C lg1xx_state_map.c SRD encoders, word for word, on the host
@@ -47,6 +47,7 @@ cargo xtask apply-difftest      # compare the Rust apply slot writer against the
 cargo xtask texture-difftest    # compare ten texture and sampler helpers against lg1xx_texture.c on the host
 cargo xtask surface-difftest    # compare the two surface mip layout helpers against lg1xx_surface.h on LoongArch under QEMU
 cargo xtask mipgen-difftest     # compare the surface mip generation helper against lg1xx_surface.h on LoongArch under QEMU
+cargo xtask clear-zs-difftest   # compare the strided depth-stencil clear helper against lg1xx_surface.h on LoongArch under QEMU
 cargo xtask arena-difftest      # compare six arena helpers against lg1xx_arena.c on the host
 cargo xtask readback-difftest   # compare readback helpers and result layout on the host and LoongArch under QEMU
 cargo xtask winsys-difftest     # compare C and Rust winsys records and output on the host and LoongArch under QEMU, plus a threaded VA test on the host
@@ -88,6 +89,19 @@ and the util unpack is only defined for non-block non-depth-stencil formats, so 
 depth/stencil formats are not in the matrix. It checks function results only. It
 does not check Gallium struct layouts, the two depth/stencil clear helpers or
 rendering on hardware.
+
+`clear-zs-difftest` compiles the overlay's `lg1xx_surface.h` with the Mesa source
+and generated headers from `setup.sh`. It cross-compiles for LoongArch, links the
+real `libmesa_util.a` and `libmesa_util_c11.a`, plus `-lm` for `lrint` and `llrint`,
+and runs under QEMU, because the host compiler cannot link the LoongArch thin
+archive. It pins the nine depth-stencil format constants, the clear flags and the
+texture target against the C enums and macros. It compares the whole buffer after
+the strided depth-stencil clear. The matrix crosses the nine whitelisted formats
+with six geometries and seven flag values. It then sweeps seven depths from -0.5 to
+1.5 per format, and adds a no-op control, a level one texel wide, two views whose
+format differs from the resource format and a color bit alone. It checks function
+results only. It does not check Gallium struct layouts, the thin
+`lg1xx_clear_zs_region` wrapper or rendering on hardware.
 
 `arena-difftest` checks the mirrored arena and texture constants against the
 overlay headers. It compares returned GPU addresses and the full 64 KiB map

@@ -16,7 +16,7 @@
 //! cannot link, so the harness cross-compiles with the dev env gcc, links
 //! `libmesa_util.a` and `libmesa_util_c11.a` and runs under QEMU, the shape
 //! the unit 35a probe validated. A host run is not possible, a recorded
-//! limitation, and the other three surface helpers stay open.
+//! limitation.
 //!
 //! The case matrix covers the 26 mirrored formats, nine geometries with odd
 //! sizes, shrinking 3D depth, cube and array faces, and six levels from zero
