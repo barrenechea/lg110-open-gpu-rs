@@ -165,7 +165,7 @@ the fake kernel records and checks the framebuffer address, colors and scissor.
 The attached texture and the four command rings have no CPU backing in this
 case. Submission stays off, so the test stops before pixel readback.
 
-`winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate concurrently without the lock. Only the C reference build for this test uses ThreadSanitizer.
+`winsys-difftest` also checks the VA manager on the host. The harness compares a C run with a lock around VA operations to a concurrent Rust run. It sorts the ioctl records within each map or unmap phase to allow different thread schedules. ThreadSanitizer must report the known race when C workers allocate without the lock. They take turns through a relaxed atomic, so the race cannot corrupt the C lists and crash before the report. Only the C reference build for this test uses ThreadSanitizer.
 
 A separate `winsys-difftest` check calls `lg1xx_winsys_get_fd(NULL)`. The host C reference must report a null member access under UBSan. The Rust shim must return `-1` on the host and with both archives on LoongArch.
 

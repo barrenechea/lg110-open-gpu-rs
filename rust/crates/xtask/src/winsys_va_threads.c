@@ -1,4 +1,5 @@
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +16,8 @@ static uint64_t slots[WORKERS];
 static pthread_barrier_t barrier;
 static pthread_mutex_t control = PTHREAD_MUTEX_INITIALIZER;
 static bool locked;
+static bool ordered;
+static unsigned turns;
 
 static void
 require(bool ok, const char *what)
@@ -32,6 +35,27 @@ sync_workers(void)
    require(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD, "barrier wait");
 }
 
+/* ThreadSanitizer takes no ordering from a relaxed atomic (the mo_relaxed and
+ * IsAcquireOrder tests in GCC's libsanitizer/tsan/tsan_interface_atomic.cpp), so in
+ * ordered mode it reports the race although the calls never overlap. */
+static void
+begin_va_call(unsigned index)
+{
+   if (locked)
+      require(!pthread_mutex_lock(&control), "lock before a VA call");
+   while (ordered && __atomic_load_n(&turns, __ATOMIC_RELAXED) % WORKERS != index)
+      sched_yield();
+}
+
+static void
+end_va_call(void)
+{
+   if (ordered)
+      __atomic_fetch_add(&turns, 1, __ATOMIC_RELAXED);
+   if (locked)
+      require(!pthread_mutex_unlock(&control), "unlock after a VA call");
+}
+
 static void *
 worker(void *arg)
 {
@@ -39,11 +63,9 @@ worker(void *arg)
 
    sync_workers();
    for (unsigned round = 0; round < ROUNDS; round++) {
-      if (locked)
-         require(!pthread_mutex_lock(&control), "lock for allocation");
+      begin_va_call(index);
       uint64_t va = lg1xx_winsys_va_alloc(ws, VA_ALIGNMENT_ANSWER);
-      if (locked)
-         require(!pthread_mutex_unlock(&control), "unlock after allocation");
+      end_va_call();
       slots[index] = va;
       sync_workers();
 
@@ -58,11 +80,9 @@ worker(void *arg)
               lg1xx_bo_va(bo) == va, "VA map");
       sync_workers();
 
-      if (locked)
-         require(!pthread_mutex_lock(&control), "lock for unmap");
+      begin_va_call(index);
       lg1xx_bo_va_unmap(bo, va);
-      if (locked)
-         require(!pthread_mutex_unlock(&control), "unlock after unmap");
+      end_va_call();
       require(lg1xx_bo_va(bo) == 0, "VA unmap");
       sync_workers();
    }
@@ -77,8 +97,9 @@ main(int argc, char **argv)
 
    alarm(30);
    locked = argc == 2 && !strcmp(argv[1], "locked");
-   require(argc == 2 && (locked || !strcmp(argv[1], "concurrent")),
-           "expected locked or concurrent");
+   ordered = argc == 2 && !strcmp(argv[1], "ordered");
+   require(argc == 2 && (locked || ordered || !strcmp(argv[1], "concurrent")),
+           "expected locked, ordered or concurrent");
    require(!setenv("LG1XX_VA_FREE", "1", 1), "set LG1XX_VA_FREE");
    int fd = fake_kernel_open();
    ws = lg1xx_winsys_create(fd);

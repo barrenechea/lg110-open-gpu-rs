@@ -1677,22 +1677,14 @@ fn va_race(stderr: &str) -> bool {
     if !report.starts_with("data race ") || report.contains("WARNING: ThreadSanitizer: ") {
         return false;
     }
-    let Some((body, summary)) = report.split_once("\nSUMMARY: ThreadSanitizer: data race ") else {
+    let Some((_, summary)) = report.split_once("\nSUMMARY: ThreadSanitizer: data race ") else {
         return false;
     };
-    let in_manager = |line: &str| {
-        line.split_whitespace().any(|word| {
-            word.rsplit('/')
-                .next()
-                .is_some_and(|file| file.starts_with("lg1xx_vamgr.c:"))
-        })
-    };
-    summary.lines().next().is_some_and(in_manager)
-        || body
-            .split("\n\n")
-            .take(2)
-            .flat_map(str::lines)
-            .any(|line| line.trim_start().starts_with("#0 ") && in_manager(line))
+    summary
+        .lines()
+        .next()
+        .and_then(|line| line.rsplit('/').next())
+        .is_some_and(|file| file.starts_with("lg1xx_vamgr.c:"))
 }
 
 fn check_va_threads(
@@ -1750,11 +1742,11 @@ fn check_va_threads(
         )
         .into());
     }
-    let (_, unlocked) = run(c, "concurrent")?;
+    let (_, unlocked) = run(c, "ordered")?;
     if unlocked.status.code() != Some(66) || !va_race(&String::from_utf8_lossy(&unlocked.stderr)) {
         return Err(format!(
             "expected a ThreadSanitizer race in lg1xx_vamgr.c: {}",
-            describe(c, "concurrent", &unlocked)
+            describe(c, "ordered", &unlocked)
         )
         .into());
     }
@@ -3061,6 +3053,20 @@ mod tests {
         assert!(!null_fd_report(Some(66), b"", &report.repeat(2)));
         for marker in ["lg1xx_winsys.c", "runtime error", "struct lg1xx_winsys"] {
             assert!(!null_fd_report(Some(66), b"", &report.replace(marker, "")));
+        }
+    }
+
+    #[test]
+    fn va_race_requires_one_race_in_the_c_manager() {
+        let report = "WARNING: ThreadSanitizer: data race (pid=1)\nSUMMARY: ThreadSanitizer: data race /my src/lg1xx_vamgr.c:90:9 in lg1xx_vamgr_alloc\n";
+        assert!(va_race(report));
+        assert!(!va_race(&report.repeat(2)));
+        for (found, other) in [
+            ("lg1xx_vamgr.c", "winsys_va_threads.c"),
+            ("data race (", "heap-use-after-free ("),
+            ("SUMMARY", ""),
+        ] {
+            assert!(!va_race(&report.replace(found, other)));
         }
     }
 
