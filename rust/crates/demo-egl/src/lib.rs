@@ -1,11 +1,15 @@
-//! Surfaceless EGL setup and the OpenGL ES 2.0 calls the demos use.
+//! Surfaceless EGL setup, the OpenGL ES 2.0 calls, and the library loader and output helpers
+//! that the demos share.
 //!
 //! The libraries are opened at run time, as `demos/CORNER.c` and `demos/SHOW.c` do.
 //! The `eglGetProcAddress` calls keep the order of the C, since the EGL library sees them.
 
+use std::env;
 use std::ffi::{CStr, c_char, c_float, c_int, c_uint, c_void};
+use std::fmt::Arguments;
 use std::io::{self, Write as _};
 use std::marker::PhantomData;
+use std::os::unix::ffi::OsStringExt;
 use std::process::ExitCode;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +76,19 @@ pub fn print_line(parts: &[&[u8]]) {
     drop(io::stdout().write_all(&line));
 }
 
+/// Writes one line of text to stdout.
+pub fn print_text(line: Arguments<'_>) {
+    print_line(&[line.to_string().as_bytes()]);
+}
+
+/// Returns the platform name that the demos print.
+#[must_use]
+pub fn platform_name() -> Vec<u8> {
+    env::var_os("LAB_PLATFORM")
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| b"surfaceless".to_vec(), OsStringExt::into_vec)
+}
+
 /// Casts a symbol address to the function pointer type `F`.
 ///
 /// # Safety
@@ -88,9 +105,40 @@ unsafe fn cast_entry<F: Copy>(address: *mut c_void) -> Option<F> {
     Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&address) })
 }
 
-fn open_library(name: &CStr) -> Handle {
-    // SAFETY: the name is a C string. The initializers of a library on the loader path are trusted.
-    unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) }
+#[derive(Debug)]
+pub struct Library {
+    handle: Handle,
+}
+
+impl Library {
+    /// Opens a library for the rest of the process.
+    ///
+    /// # Safety
+    ///
+    /// The initializers of the library must be safe to run.
+    #[must_use]
+    pub unsafe fn open(name: &CStr) -> Option<Self> {
+        // SAFETY: the name is a C string, and the caller vouches for the initializers.
+        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        (!handle.is_null()).then_some(Self { handle })
+    }
+
+    fn symbol(&self, name: &CStr) -> *mut c_void {
+        // SAFETY: the handle comes from dlopen and is never closed.
+        unsafe { libc::dlsym(self.handle, name.as_ptr()) }
+    }
+
+    /// Looks up a function.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be an `extern "C"` function pointer type with the signature of the function
+    /// called `name`.
+    #[must_use]
+    pub unsafe fn entry<F: Copy>(&self, name: &CStr) -> Option<F> {
+        // SAFETY: the caller promises that F is the type of this function.
+        unsafe { cast_entry(self.symbol(name)) }
+    }
 }
 
 fn last_loader_error() -> Vec<u8> {
@@ -105,26 +153,25 @@ fn last_loader_error() -> Vec<u8> {
 
 #[derive(Debug)]
 struct Libraries {
-    egl: Handle,
-    gles: Handle,
+    egl: Library,
+    gles: Option<Library>,
 }
 
 impl Libraries {
     fn open() -> Result<Self, SetupError> {
-        let egl = open_library(c"libEGL.so.1");
-        let gles = open_library(c"libGLESv2.so.2");
-        if egl.is_null() {
-            return Err(SetupError::OpenEgl(last_loader_error()));
-        }
+        // SAFETY: the EGL library of the system is made to be opened by any program.
+        let egl = unsafe { Library::open(c"libEGL.so.1") };
+        // SAFETY: as above, for the OpenGL ES library.
+        let gles = unsafe { Library::open(c"libGLESv2.so.2") };
+        let egl = egl.ok_or_else(|| SetupError::OpenEgl(last_loader_error()))?;
         Ok(Self { egl, gles })
     }
 
     fn symbol(&self, name: &CStr) -> *mut c_void {
-        [self.egl, self.gles]
+        [Some(&self.egl), self.gles.as_ref()]
             .into_iter()
-            .filter(|library| !library.is_null())
-            // SAFETY: the handle comes from dlopen and is never closed.
-            .map(|library| unsafe { libc::dlsym(library, name.as_ptr()) })
+            .flatten()
+            .map(|library| library.symbol(name))
             .find(|address| !address.is_null())
             .unwrap_or(ptr::null_mut())
     }
@@ -410,19 +457,39 @@ impl<'egl> Gl<'egl> {
     #[must_use]
     pub fn read_pixel(&self, y: i32) -> [u8; 4] {
         let mut pixel = [0; 4];
-        // SAFETY: the context is current while it is borrowed, and the buffer holds the pixel.
+        // SAFETY: the buffer holds the pixel.
+        unsafe { self.read_rgba(y, 1, 1, &raw mut pixel) };
+        pixel
+    }
+
+    /// Reads the RGBA pixels of the lowest rows, bottom row first.
+    #[must_use]
+    pub fn read_picture(&self, width: u16, height: u16) -> Vec<[u8; 4]> {
+        let mut pixels = vec![[0; 4]; usize::from(width) * usize::from(height)];
+        // SAFETY: the buffer holds the pixels.
+        unsafe { self.read_rgba(0, width, height, pixels.as_mut_ptr()) };
+        pixels
+    }
+
+    /// Reads RGBA rows from row `y` up.
+    ///
+    /// # Safety
+    ///
+    /// `pixels` must be valid for writes of `width * height` pixels.
+    unsafe fn read_rgba(&self, y: i32, width: u16, height: u16, pixels: *mut [u8; 4]) {
+        // SAFETY: the context is current while it is borrowed. The caller promises that the
+        // buffer holds the pixels, and RGBA rows have no padding.
         unsafe {
             (self.read_pixels)(
                 0,
                 y,
-                1,
-                1,
+                width.into(),
+                height.into(),
                 GL_RGBA,
                 GL_UNSIGNED_BYTE,
-                pixel.as_mut_ptr().cast(),
+                pixels.cast(),
             );
         }
-        pixel
     }
 }
 

@@ -9,40 +9,36 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fmt::Arguments;
 use std::os::unix::ffi::OsStrExt as _;
 use std::process::ExitCode;
 
-use demo_egl::{FramebufferGl, Gl, SetupError, Surfaceless, print_line};
-
-fn print(line: Arguments<'_>) {
-    print_line(&[line.to_string().as_bytes()]);
-}
+use demo_egl::{FramebufferGl, Gl, SetupError, Surfaceless, platform_name, print_line, print_text};
 
 fn print_header() {
-    let platform = env::var_os("LAB_PLATFORM").filter(|name| !name.is_empty());
-    let platform = platform
-        .as_deref()
-        .map_or(&b"surfaceless"[..], |name| name.as_bytes());
     let no_submit = env::var_os("LG1XX_NO_SUBMIT");
     let no_submit = no_submit
         .as_deref()
         .map_or(&b"(unset)"[..], |value| value.as_bytes());
-    print_line(&[b"CORNER plat=", platform, b" LG1XX_NO_SUBMIT=", no_submit]);
+    print_line(&[
+        b"CORNER plat=",
+        &platform_name(),
+        b" LG1XX_NO_SUBMIT=",
+        no_submit,
+    ]);
 }
 
 fn probe(gl: &Gl, label: &str, y: i32) {
     let [red, green, blue, alpha] = gl.read_pixel(y);
-    print(format_args!(
+    print_text(format_args!(
         "  {label} GL(0,{y})=({red},{green},{blue},{alpha})"
     ));
 }
 
 fn run_default_arm(gl: &Gl, framebuffers: &FramebufferGl) {
-    print(format_args!("=== A default-FB 800x800 ==="));
+    print_text(format_args!("=== A default-FB 800x800 ==="));
     framebuffers.bind_default();
     gl.paint_halves(800, 800);
-    print(format_args!(
+    print_text(format_args!(
         "  A expect: low(0)=red (200,50,50)  high(799)=blue (50,50,200)"
     ));
     for y in [0, 399, 799] {
@@ -51,9 +47,9 @@ fn run_default_arm(gl: &Gl, framebuffers: &FramebufferGl) {
 }
 
 fn run_framebuffer_arm(gl: &Gl, framebuffers: &FramebufferGl) {
-    print(format_args!("=== B FBO 256x256 ==="));
+    print_text(format_args!("=== B FBO 256x256 ==="));
     framebuffers.bind_new(256, 256);
-    print(format_args!(
+    print_text(format_args!(
         "  B FBO status=0x{:x} complete={}",
         framebuffers.status(),
         if framebuffers.is_complete() {
@@ -63,7 +59,7 @@ fn run_framebuffer_arm(gl: &Gl, framebuffers: &FramebufferGl) {
         }
     ));
     gl.paint_halves(256, 256);
-    print(format_args!("  B expect: low(0)=red  high(255)=blue"));
+    print_text(format_args!("  B expect: low(0)=red  high(255)=blue"));
     for y in [0, 127, 255] {
         probe(gl, "B", y);
     }
@@ -73,9 +69,9 @@ fn report_gl_errors(framebuffers: &FramebufferGl) -> bool {
     let mut count = 0;
     while let Some(error) = framebuffers.next_error() {
         count += 1;
-        print(format_args!("CORNER LEFTOVER_ERR=0x{error:x}"));
+        print_text(format_args!("CORNER LEFTOVER_ERR=0x{error:x}"));
     }
-    print(format_args!("CORNER FINAL_GL_ERRORS={count}"));
+    print_text(format_args!("CORNER FINAL_GL_ERRORS={count}"));
     count != 0
 }
 
@@ -89,11 +85,11 @@ fn run() -> Result<ExitCode, SetupError> {
     let failed = report_gl_errors(&framebuffers);
     egl.release();
     let verdict = if failed { "RED" } else { "GREEN" };
-    print(format_args!(
+    print_text(format_args!(
         "CORNER_RESULT={verdict} fails={}",
         u8::from(failed)
     ));
-    print(format_args!("CORNER_DONE"));
+    print_text(format_args!("CORNER_DONE"));
     Ok(ExitCode::from(u8::from(failed)))
 }
 

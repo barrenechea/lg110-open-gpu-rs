@@ -1,0 +1,18 @@
+[package]
+name = "show"
+version = "0.1.0"
+description = "Renders with the LG110 off screen and copies the picture into an X window, the port of demos/SHOW.c"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+demo-egl = { path = "../demo-egl" }
+
+[lints]
+workspace = true
