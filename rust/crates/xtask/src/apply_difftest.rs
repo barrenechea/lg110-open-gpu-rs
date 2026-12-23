@@ -64,7 +64,7 @@ const STATE_MAP_DIR: &str = "src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx"
 /// The stub `util/u_debug.h` the harness writes next to the generated `main.c`,
 /// so `lg1xx_state_map.c` finds `debug_get_bool_option`. The `rt_num_bits` gate
 /// reads it, so the stub mirrors the full Mesa `debug_parse_bool_option` parse.
-const STUB_U_DEBUG_H: &str = r#"#ifndef STUB_U_DEBUG_H
+pub(crate) const STUB_U_DEBUG_H: &str = r#"#ifndef STUB_U_DEBUG_H
 #define STUB_U_DEBUG_H
 #include <stdbool.h>
 #include <stdlib.h>

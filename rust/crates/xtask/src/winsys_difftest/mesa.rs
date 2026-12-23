@@ -7,8 +7,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    ARENA_SHIM, CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, READBACK_SHIM, SHIM, SURFACE_SHIM,
-    TEXTURE_SHIM, Target, WINSYS_DIR, device_info,
+    ARENA_SHIM, CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, READBACK_SHIM, SHIM, STATE_SHIM,
+    SURFACE_SHIM, TEXTURE_SHIM, Target, WINSYS_DIR, device_info,
 };
 use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
@@ -112,6 +112,7 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
     let shim = format!("{SHIM}.c");
     let arena_shim = format!("{ARENA_SHIM}.c");
     let readback_shim = format!("{READBACK_SHIM}.c");
+    let state_shim = format!("{STATE_SHIM}.c");
     let surface_shim = format!("{SURFACE_SHIM}.c");
     let texture_shim = format!("{TEXTURE_SHIM}.c");
     for (dir, name) in HEADERS.into_iter().chain([
@@ -137,6 +138,7 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
         (DRV_DIR, "lg1xx_texture.h"),
         (DRV_DIR, arena_shim.as_str()),
         (DRV_DIR, readback_shim.as_str()),
+        (DRV_DIR, state_shim.as_str()),
         (DRV_DIR, surface_shim.as_str()),
         (DRV_DIR, texture_shim.as_str()),
     ]) {
@@ -385,6 +387,10 @@ mod tests {
             (
                 format!("{DRV_DIR}/{READBACK_SHIM}.c"),
                 driver_shim_object(READBACK_SHIM),
+            ),
+            (
+                format!("{DRV_DIR}/{STATE_SHIM}.c"),
+                driver_shim_object(STATE_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{SURFACE_SHIM}.c"),

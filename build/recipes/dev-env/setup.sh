@@ -304,6 +304,7 @@ build_mesa() {
     rm -f -- "${mesa_build:?}/src/gallium/winsys/lg1xx/drm/liblg1xxwinsys.a.p/winsys_shim_rs.c.o"
     rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/arena_shim_rs.c.o"
     rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/readback_shim_rs.c.o"
+    rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/state_shim_rs.c.o"
     rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/surface_shim_rs.c.o"
     rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/texture_shim_rs.c.o"
   fi

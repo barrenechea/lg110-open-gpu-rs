@@ -123,6 +123,8 @@
 //! `lg1xx_arena.c`. The C side creates and destroys the arena, reads the options
 //! and prints the clamp warning.
 //!
+//! Unit 40 adds the draw packet builders of `lg1xx_state.c` in [`state`].
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -158,6 +160,8 @@ use lg1xx_winsys::ctx::Ctx;
 use lg1xx_winsys::device::{Device, DeviceInfo};
 use lg1xx_winsys::fence::{Fence, lg1xx_fence_reference, lg1xx_read_wait_deadline_ns};
 use lg1xx_winsys::submit::{Submit, SubmitSync};
+
+pub mod state;
 
 /// The C-ABI mirror of the C `struct lg1xx_submit_sync` (`lg1xx_winsys.h:392`):
 /// a pointer and a count per syncobj array, the layout the C frontend passes to
@@ -2149,9 +2153,10 @@ pub extern "C" fn lg1xx_rs_texture_pow2_pad(resource_last: u8) -> u32 {
     texture::pow2_pad(resource_last)
 }
 
-/// Return whether a readback gate option turns the gate on.
+/// Return whether a readback or draw packet option turns its gate on.
 ///
-/// Mirrors the C `lg1xx_cb_gate_on` (`lg1xx_readback.c:47`). NULL is off.
+/// Mirrors the C `lg1xx_cb_gate_on` (`lg1xx_readback.c:47`) and `lg1xx_test_env`
+/// (`lg1xx_state.c:27`). NULL is off.
 ///
 /// # Safety
 ///
@@ -2421,10 +2426,16 @@ mod tests {
 
     /// Maps a Rust scalar to its C spelling, the single source the type assert
     /// reads, the `uapi_layout` model.
-    trait CType {
+    pub(crate) trait CType {
         const C_TYPE: &'static str;
     }
 
+    impl CType for u8 {
+        const C_TYPE: &'static str = "uint8_t";
+    }
+    impl CType for f32 {
+        const C_TYPE: &'static str = "float";
+    }
     impl CType for u16 {
         const C_TYPE: &'static str = "uint16_t";
     }
@@ -2443,13 +2454,13 @@ mod tests {
 
     /// Read the C spelling of a field's actual Rust type, so the type assert ties
     /// the header to the Rust type and a divergent edit fails the bound.
-    fn c_type_of<T: CType>(_: &T) -> &'static str {
+    pub(crate) fn c_type_of<T: CType>(_: &T) -> &'static str {
         T::C_TYPE
     }
 
     /// Build the offset and type probe lines for one field of a struct mirror,
     /// the two `_Static_assert` lines every layout check pushes per field.
-    fn field_probe_lines(
+    pub(crate) fn field_probe_lines(
         struct_name: &str,
         field: &str,
         offset: usize,
@@ -2668,7 +2679,7 @@ mod tests {
     }
 
     /// Compiles a layout probe against the header with the host C compiler.
-    fn assert_layout_probe(name: &str, source: &str) {
+    pub(crate) fn assert_layout_probe(name: &str, source: &str) {
         let _lock = lock_fds();
         let probe = std::env::temp_dir().join(name).with_extension("c");
         std::fs::write(&probe, source).expect("write the layout probe");

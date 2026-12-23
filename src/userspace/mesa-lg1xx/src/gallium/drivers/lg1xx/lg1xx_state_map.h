@@ -833,7 +833,7 @@ void lg1xx_state_map_apply_rast(struct lg1xx_draw_state *out,
  * 36/37 证伪）。
  *   (a) 颜色写掩码位**始终构造**（bit30=A、bits[29:27]=R/G/B，RGB 组内位序待捕获）；
  *   (b) blend_enable && !逻辑恒等 时再填 enable/comb/rgb+alpha factor；
- *   (c) blend==NULL 时**一槽不写**（保持 lg1xx_state.c 的既有值）；
+ *   (c) blend==NULL 时**一槽不写**（保持 state_shim_rs.c 的既有值）；
  *   (d) 未捕获的 factor/comb 组合 → 该组按恒等回落（ADD/ONE/ZERO），不臆造。
  * 零回归：默认 colormask=0xf + blend 关 → slot40 恰为既有基值 0x78000000。 */
 void lg1xx_state_map_apply_blend(struct lg1xx_draw_state *out,

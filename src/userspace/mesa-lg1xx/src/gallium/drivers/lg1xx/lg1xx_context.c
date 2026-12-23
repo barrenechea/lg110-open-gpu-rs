@@ -7,7 +7,7 @@
  *
  * M0b scope: create_fs_state/create_vs_state return embedded minimal shader
  * objects (tools/isa/shaders), draw_vbo/clear assemble a real DRAW 0x89 IB via
- * lg1xx_state.c and **submit** the resulting CS by default (updated GOV-0466:
+ * lg1xx_state.h and **submit** the resulting CS by default (updated GOV-0466:
  * `LG1XX_NO_SUBMIT` now defaults to **0**; set `LG1XX_NO_SUBMIT=1` to revert to
  * dump-only, the old M0b behaviour). The only missing replay parameter is the CB surface
  * base (context-init state, reverse-engineered in parallel by the capture lab).
@@ -3713,7 +3713,7 @@ lg1xx_emit_draw_seg(struct lg1xx_context *ctx, unsigned prim, unsigned start,
    /* FS 码长 (slot93 = ((code_bytes+20)<<16)|0x0202) 与 VS 的 :2408 对称：
     * **恒按实际 .text 码长派生**。闭源驱动在所有可核对样本上都精确等于实际
     * FS 码长（32/44/132/144/184B 逐档命中）；我方旧代码只在 LG1XX_FS_BIN 直塞
-    * 或 shader oracle 时给值，其余走 lg1xx_state.c:68 的默认 0x003c0202(40B)，
+    * 或 shader oracle 时给值，其余走 lg1xx_draw_state_init 的默认 0x003c0202(40B)，
     * 而我方 FS 已长到 16dw(64B)（cull/depth 族）乃至 40dw(160B)（m3q 纹理 quad）
     * → 声明值与实际码长失配（全库审计 136 样本：闭源 0 失配 / 我方 15 失配）。
     * 证据与判据见 docs/50-历史/glmark2战役/深度清屏与cull-VS诊断-报告.md §3。 */

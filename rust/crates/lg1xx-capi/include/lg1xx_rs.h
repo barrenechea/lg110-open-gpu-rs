@@ -121,6 +121,9 @@
  * lg1xx_arena.c. The caller creates and destroys the arena, reads the options and
  * prints the clamp warning.
  *
+ * Unit 40 adds the draw packet builders of lg1xx_state.c. The caller reads the
+ * options.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -760,7 +763,8 @@ struct lg1xx_rs_cb_scan {
    bool settled;
 };
 
-/* option is NULL or a NUL-terminated string. NULL is off. */
+/* The rule of the readback and draw packet options. option is NULL or a
+ * NUL-terminated string. NULL is off. */
 bool lg1xx_rs_cb_gate_on(const char *option);
 
 /* Parse a decimal or 0x hexadecimal dword. An invalid text or a NULL pointer
@@ -800,6 +804,90 @@ void lg1xx_rs_arena_write_vbo_descs(uint32_t *map, uint64_t map_size,
  * LG1XX_VS_SRD_ALLATTR_SGPR_ONLY, each NULL or a NUL-terminated string. */
 bool lg1xx_rs_vs_srd_allattr_chain(const char *all, const char *chain_only,
                                    const char *sgpr_only);
+
+/* The fields of struct lg1xx_draw1_params, with the base_va and the srd_format of
+ * its zbuf in place of the pointer. A zbuf_va of 0 means no depth surface. */
+struct lg1xx_rs_draw1_params {
+   float clear_r;
+   float clear_g;
+   float clear_b;
+   float clear_a;
+   uint64_t cb_va;
+   uint64_t vs_va;
+   uint64_t fs_va;
+   uint64_t arena_va;
+   uint32_t cb_width;
+   uint32_t cb_height;
+   uint32_t cb_pitch;
+   uint32_t is_offscreen;
+   uint64_t zbuf_va;
+   uint32_t zbuf_srd_format;
+   uint16_t scissor_min_x;
+   uint16_t scissor_max_x;
+   uint16_t scissor_min_y;
+   uint16_t scissor_max_y;
+   uint8_t scissor_enable;
+   uint32_t cb_srd_format;
+};
+
+/* The results of lg1xx_rb_swap_fix and lg1xx_pitch_unify_enabled, and the options
+ * LG1XX_CLEAR_DBCTRL, LG1XX_PAD_256, LG1XX_PACK_WH_LEGACY, LG1XX_CB_GEOM_HW49 and
+ * LG1XX_PITCH_MIN64. */
+struct lg1xx_rs_draw1_gates {
+   uint32_t rb_swap_fix;
+   bool clear_dbctrl;
+   bool pad_256;
+   bool pack_wh_legacy;
+   bool cb_geom_hw49;
+   bool pitch_unify;
+   bool pitch_min64;
+};
+
+/* slots, or draw2, is NULL or the 128 dwords of a struct lg1xx_draw_state. init,
+ * build_draw1, set_draw1 and build_draw2_tex write all of them. The other entries
+ * need them initialized. A NULL pointer writes nothing. */
+void lg1xx_rs_draw_state_init(uint32_t *slots);
+
+/* clear_ia_bit22 is the option LG1XX_TEST_CLEAR_IA_BIT22. It changes nothing. */
+void lg1xx_rs_draw_state_set_initiator(uint32_t *slots, uint32_t prim,
+                                       uint32_t num_attrs, uint32_t varying,
+                                       bool clear_ia_bit22);
+void lg1xx_rs_draw_state_set_vertex_count(uint32_t *slots, uint32_t n);
+
+/* A lo_slot above 126 writes nothing. */
+void lg1xx_rs_draw_state_set_va(uint32_t *slots, uint32_t lo_slot, uint64_t va);
+void lg1xx_rs_draw_state_set_desc_table(uint32_t *slots, uint64_t arena_va);
+void lg1xx_rs_draw_state_set_event_va(uint32_t *slots, uint64_t va1, uint64_t va2);
+void lg1xx_rs_draw_state_set_x11_patches(uint32_t *slots, uint64_t cb_va);
+void lg1xx_rs_draw_state_build_draw1(uint32_t *slots,
+                                     const struct lg1xx_rs_draw1_params *params,
+                                     const struct lg1xx_rs_draw1_gates *gates);
+void lg1xx_rs_draw_state_set_draw1(uint32_t *slots, uint64_t arena_va,
+                                   uint64_t event1_va, uint64_t event2_va,
+                                   uint64_t cb_va,
+                                   const struct lg1xx_rs_draw1_gates *gates);
+
+/* rb_swap_fix is the result of lg1xx_rb_swap_fix. */
+void lg1xx_rs_draw_state_build_draw2_tex(uint32_t *slots, uint64_t cb_va,
+                                         uint64_t vs_va, uint64_t fs_va,
+                                         uint64_t arena_va, uint32_t vertex_count,
+                                         uint32_t rb_swap_fix);
+
+/* The emit entries return the number of dwords they write, 130, 144, 272 and 272.
+ * A smaller max_dw or a NULL pointer writes nothing and returns 0. out holds max_dw
+ * dwords, which may be uninitialized and must not overlap an input. */
+uint32_t lg1xx_rs_draw_state_emit(const uint32_t *slots, uint32_t *out, uint32_t max_dw);
+uint32_t lg1xx_rs_draw_state_emit_ib(const uint32_t *slots, uint32_t *out,
+                                     uint32_t max_dw);
+uint32_t lg1xx_rs_draw_state_emit_ib_dual(const uint32_t *draw2, uint64_t arena_va,
+                                          uint64_t event1_va, uint64_t event2_va,
+                                          uint64_t cb_va, uint32_t *out,
+                                          uint32_t max_dw,
+                                          const struct lg1xx_rs_draw1_gates *gates);
+uint32_t lg1xx_rs_draw_state_emit_ib_dual_tex(const uint32_t *draw2,
+                                              const struct lg1xx_rs_draw1_params *draw1,
+                                              uint32_t *out, uint32_t max_dw,
+                                              const struct lg1xx_rs_draw1_gates *gates);
 
 #ifdef __cplusplus
 }

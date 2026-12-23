@@ -3,8 +3,8 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * DRAW 0x89 state-block builder (pure C, no gallium/winsys dependency so it
- * can be unit-tested standalone against tools/drm/capture/ib_000001.bin).
+ * DRAW 0x89 state-block builder. state_shim_rs.c defines these functions in the
+ * driver and calls Rust. lg1xx_state.c is the C reference.
  *
  * Command layout (docs/命令流捕获分析.md §3/§4/§9):
  *
@@ -168,7 +168,7 @@ lg1xx_tex_unit_sampler_off_at(uint32_t base, unsigned unit)
  *   clear/present DRAW（initiator 0x41010f00）三档恒 0x00c01001，slot26/28 三档
  *   恒 0、slot40 三档恒 0x78000000。
  * ⚠ **slot 20 就是 LG1XX_SLOT_CB_BASE_LO**（CB 基址/光栅控制混合 dword）：
- *   基值由 lg1xx_state.c 设置（几何 DRAW set_x11_patches=0x30800000、
+ *   基值由 state_shim_rs.c 设置（几何 DRAW set_x11_patches=0x30800000、
  *   headless init=0x20800000、clear build_draw1=0x00c01001），剔除位必须
  *   **OR 进已有基值**，绝不能覆盖（否则打飞 CB 基址 → 野 VA）。
  * 交叉印证：既有 glmark2_closed_vec3 mesh DRAW slot20=0x30800100（当年 shading

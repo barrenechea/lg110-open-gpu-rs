@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::super::{ARENA_SHIM, OVERLAY_DIR, READBACK_SHIM, SURFACE_SHIM, TEXTURE_SHIM};
+use super::super::{
+    ARENA_SHIM, OVERLAY_DIR, READBACK_SHIM, STATE_SHIM, SURFACE_SHIM, TEXTURE_SHIM,
+};
 use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, mesa, record_command};
 use crate::parity::{DRV_DIR, MESA_BUILD};
 use crate::{Paths, capture_stdout};
@@ -20,6 +22,8 @@ const C_SYMBOLS: [&str; 3] = [
     "lg1xx_tex_format_specs",
     "lg1xx_cb_read_impl",
 ];
+// No symbol tells these C files from their shims, so Mesa must not hold their objects.
+const C_ONLY_UNITS: [&str; 2] = ["lg1xx_arena", "lg1xx_state"];
 const ARENA_CALLS: &[&str] = &[
     "lg1xx_rs_arena_rebase_imported",
     "lg1xx_rs_arena_write_shader",
@@ -31,6 +35,22 @@ const READBACK_CALLS: &[&str] = &[
     "lg1xx_rs_cb_gate_on",
     "lg1xx_rs_cb_read_parse_dw",
     "lg1xx_rs_cb_scan",
+];
+const STATE_CALLS: &[&str] = &[
+    "lg1xx_rs_draw_state_build_draw1",
+    "lg1xx_rs_draw_state_build_draw2_tex",
+    "lg1xx_rs_draw_state_emit",
+    "lg1xx_rs_draw_state_emit_ib",
+    "lg1xx_rs_draw_state_emit_ib_dual",
+    "lg1xx_rs_draw_state_emit_ib_dual_tex",
+    "lg1xx_rs_draw_state_init",
+    "lg1xx_rs_draw_state_set_desc_table",
+    "lg1xx_rs_draw_state_set_draw1",
+    "lg1xx_rs_draw_state_set_event_va",
+    "lg1xx_rs_draw_state_set_initiator",
+    "lg1xx_rs_draw_state_set_va",
+    "lg1xx_rs_draw_state_set_vertex_count",
+    "lg1xx_rs_draw_state_set_x11_patches",
 ];
 const SURFACE_CALLS: &[&str] = &[
     "lg1xx_rs_clear_zs_region_strided",
@@ -54,6 +74,7 @@ const TEXTURE_CALLS: &[&str] = &[
 struct Run {
     mode: &'static str,
     env: &'static [(&'static str, &'static str)],
+    ib: Option<usize>,
     calls: &'static [&'static str],
 }
 
@@ -67,34 +88,56 @@ impl Run {
     }
 }
 
-const RUNS: [Run; 28] = [
+const TEXTURE_ROUTE_CALLS: &[&str] = &[
+    "layout_offset_1 0x4000",
+    "layout_offset_1 0x4000",
+    "layout_tex_image_84 0xa00000000",
+    "layout_tex_image_84 0xa00000000",
+    "layout_tex_last_level_66307 0x2",
+    "layout_tex_last_level_66307 0x2",
+    "layout_tex_mip_filter_1 0x8000000",
+    "layout_tex_mip_filter_1 0x8000000",
+    "layout_tex_pow2_pad_3 0x1",
+    "layout_tex_pow2_pad_3 0x1",
+    "layout_tex_wrap_2 0x2",
+    "layout_tex_wrap_2 0x2",
+    "layout_tex_wrap_3 0x3",
+    "layout_tex_wrap_3 0x3",
+    "layout_tex_wrap_4 0x4",
+    "layout_tex_wrap_4 0x4",
+    "layout_tex_xy_filter_1 0x400000",
+    "layout_tex_xy_filter_1 0x400000",
+];
+const ARENA_ROUTE_CALLS: &[&str] = &[
+    "layout_arena_224 0x3000ca800",
+    "layout_arena_232 0xf3000000f1",
+    "layout_arena_240 0x3000cac00",
+    "layout_arena_248 0x5300000051",
+    "layout_arena_5888 0x200003000c0000",
+    "layout_arena_5896 0x5f22c00001000",
+    "layout_arena_5904 0x200003000c0008",
+    "layout_arena_5920 0x200003000c0010",
+    "layout_arena_5936 0x200003000c0018",
+    "layout_arena_5944 0x6f3ac00000fe8",
+    "layout_arena_10240 0xf5000002f5000001",
+    "layout_arena_10248 0xf5000003",
+    "layout_arena_11264 0x0",
+    "layout_arena_11280 0x5500000655000005",
+    "layout_arena_va 0x3000c8000",
+    "layout_arena_hash 0xf6e10897e380c7a9",
+];
+
+const RUNS: [Run; 30] = [
     Run {
         mode: "layout-texture",
         env: &[],
-        calls: &[
-            "layout_offset_1 0x4000",
-            "layout_offset_1 0x4000",
-            "layout_tex_image_84 0xa00000000",
-            "layout_tex_image_84 0xa00000000",
-            "layout_tex_last_level_66307 0x2",
-            "layout_tex_last_level_66307 0x2",
-            "layout_tex_mip_filter_1 0x8000000",
-            "layout_tex_mip_filter_1 0x8000000",
-            "layout_tex_pow2_pad_3 0x1",
-            "layout_tex_pow2_pad_3 0x1",
-            "layout_tex_wrap_2 0x2",
-            "layout_tex_wrap_2 0x2",
-            "layout_tex_wrap_3 0x3",
-            "layout_tex_wrap_3 0x3",
-            "layout_tex_wrap_4 0x4",
-            "layout_tex_wrap_4 0x4",
-            "layout_tex_xy_filter_1 0x400000",
-            "layout_tex_xy_filter_1 0x400000",
-        ],
+        ib: None,
+        calls: TEXTURE_ROUTE_CALLS,
     },
     Run {
         mode: "layout-texture",
         env: &[("LG1XX_CLOSED_SRD", "1")],
+        ib: None,
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
@@ -109,6 +152,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-texture",
         env: &[("LG1XX_SAMP_FILTER", "0")],
+        ib: None,
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
@@ -133,6 +177,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-texture",
         env: &[("LG1XX_DRAW1_TEX", "1"), ("LG1XX_TRACE", "1")],
+        ib: Some(144),
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
@@ -159,11 +204,13 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-texture",
         env: &[("LG1XX_DRAW1_TEX_MUBUF", "1")],
+        ib: Some(144),
         calls: &["layout_tex_srd_84 0x50fac"],
     },
     Run {
         mode: "layout-texture-z16",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_1 0x2000",
             "layout_offset_1 0x2000",
@@ -190,6 +237,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-texture-depth",
         env: &[("LG1XX_TRACE", "1"), ("LG1XX_SAMP_FILTER", "0")],
+        ib: None,
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
@@ -219,6 +267,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-clear-level",
         env: &[],
+        ib: None,
         calls: &[
             "layout_clear_size 0x8000",
             "layout_clear_level 0x1",
@@ -232,6 +281,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-clear-padded",
         env: &[("LG1XX_PAD_256", "1")],
+        ib: None,
         calls: &[
             "layout_clear_size 0x8000",
             "layout_clear_level 0x0",
@@ -245,6 +295,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-clear-tiled",
         env: &[("LG1XX_DEPTH_CLEAR_TILED", "1")],
+        ib: None,
         calls: &[
             "layout_offset_0 0x0",
             "layout_offset_0 0x0",
@@ -262,6 +313,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-clear-tiled-merge",
         env: &[("LG1XX_DEPTH_CLEAR_TILED", "1"), ("MALLOC_PERTURB_", "165")],
+        ib: None,
         calls: &[
             "layout_offset_0 0x0",
             "layout_offset_0 0x0",
@@ -279,6 +331,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-clear-tiled-view",
         env: &[("LG1XX_DEPTH_CLEAR_TILED", "1")],
+        ib: None,
         calls: &[
             "layout_offset_0 0x0",
             "layout_offset_0 0x0",
@@ -296,6 +349,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-clear-narrow",
         env: &[("LG1XX_DEPTH_CLEAR_TILED", "1")],
+        ib: None,
         calls: &[
             "layout_offset_0 0x0",
             "layout_stride_0 0x3000",
@@ -311,6 +365,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-mipmap",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_1 0xc000",
             "layout_offset_0 0x0",
@@ -358,6 +413,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-mipmap-integer",
         env: &[],
+        ib: None,
         calls: &[
             "layout_mip_result 0x0",
             "layout_mip_result 0x0",
@@ -367,6 +423,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-mipmap-2x1",
         env: &[],
+        ib: None,
         calls: &[
             "layout_mip_result 0x0",
             "layout_mip_result 0x0",
@@ -376,6 +433,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-access-subdata",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_3 0x7e00",
             "layout_offset_3 0x7e00",
@@ -387,6 +445,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-access-map",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_1 0x6000",
             "layout_access_stride 0x80",
@@ -409,6 +468,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-access-copy",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_1 0x6000",
             "layout_offset_3 0x7e00",
@@ -435,6 +495,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-access-buffer",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_3 0x7e00",
             "layout_offset_3 0x7e00",
@@ -450,6 +511,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-access-blit",
         env: &[],
+        ib: None,
         calls: &[
             "layout_offset_0 0x0",
             "layout_offset_1 0x6000",
@@ -484,6 +546,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-access-refuse",
         env: &[],
+        ib: None,
         calls: &[
             "layout_access_sleeps 0x0",
             "layout_access_size 0x7f80",
@@ -493,6 +556,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-readback",
         env: &[("LG1XX_NO_SUBMIT", "0"), ("LG1XX_CLEAR_READBACK", "1")],
+        ib: None,
         calls: &[
             "layout_read_nonzero 0x10000",
             "layout_read_total 0x10000",
@@ -507,6 +571,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-readback",
         env: &[("LG1XX_NO_SUBMIT", "0"), ("LG1XX_CB_READ", "1")],
+        ib: None,
         calls: &[
             "layout_read_nonzero 0x10000",
             "layout_read_total 0x10000",
@@ -517,28 +582,13 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-arena",
         env: &[],
-        calls: &[
-            "layout_arena_224 0x3000ca800",
-            "layout_arena_232 0xf3000000f1",
-            "layout_arena_240 0x3000cac00",
-            "layout_arena_248 0x5300000051",
-            "layout_arena_5888 0x200003000c0000",
-            "layout_arena_5896 0x5f22c00001000",
-            "layout_arena_5904 0x200003000c0008",
-            "layout_arena_5920 0x200003000c0010",
-            "layout_arena_5936 0x200003000c0018",
-            "layout_arena_5944 0x6f3ac00000fe8",
-            "layout_arena_10240 0xf5000002f5000001",
-            "layout_arena_10248 0xf5000003",
-            "layout_arena_11264 0x0",
-            "layout_arena_11280 0x5500000655000005",
-            "layout_arena_va 0x3000c8000",
-            "layout_arena_hash 0xf6e10897e380c7a9",
-        ],
+        ib: Some(144),
+        calls: ARENA_ROUTE_CALLS,
     },
     Run {
         mode: "layout-arena",
         env: &[("LG1XX_VS_SRD_SGPR_ALLATTR", "0")],
+        ib: None,
         calls: &[
             "layout_arena_224 0x3000ca800",
             "layout_arena_232 0xf3000000f1",
@@ -561,6 +611,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-arena-import",
         env: &[],
+        ib: None,
         calls: &[
             "layout_arena_224 0x1000cbc00",
             "layout_arena_232 0x76c90bcbd891921a",
@@ -583,6 +634,7 @@ const RUNS: [Run; 28] = [
     Run {
         mode: "layout-arena-quad",
         env: &[("LG1XX_DRAW2_TEX", "1")],
+        ib: Some(144),
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
@@ -620,6 +672,18 @@ const RUNS: [Run; 28] = [
             "layout_tex_xy_filter_1 0x400000",
         ],
     },
+    Run {
+        mode: "layout-texture",
+        env: &[("LG1XX_DRAW2_TEX", "1"), ("LG1XX_DRAW2_DUAL", "1")],
+        ib: Some(272),
+        calls: TEXTURE_ROUTE_CALLS,
+    },
+    Run {
+        mode: "layout-arena",
+        env: &[("LG1XX_WITH_DUAL", "1")],
+        ib: Some(272),
+        calls: ARENA_ROUTE_CALLS,
+    },
 ];
 
 /// Compiles the route driver and the C definitions of the shim functions.
@@ -628,7 +692,7 @@ pub(super) fn compile_objects(
     flags: &[String],
     sources: &Path,
     objects: &Path,
-) -> Result<(PathBuf, [PathBuf; 4]), Box<dyn Error>> {
+) -> Result<(PathBuf, [PathBuf; 5]), Box<dyn Error>> {
     let build = |name: &str, body: &str| -> Result<PathBuf, Box<dyn Error>> {
         let source = sources.join(name);
         let object = objects.join(name).with_extension("o");
@@ -649,6 +713,7 @@ pub(super) fn compile_objects(
             build_reference("lg1xx_texture.c")?,
             build_reference("lg1xx_readback.c")?,
             build_reference("lg1xx_arena.c")?,
+            build_reference("lg1xx_state.c")?,
         ],
     ))
 }
@@ -679,15 +744,47 @@ fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_run(paths: &Paths, work: &Path, binary: &Path, run: &Run) -> Result<(), Box<dyn Error>> {
+/// Checks the calls of one run and returns its IB dump when the run compares it.
+fn check_run(
+    paths: &Paths,
+    work: &Path,
+    binary: &Path,
+    run: &Run,
+) -> Result<Option<String>, Box<dyn Error>> {
     let (mut command, record) = record_command(paths, TARGET, work, binary, run.mode)?;
+    let dump = record.with_extension("ib");
+    let dump_file = if run.ib.is_some() {
+        if dump.exists() {
+            fs::remove_file(&dump)?;
+        }
+        dump.as_path()
+    } else {
+        Path::new("/dev/null")
+    };
     command
         .env("LG1XX_NO_SUBMIT", "1")
-        .env("LG1XX_IB_DUMP_FILE", "/dev/null")
+        .env("LG1XX_IB_DUMP_FILE", dump_file)
         .envs(run.env.iter().copied());
     capture_stdout(command)?;
     let text = fs::read_to_string(&record).map_err(|e| format!("{}: {e}", record.display()))?;
-    Ok(check_calls(&text, run.calls)?)
+    check_calls(&text, run.calls)?;
+    let Some(dwords) = run.ib else {
+        return Ok(None);
+    };
+    let ib = fs::read_to_string(&dump).map_err(|e| format!("{}: {e}", dump.display()))?;
+    let lines = ib.lines().count();
+    if lines != dwords {
+        return Err(format!("expected {dwords} IB dwords, got {lines}").into());
+    }
+    Ok(Some(ib))
+}
+
+fn compare_ibs(c: &str, rust: &str) -> Result<(), String> {
+    if c == rust {
+        return Ok(());
+    }
+    let lines = c.lines().zip(rust.lines()).find(|(c, rust)| c != rust);
+    Err(format!("the IBs differ, first C and Mesa line: {lines:?}"))
 }
 
 /// Fails unless Mesa's shim object calls each Rust helper.
@@ -715,36 +812,45 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         check_side(paths, TARGET, c, symbol, RUST_SIDE_SYMBOL)?;
         check_side(paths, TARGET, rust, RUST_SIDE_SYMBOL, symbol)?;
     }
-    let object = paths
-        .repo
-        .join(MESA_BUILD)
-        .join(mesa::driver_shim_object("lg1xx_arena"));
-    // GCC inlines the only name that lg1xx_arena.c does not share with the shim.
-    if object.exists() {
-        return Err(format!("Mesa also builds the C arena: {}", object.display()).into());
+    for unit in C_ONLY_UNITS {
+        let object = paths
+            .repo
+            .join(MESA_BUILD)
+            .join(mesa::driver_shim_object(unit));
+        if object.exists() {
+            return Err(format!("Mesa also builds the C file: {}", object.display()).into());
+        }
     }
     check_shim(paths, ARENA_SHIM, ARENA_CALLS)?;
     check_shim(paths, READBACK_SHIM, READBACK_CALLS)?;
+    check_shim(paths, STATE_SHIM, STATE_CALLS)?;
     check_shim(paths, SURFACE_SHIM, SURFACE_CALLS)?;
     check_shim(paths, TEXTURE_SHIM, TEXTURE_CALLS)?;
     let mut errors = Vec::new();
-    for binary in [c, rust] {
-        for run in &RUNS {
-            if let Err(err) = check_run(paths, work, binary, run) {
-                errors.push(format!(
+    for run in &RUNS {
+        let mut dumps = Vec::new();
+        for binary in [c, rust] {
+            match check_run(paths, work, binary, run) {
+                Ok(dump) => dumps.push(dump),
+                Err(err) => errors.push(format!(
                     "{} {} {}: {err}",
                     binary.display(),
                     run.mode,
                     run.label()
-                ));
+                )),
             }
+        }
+        if let [Some(c_ib), Some(rust_ib)] = &dumps[..]
+            && let Err(err) = compare_ibs(c_ib, rust_ib)
+        {
+            errors.push(format!("{} {}: {err}", run.mode, run.label()));
         }
     }
     if !errors.is_empty() {
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping, color buffer readback and arena calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping, color buffer readback, arena calls and draw packets match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())

@@ -22,6 +22,7 @@ const C_UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
 const SHIM: &str = "winsys_shim_rs";
 pub(super) const ARENA_SHIM: &str = "arena_shim_rs";
 pub(super) const READBACK_SHIM: &str = "readback_shim_rs";
+pub(super) const STATE_SHIM: &str = "state_shim_rs";
 pub(super) const SURFACE_SHIM: &str = "surface_shim_rs";
 pub(super) const TEXTURE_SHIM: &str = "texture_shim_rs";
 pub(super) const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
@@ -1044,20 +1045,20 @@ const SCENARIOS: &[Scenario] = &[
 ];
 
 #[derive(Clone, Copy, Debug)]
-enum Target {
+pub(super) enum Target {
     Host,
     LoongArch,
 }
 
 impl Target {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Target::Host => "host",
             Target::LoongArch => "loongarch64",
         }
     }
 
-    fn cc(self, paths: &Paths) -> PathBuf {
+    pub(super) fn cc(self, paths: &Paths) -> PathBuf {
         match self {
             Target::Host => PathBuf::from(HOST_CC),
             Target::LoongArch => paths.cross_gcc(),
@@ -1071,7 +1072,7 @@ impl Target {
         }
     }
 
-    fn run_command(self, binary: &Path, paths: &Paths) -> Command {
+    pub(super) fn run_command(self, binary: &Path, paths: &Paths) -> Command {
         match self {
             Target::Host => Command::new(binary),
             Target::LoongArch => paths.qemu_command(binary),
@@ -1118,7 +1119,10 @@ fn run_cargo(mut command: Command) -> Result<Output, Box<dyn Error>> {
 }
 
 /// Builds the capi staticlib for one target and returns it with its native libs.
-fn build_capi(paths: &Paths, target: Target) -> Result<(PathBuf, Vec<String>), Box<dyn Error>> {
+pub(super) fn build_capi(
+    paths: &Paths,
+    target: Target,
+) -> Result<(PathBuf, Vec<String>), Box<dyn Error>> {
     let mut args = vec![
         "rustc",
         "-p",
