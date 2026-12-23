@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import os, sys, struct, hashlib, subprocess, filecmp, glob, json, shutil, tempfile, configparser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gate_hashes import sha256, blob_entry
+from gate_hashes import sha256, blob_entry, closed_files
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -25,7 +25,7 @@ PATHS = {
     'recipes':    'build/recipes/build-recipes',
     'ddx':        'bridge/ddx/vendor-src',
     'kgpl':       'vendor/kernel-gpl/loonggpu-1.0.2',
-    'vmcomp':     'vendor/proprietary/libloong-gpucomp.so.1',
+    'closed':     'vendor/proprietary',
     'firmware':   'firmware',
 }
 P = {k: os.path.join(ROOT, v) for k, v in PATHS.items()}
@@ -74,11 +74,11 @@ except Exception as e:
 
 INSTBITS_VADDR = 0x1f8f530
 try:
-    blob = elf_vaddr_to_off(P['vmcomp'], INSTBITS_VADDR, 3669*8)
+    vmcomp = next(c.file for c in closed_files() if 'A2' in c.needed_by); blob = elf_vaddr_to_off(os.path.join(P['closed'], vmcomp), INSTBITS_VADDR, 3669*8)
     live = list(struct.unpack('<3669Q', blob))
     mism = [(r[0], r[1], live[r[0]]) for r in rows if r[1] != live[r[0]]]
     rec('A2-instbits-recompute', 'PASS' if len(rows) == 3669 and not mism else 'FAIL',
-        f"recomputed {len(rows)}/3669 from {PATHS['vmcomp']} @{INSTBITS_VADDR:#x}, mismatch={len(mism)}")
+        f"recomputed {len(rows)}/3669 from {PATHS['closed']}/{vmcomp} @{INSTBITS_VADDR:#x}, mismatch={len(mism)}")
 except Exception as e:
     rec('A2-instbits-recompute', 'FAIL', repr(e))
 

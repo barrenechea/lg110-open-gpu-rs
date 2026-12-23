@@ -1,0 +1,12 @@
+# libdrm_gsgpu.so.1.0.0 has no copy in vendor/proprietary, so it has no blob id here.
+# needed_by: the gates that fail when the file is absent. H1 to H3 use every row.
+# open_trees: H2 allows the name there. bridge/libdrm-gsgpu and its Rust port rust/crates/drm-gsgpu are an open libdrm_gsgpu under the closed library's name, and the DDX links it.
+# file	sha256	blob	needed_by	open_trees
+libloong-gpucomp.so.1	f8651e3eae63ba76fe7684d3f4fdeb73cecfacc8e0baf3ca5fbb8561c6b82d99	3d490be80c9e62b5b4f9d2c7125dfa319a7c22c3	A2,H3	-
+libldrm.so.1.0.0	55dfc197cf88575542121f13a7932a18a4a2eb6e51a918deae86efe1049995f6	f74cd8beb44ab9bcf482f5139d16afb8831ef9f4	-	-
+libgsgpu_glapi.so.0.0.0	b04f00255f9d04a482342ef0c1394546f1fb8851fbbc8ba315143a78f7894ae7	b40f2b75c25c712fbfa8085760a883e8042c90db	-	-
+libdrm_gsgpu.so.1.0.0	0dbd85421a036636b814c6748f9a9fd26280e242d2984e424d7cb477660508cf	-	-	bridge/libdrm-gsgpu,bridge/ddx/vendor-src,rust/crates/drm-gsgpu
+libEGL_gsgpu.so.0.0.0	f6fc789dfc60a9a2a53a9ba893768961caac24603aaff0d631219dd3333b537f	e2c2eb015f7995385b6bfb89df2cb804c56faaca	-	-
+libGLX_gsgpu.so.0.0.0	dd468d5a7c1b2f09a18af4f6538030117de27108e615862eecd8bf95f9042e89	ce3d1c0be789f856c7f94005ce02fcb18a2ee62e	-	-
+gsgpu_dri.so	aff7101ab877db0026fa0f8274e03a579f1b4fd2c16fabe2478d08f224d0da0a	a49a34273ea4fa39e52888ac5b6580ca87e1bcae	H3	-
+gsgpu_gbm.so	e6534898cfcffa42ffbaf123646ab9221a4b7fa3288ad7c149c4427a6514c7e0	0b1844efc1efb02b3212fbf736429a2c8d14591c	-	-
