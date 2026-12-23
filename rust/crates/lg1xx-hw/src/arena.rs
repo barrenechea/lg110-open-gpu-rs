@@ -1,56 +1,16 @@
 //! The LG110 descriptor and constant arena.
 //!
-//! This module ports the `lg1xx_arena.c` accessors and write functions block
-//! for block, C `:89` to `:316`, the descriptor and constant arena the context
-//! writes shader code, shader resource descriptors, VBO vertex-fetch SRDs and
-//! rebased imported VAs into. The create (`:36` to `:70`), destroy (`:72` to
-//! `:87`) and bo (`:95` to `:99`) functions need the winsys and land with the
-//! winsys slice (P6). The declarations are at `lg1xx_arena.h:50` to `:105`. The
-//! functions are called from `lg1xx_context.c` at the arena create (`:238`), the
-//! rebase of an imported snapshot (`:258`), the shader and descriptor writes
-//! (`:275`, `:277`, `:281`, `:283`), the VBO SRD writes (`:3194`, `:3885`) and
-//! the arena destroy (`:7252`).
+//! This module ports the write functions of `lg1xx_arena.c`: shader code, shader
+//! resource descriptors, VBO vertex-fetch SRDs and the rebase of an imported
+//! snapshot. `arena_shim_rs.c` in the driver keeps the creation, destruction and
+//! accessors, reads the env options, prints the clamp warning and calls these
+//! functions through `lg1xx-capi`.
 //!
-//! # Mirror design
-//!
-//! `lg1xx-hw` is `no_std` with `forbid(unsafe_code)` and depends only on the
-//! workspace parse crate `lg1xx-knobs`, so it cannot link the winsys.
-//! The C `struct lg1xx_arena` (C: `lg1xx_arena.h:42`) carries a
-//! `struct lg1xx_winsys *ws`, a `struct lg1xx_bo *bo`, a `void *map`,
-//! a `uint64_t va` and a `uint64_t size`. The write functions read only `map`,
-//! `va` and `size`, so [`Arena`] is the subset mirror of those three fields, with
-//! the CPU mapping carried as a `&mut [u32]` slice, the view every C arena
-//! function casts the map to (`(uint32_t *)((uint8_t *)arena->map + offset)`).
-//! The `ws` and `bo` fields and the `create`, `destroy` and `bo` functions need
-//! the winsys BO type, so they land with the winsys slice (P6), recorded in
-//! `RUST_PORT.md`.
-//!
-//! The C `struct lg1xx_shader` (C: `lg1xx_shader.h:37`) is a large CSO. The
-//! arena functions read only `code`, `code_size` and `config`, so [`Shader`] is
-//! the subset mirror of those fields, `code` the `const uint32_t *` as `&[u32]`.
-//!
-//! The C `static` `lg1xx_vs_srd_allattr_chain` (C: `lg1xx_arena.c:183`) reads
-//! three env knobs and is not ported here. The crate cannot read env, so
-//! [`Arena::write_vbo_descs`] takes the resolved `allattr_chain` bool as a
-//! parameter, the gate-as-parameter shape of the SRD and apply slices, and the
-//! caller resolves the knob, the context slice (P7) or the knob table. The C
-//! truth table is recorded in the [`Arena::write_vbo_descs`] doc. The C
-//! `static bool warned` plus `fprintf` one-shot warning has no `no_std` stderr
-//! sink, so the warning is dropped and the clamp it guards stays, the
-//! `lg1xx-compiler-core` precedent for a diagnostic without a sink.
-//!
-//! The five `_Static_assert` at C `lg1xx_arena.c:22` to `:34` become the
-//! `const _: () = assert!(...)` checks below the `LG1XX_TEX_UNIT_*` constants,
-//! which pin the arena offsets against those values at `lg1xx_state.h:109` to
-//! `:112` and `:117`.
-//!
-//! The C trusts the caller for the map size, the offset alignment and the
-//! attribute array lengths. The port documents the same trusts. A map-size or
-//! array-length violation panics on the slice index instead of reading out of
-//! bounds like the C, the fix-UB policy in `RUST_PORT.md` 4.3, matching the
-//! detile and `emit` precedents. The alignment trust is exact, not a panic: the
-//! `dword` helper divides the offset by 4, and every call site offset is a
-//! multiple of `0x10`, so the division is exact.
+//! The C trusts the caller for the map size. Here a block that does not fit in the
+//! map is skipped, the memory safety rule of `RUST_PORT.md` 4.3. In the driver only
+//! a shader can be that large. The byte offsets are multiples of 4, as in the C.
+
+use lg1xx_knobs::{first_byte_zero, truthy_first_char};
 
 /// The shader `.text` area offset. C: `lg1xx_arena.h:23`
 /// `LG1XX_ARENA_SHADER_CODE_OFFSET 0x2800`.
@@ -99,7 +59,7 @@ pub const ARENA_SAMP_SRD_OFFSET: u32 = 0x3430;
 /// The attribute descriptor chain slot cap, the T-VS-SRD-SGPR-ALLATTR clamp. C:
 /// `lg1xx_arena.c:172` `LG1XX_ARENA_VBO_DESC_MAX 8u`. The C comment records 8 is
 /// a margin over the 4-attribute floor the shader expectation implies.
-const ARENA_VBO_DESC_MAX: u32 = 8;
+pub const ARENA_VBO_DESC_MAX: u32 = 8;
 
 /// The closed-source arena VA base, the imported snapshot base. C:
 /// `lg1xx_arena.c:135` `closed_base 0x1010c0000ull`.
@@ -129,37 +89,29 @@ const _: () = assert!(
         <= TEX_UNIT_SRD_STRIDE
 );
 
-/// Mirror of the C `struct lg1xx_arena` subset, the three fields the write
-/// functions read. C: `lg1xx_arena.h:42`. The `ws` and `bo` fields land with the
-/// winsys slice (P6). `map` is the CPU mapping, carried as the `uint32_t` view
-/// every C arena function casts it to. `va` is the GPU VA base and `size` the
-/// byte size, both `uint64_t`.
+/// The CPU mapping and the GPU VA base of the C `struct lg1xx_arena`
+/// (`lg1xx_arena.h:42`).
 #[derive(Debug)]
 pub struct Arena<'a> {
-    /// The `void *map` CPU mapping, the `uint32_t` view. C: `lg1xx_arena.h:45`.
+    /// The whole mapping, the `uint32_t` view every C arena function casts it to.
     pub map: &'a mut [u32],
-    /// The `uint64_t va` GPU VA base. C: `lg1xx_arena.h:46`.
+    /// The GPU VA base.
     pub va: u64,
-    /// The `uint64_t size` byte size. C: `lg1xx_arena.h:47`.
-    pub size: u64,
 }
 
-/// Mirror of the C `struct lg1xx_shader` subset, the three fields the arena
-/// functions read. C: `lg1xx_shader.h:37`. `code` is the `const uint32_t *`
-/// `.text` dwords, `code_size` the `unsigned` byte size and `config` the
-/// `uint32_t config[10]` `.LoongGPU.config`. The other CSO fields land with the
-/// context slice (P7).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Shader<'a> {
-    /// The `const uint32_t *code` `.text` dwords, little-endian. C:
-    /// `lg1xx_shader.h:38`.
-    pub code: &'a [u32],
-    /// The `unsigned code_size` byte size. C: `lg1xx_shader.h:41`. The compile
-    /// product sets it to `num_dwords * 4` (`lg1xx_compiler.h:159`,
-    /// `lg1xx_oracle.h:45`), so a whole number of dwords.
-    pub code_size: u32,
-    /// The `uint32_t config[10]` `.LoongGPU.config`. C: `lg1xx_shader.h:57`.
-    pub config: [u32; 10],
+/// Return whether the attribute descriptor chain is written past attribute 2. C:
+/// `lg1xx_arena.c:183` `lg1xx_vs_srd_allattr_chain`.
+///
+/// The arguments are the values of `LG1XX_VS_SRD_SGPR_ALLATTR` (default on, only a
+/// leading `0` turns it off), `LG1XX_VS_SRD_ALLATTR_CHAIN_ONLY` and
+/// `LG1XX_VS_SRD_ALLATTR_SGPR_ONLY` (both default off).
+#[must_use]
+pub fn vs_srd_allattr_chain(
+    all: Option<&[u8]>,
+    chain_only: Option<&[u8]>,
+    sgpr_only: Option<&[u8]>,
+) -> bool {
+    (!first_byte_zero(all) && !truthy_first_char(sgpr_only)) || truthy_first_char(chain_only)
 }
 
 /// The C `(uint32_t *)((uint8_t *)map + offset)` cast, the dword index of a byte
@@ -188,128 +140,73 @@ fn build_srd(base: u64, stride: u32, nrec: u32, fmt: u32) -> [u32; 4] {
 }
 
 impl Arena<'_> {
-    /// C: `lg1xx_arena.c:89` `lg1xx_arena_va`, declared `lg1xx_arena.h:53`. The
-    /// GPU VA base of the arena.
-    #[must_use]
-    pub fn va(&self) -> u64 {
-        self.va
+    /// Copy `words` to a byte offset, or nothing when they do not fit.
+    fn write(&mut self, offset: u64, words: &[u32]) {
+        let dst = self
+            .map
+            .get_mut(dword(offset)..)
+            .and_then(|tail| tail.get_mut(..words.len()));
+        if let Some(dst) = dst {
+            dst.copy_from_slice(words);
+        }
     }
 
-    /// C: `lg1xx_arena.c:101` `lg1xx_arena_write_shader`, declared
-    /// `lg1xx_arena.h:57`. Copy a shader's `.text` at `(va_base + offset)` and
-    /// return the shader's GPU VA. The C `memcpy` copies `code_size` bytes, and
-    /// the compile product sets `code_size` to `num_dwords * 4`
-    /// (`lg1xx_compiler.h:159`, `lg1xx_oracle.h:45`), so the copy is
-    /// `code_size / 4` whole dwords, byte-identical under that invariant. The C
-    /// trusts the caller for the map size and the offset alignment, the port
-    /// documents the same trusts.
+    /// Copy a shader's `.text` to a byte offset and return its GPU VA. C:
+    /// `lg1xx_arena.c:101` `lg1xx_arena_write_shader`.
+    ///
+    /// A shader that does not fit is not written at all, because a cut shader would
+    /// run into whatever follows it. The C writes past the mapping.
     #[must_use]
-    pub fn write_shader(&mut self, offset: u64, sh: &Shader) -> u64 {
-        let dst = &mut self.map[dword(offset)..];
-        // INFALLIBLE: every target this crate builds for has a 64-bit usize, and
-        // a u32 code size divided by 4 stays below 2^30, so try_from holds.
-        let n = usize::try_from(sh.code_size / 4).unwrap_or(usize::MAX);
-        dst[..n].copy_from_slice(&sh.code[..n]);
+    pub fn write_shader(&mut self, offset: u64, code: &[u32]) -> u64 {
+        self.write(offset, code);
         self.va.wrapping_add(offset)
     }
 
-    /// C: `lg1xx_arena.c:112` `lg1xx_arena_write_shader_desc`, declared
-    /// `lg1xx_arena.h:68`. Write the 4-dword shader resource descriptor at
-    /// `(va_base + offset)`: the `.text` base VA low and high words, then RSRC1
-    /// `config[1]` and RSRC2 `config[3]`. The C comment at `:119` to `:125` names
-    /// the GCN `SPI_SHADER_PGM_*` register order and the config source.
-    pub fn write_shader_desc(&mut self, offset: u64, target_va: u64, sh: &Shader) {
-        let dst = &mut self.map[dword(offset)..];
+    /// Write the 4-dword shader resource descriptor, the `.text` base VA then the
+    /// two RSRC words. C: `lg1xx_arena.c:112` `lg1xx_arena_write_shader_desc`.
+    pub fn write_shader_desc(&mut self, offset: u64, target_va: u64, rsrc1: u32, rsrc2: u32) {
         // INFALLIBLE: the mask clears the high word, so try_from holds.
-        dst[0] = u32::try_from(target_va & 0xffff_ffff).unwrap_or(u32::MAX);
+        let low = u32::try_from(target_va & 0xffff_ffff).unwrap_or(u32::MAX);
         // INFALLIBLE: a u64 shifted right by 32 is below 2^32, so try_from holds.
-        dst[1] = u32::try_from(target_va >> 32).unwrap_or(u32::MAX);
-        dst[2] = sh.config[1];
-        dst[3] = sh.config[3];
+        let high = u32::try_from(target_va >> 32).unwrap_or(u32::MAX);
+        self.write(offset, &[low, high, rsrc1, rsrc2]);
     }
 
-    /// C: `lg1xx_arena.c:132` `lg1xx_arena_rebase_imported`, declared
-    /// `lg1xx_arena.h:105`. After an imported closed-source snapshot (16 MB, VA
-    /// base `0x1010c0000`) is loaded byte for byte, rebase the arena-internal
-    /// absolute VAs it carries. Scan every `(lo, hi)` dword pair whose `base_hi`
-    /// byte equals 1 and whose base VA falls inside the closed 16 MB window, and
-    /// rewrite the low word to this arena's base plus the same offset. The VBO
-    /// fetch SRD base (`0x102110000`, a separate BO) is outside the window and
-    /// stays untouched, patched by [`Arena::write_vbo_desc`] in the draw path.
+    /// Rebase the arena-internal absolute VAs of an imported closed-source
+    /// snapshot. C: `lg1xx_arena.c:132` `lg1xx_arena_rebase_imported`.
     ///
-    /// The C guard `!arena || !arena->map || arena->map == MAP_FAILED ||
-    /// !arena->va` collapses to the `va` check: the arena is a reference, the map
-    /// is a slice, never null and never `MAP_FAILED`, and `va` is a `u64`. The C
-    /// trusts the caller for the map size, `size / 4` dwords, the port documents
-    /// the same trust.
+    /// Scans every `(lo, hi)` dword pair whose `base_hi` byte equals 1 and whose
+    /// base VA falls inside the closed 16 MB window, and rewrites the low word to
+    /// this arena's base plus the same offset. Like the C it leaves the high word
+    /// alone, so the result is wrong for an arena whose high word is not 1. The
+    /// VBO fetch SRD base (`0x102110000`, a separate BO) is outside the window.
     pub fn rebase_imported(&mut self) {
         if self.va == 0 {
             return;
         }
-        let num = self.size / 4;
-        for i in 0..num.saturating_sub(1) {
-            // INFALLIBLE: every target this crate builds for has a 64-bit usize,
-            // and the loop index stays below 2^62, so try_from holds.
-            let idx = usize::try_from(i).unwrap_or(usize::MAX);
-            let hi = self.map[idx + 1];
-            let base = (u64::from(hi & 0xff) << 32) | u64::from(self.map[idx]);
-            if (hi & 0xff) == 1 && (CLOSED_ARENA_BASE..CLOSED_ARENA_END).contains(&base) {
-                let off = base - CLOSED_ARENA_BASE;
+        for high in 1..self.map.len() {
+            let Some([lo, hi]) = self.map.get_mut(high - 1..=high) else {
+                return;
+            };
+            let base = (u64::from(*hi & 0xff) << 32) | u64::from(*lo);
+            if (CLOSED_ARENA_BASE..CLOSED_ARENA_END).contains(&base) {
+                let rebased = self.va.wrapping_add(base - CLOSED_ARENA_BASE);
                 // INFALLIBLE: the mask clears the high word, so try_from holds.
-                self.map[idx] =
-                    u32::try_from((self.va.wrapping_add(off)) & 0xffff_ffff).unwrap_or(u32::MAX);
+                *lo = u32::try_from(rebased & 0xffff_ffff).unwrap_or(u32::MAX);
             }
         }
     }
 
-    /// C: `lg1xx_arena.c:160` `lg1xx_arena_write_vbo_desc`, declared
-    /// `lg1xx_arena.h:75`. The single-attribute VBO SRD wrapper, forwards to
-    /// [`Arena::write_vbo_descs`] with `count == 1`. The C signature has no gate
-    /// parameter because the C reads the env inside `write_vbo_descs`, so the
-    /// port adds `allattr_chain` here and there, the gate-as-parameter shape, a
-    /// recorded divergence from the C signature. With `count == 1` the gate is
-    /// dead (the early return runs before the C reads it), so the value does not
-    /// change the write.
-    pub fn write_vbo_desc(
-        &mut self,
-        vbo_va: u64,
-        stride: u32,
-        num_records: u32,
-        format: u32,
-        allattr_chain: bool,
-    ) {
-        self.write_vbo_descs(
-            &[vbo_va],
-            &[stride],
-            &[num_records],
-            &[format],
-            1,
-            allattr_chain,
-        );
-    }
-
-    /// C: `lg1xx_arena.c:196` `lg1xx_arena_write_vbo_descs`, declared
-    /// `lg1xx_arena.h:89`. The multi-attribute VBO SRD writer, one 4-dword buffer
-    /// SRD per attribute, each with its own base and `num_records`. The landing:
-    /// attr0 to the `DESC_C` locations `0x1700`, `0x1900` and `0x2b00` (slot
-    /// 84/85 to VS `s[8:9]`), attr1 to the single-chain C+0x10 `0x1710` and
-    /// `0x2b10`, and the `DESC_B` locations `0x1800` and `0x2c00` (slot 82/83 to
-    /// `s[6:7]`) stay all-zero for `count >= 2` (the closed 2attr semantics, that
-    /// area is unused). `count == 1` writes attr0 to all five legacy offsets, the
-    /// byte-identical single-attr path. `count > 2` writes attr2 to C+0x20
-    /// `0x1720` and `0x2b20`.
+    /// Write one 4-dword buffer SRD per attribute. C: `lg1xx_arena.c:196`
+    /// `lg1xx_arena_write_vbo_descs`.
     ///
-    /// The `allattr_chain` parameter is the resolved C `lg1xx_vs_srd_allattr_chain`
-    /// (`lg1xx_arena.c:183`), which ORs three env knobs: `on_a` from
-    /// `LG1XX_VS_SRD_SGPR_ALLATTR` (default on, only an explicit leading `0`
-    /// turns it off), `on_c` from `LG1XX_VS_SRD_ALLATTR_CHAIN_ONLY` (default off)
-    /// and `on_g` from `LG1XX_VS_SRD_ALLATTR_SGPR_ONLY` (default off), with
-    /// `chain = (on_a && !on_g) || on_c`. All unset gives `true`, the shipped
-    /// default. When the chain is on and `count > 2`, attributes 2 to `count - 1`
-    /// are written to the single-chain C+0x10*a locations, clamped to
-    /// `ARENA_VBO_DESC_MAX` 8 with the C one-shot warning dropped (no `no_std`
-    /// stderr sink). The C trusts the caller for the attribute array lengths, the
-    /// port documents the same trust and a violation panics on the slice index.
+    /// Attribute 0 goes to the `DESC_C` locations `0x1700`, `0x1900` and `0x2b00`
+    /// (slot 84/85 to VS `s[8:9]`). Attribute `a` above 0 goes to `0x1700` and
+    /// `0x2b00` plus `0x10 * a`. The `DESC_B` locations `0x1800` and `0x2c00` (slot
+    /// 82/83 to `s[6:7]`) get attribute 0 for `count == 1` and zeros for more, the
+    /// closed driver leaves them unused then. `allattr_chain` is the result of
+    /// [`vs_srd_allattr_chain`]: off stops after attribute 2, on after attribute
+    /// `ARENA_VBO_DESC_MAX - 1`. An attribute that a slice does not hold is skipped.
     pub fn write_vbo_descs(
         &mut self,
         attr_base_va: &[u64],
@@ -319,95 +216,23 @@ impl Arena<'_> {
         count: u32,
         allattr_chain: bool,
     ) {
-        if count == 0 {
-            return;
-        }
-
-        let offs_c = [
-            ARENA_VBO_DESC_OFFSET,
-            ARENA_VBO_DESC_OFFSET2,
-            ARENA_VBO_DESC_OFFSET4,
-        ];
-        let offs_b = [ARENA_VBO_DESC_OFFSET3, ARENA_VBO_DESC_OFFSET5];
-        let offs_c1 = [ARENA_VBO_DESC_OFFSET + 0x10, ARENA_VBO_DESC_OFFSET4 + 0x10];
-
-        // attr0 to the DESC_C locations. C: `lg1xx_arena.c:246` to `:250`.
-        let srd = build_srd(
-            attr_base_va[0],
-            attr_stride[0],
-            attr_num_records[0],
-            attr_format[0],
-        );
-        for i in 0..3 {
-            let dst = &mut self.map[dword(u64::from(offs_c[i]))..];
-            dst[..4].copy_from_slice(&srd);
-        }
-
-        // count == 1 also covers the DESC_B locations with the single SRD, the
-        // legacy byte-identical path. C: `lg1xx_arena.c:251` to `:258`.
-        if count == 1 {
-            for i in 0..2 {
-                let dst = &mut self.map[dword(u64::from(offs_b[i]))..];
-                dst[..4].copy_from_slice(&srd);
+        let written = count.min(if allattr_chain { ARENA_VBO_DESC_MAX } else { 3 });
+        let attributes = attr_base_va
+            .iter()
+            .zip(attr_stride)
+            .zip(attr_num_records)
+            .zip(attr_format);
+        for (attribute, (((&base, &stride), &records), &format)) in (0..written).zip(attributes) {
+            let srd = build_srd(base, stride, records, format);
+            for offset in [ARENA_VBO_DESC_OFFSET, ARENA_VBO_DESC_OFFSET4] {
+                self.write(u64::from(offset + 0x10 * attribute), &srd);
             }
-            return;
-        }
-
-        // DESC_B stays all-zero for count >= 2, the closed 2attr semantics. C:
-        // `lg1xx_arena.c:260` to `:267`.
-        for i in 0..2 {
-            let dst = &mut self.map[dword(u64::from(offs_b[i]))..];
-            dst[..4].copy_from_slice(&[0, 0, 0, 0]);
-        }
-
-        // attr1 to the single-chain C+0x10 locations. C: `lg1xx_arena.c:269` to
-        // `:274`.
-        let srd = build_srd(
-            attr_base_va[1],
-            attr_stride[1],
-            attr_num_records[1],
-            attr_format[1],
-        );
-        for i in 0..2 {
-            let dst = &mut self.map[dword(u64::from(offs_c1[i]))..];
-            dst[..4].copy_from_slice(&srd);
-        }
-
-        // attr2 to C+0x20. C: `lg1xx_arena.c:276` to `:283`.
-        if count > 2 {
-            let srd = build_srd(
-                attr_base_va[2],
-                attr_stride[2],
-                attr_num_records[2],
-                attr_format[2],
-            );
-            let dst = &mut self.map[dword(u64::from(ARENA_VBO_DESC_OFFSET + 0x20))..];
-            dst[..4].copy_from_slice(&srd);
-            let dst = &mut self.map[dword(u64::from(ARENA_VBO_DESC_OFFSET4 + 0x20))..];
-            dst[..4].copy_from_slice(&srd);
-        }
-
-        // T-VS-SRD-SGPR-ALLATTR: generalize attr2 to attr2..count-1 when the
-        // chain gate is on. C: `lg1xx_arena.c:285` to `:313`.
-        if allattr_chain && count > 2 {
-            let mut n = count;
-            if n > ARENA_VBO_DESC_MAX {
-                n = ARENA_VBO_DESC_MAX;
-            }
-            for a in 2..n {
-                // INFALLIBLE: every target this crate builds for has a usize of at
-                // least 32 bits, so a u32 index fits, try_from holds.
-                let idx = usize::try_from(a).unwrap_or(usize::MAX);
-                let srd = build_srd(
-                    attr_base_va[idx],
-                    attr_stride[idx],
-                    attr_num_records[idx],
-                    attr_format[idx],
-                );
-                let dst = &mut self.map[dword(u64::from(ARENA_VBO_DESC_OFFSET + 0x10 * a))..];
-                dst[..4].copy_from_slice(&srd);
-                let dst = &mut self.map[dword(u64::from(ARENA_VBO_DESC_OFFSET4 + 0x10 * a))..];
-                dst[..4].copy_from_slice(&srd);
+            if attribute == 0 {
+                self.write(ARENA_VBO_DESC_OFFSET2.into(), &srd);
+                let unused = if count == 1 { srd } else { [0; 4] };
+                for offset in [ARENA_VBO_DESC_OFFSET3, ARENA_VBO_DESC_OFFSET5] {
+                    self.write(offset.into(), &unused);
+                }
             }
         }
     }
@@ -440,30 +265,13 @@ mod tests {
     }
 
     #[test]
-    fn va_returns_the_base() {
-        let mut buf = [0u32; TEST_DWORDS];
-        let arena = Arena {
-            map: &mut buf,
-            va: 0x1_0000_0000,
-            size: 64,
-        };
-        assert_eq!(arena.va(), 0x1_0000_0000);
-    }
-
-    #[test]
     fn write_shader_copies_the_code_and_returns_the_va() {
         let mut buf = [0u32; TEST_DWORDS];
         let mut arena = Arena {
             map: &mut buf,
             va: 0x1_0000_0000,
-            size: 64,
         };
-        let sh = Shader {
-            code: &[0xdead_beef, 0x1234_5678],
-            code_size: 8,
-            config: [0; 10],
-        };
-        let va = arena.write_shader(0x100, &sh);
+        let va = arena.write_shader(0x100, &[0xdead_beef, 0x1234_5678]);
         assert_eq!(va, 0x1_0000_0000 + 0x100);
         assert_eq!(arena.map[0x100 / 4], 0xdead_beef);
         assert_eq!(arena.map[0x100 / 4 + 1], 0x1234_5678);
@@ -475,25 +283,8 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
-        let sh = Shader {
-            code: &[],
-            code_size: 0,
-            config: [
-                0x1111_1111,
-                0x2222_2222,
-                0x3333_3333,
-                0x4444_4444,
-                0x5555_5555,
-                0x6666_6666,
-                0x7777_7777,
-                0x8888_8888,
-                0x9999_9999,
-                0xaaaa_aaaa,
-            ],
-        };
-        arena.write_shader_desc(0xe0, 0x1_0000_3c00, &sh);
+        arena.write_shader_desc(0xe0, 0x1_0000_3c00, 0x2222_2222, 0x4444_4444);
         assert_eq!(arena.map[0xe0 / 4], 0x0000_3c00);
         assert_eq!(arena.map[0xe0 / 4 + 1], 0x0000_0001);
         assert_eq!(arena.map[0xe0 / 4 + 2], 0x2222_2222);
@@ -506,7 +297,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0x2_0000_0000,
-            size: 64,
         };
         // Inside the closed window: base 0x1_010c_3c00, hi byte 1.
         arena.map[0] = 0x010c_3c00;
@@ -527,37 +317,11 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         arena.map[0] = 0x010c_3c00;
         arena.map[1] = 0x0000_0001;
         arena.rebase_imported();
         assert_eq!(arena.map[0], 0x010c_3c00);
-    }
-
-    #[test]
-    fn write_vbo_desc_forwards_the_single_attribute() {
-        let mut buf = [0u32; TEST_DWORDS];
-        let mut arena = Arena {
-            map: &mut buf,
-            va: 0,
-            size: 64,
-        };
-        arena.write_vbo_desc(0x1_0000_1000, 8, 0x1000, 0x1234, true);
-        // attr0 lands at all five legacy offsets.
-        for &off in &[
-            ARENA_VBO_DESC_OFFSET,
-            ARENA_VBO_DESC_OFFSET2,
-            ARENA_VBO_DESC_OFFSET3,
-            ARENA_VBO_DESC_OFFSET4,
-            ARENA_VBO_DESC_OFFSET5,
-        ] {
-            let i = usize::try_from(off / 4).unwrap_or(usize::MAX);
-            assert_eq!(arena.map[i], 0x0000_1000, "off {off:#x} lo");
-            assert_eq!(arena.map[i + 1], 0x0008_0001, "off {off:#x} hi");
-            assert_eq!(arena.map[i + 2], 0x0000_1000, "off {off:#x} nrec");
-            assert_eq!(arena.map[i + 3], 0x0000_1234, "off {off:#x} fmt");
-        }
     }
 
     #[test]
@@ -567,7 +331,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         arena.write_vbo_descs(
             &[0x1_0000_1000, 0x1_0000_2000],
@@ -587,7 +350,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         arena.write_vbo_descs(&[0x1_0000_1000], &[8], &[0x1000], &[0x1234], 1, true);
         for &off in &[
@@ -613,7 +375,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         arena.write_vbo_descs(
             &[0x1_0000_1000, 0x1_0000_2000],
@@ -659,7 +420,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         arena.write_vbo_descs(
             &[0x1_0000_1000, 0x1_0000_2000, 0x1_0000_3000],
@@ -687,7 +447,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         arena.write_vbo_descs(
             &[0x1_0000_1000, 0x1_0000_2000, 0x1_0000_3000, 0x1_0000_4000],
@@ -717,7 +476,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         let base: [u64; 10] = [
             0x1_0000_1000,
@@ -753,7 +511,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0,
-            size: 64,
         };
         // A base with a dirty bit above bit 39 (bit 40 set) must not leak into
         // srd[1]'s address byte. C: lg1xx_arena.c:217-219, T-INDEXED-DRAW (a).
@@ -769,7 +526,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: 0x2_0000_1000,
-            size: 64,
         };
         // closed_base inclusive: 0x1_010c_0000, off 0, rebases to va & 0xffffffff.
         arena.map[0] = 0x010c_0000;
@@ -795,14 +551,8 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: u64::MAX,
-            size: 64,
         };
-        let sh = Shader {
-            code: &[0xdead_beef],
-            code_size: 4,
-            config: [0; 10],
-        };
-        assert_eq!(arena.write_shader(0x100, &sh), 0x0000_00ff);
+        assert_eq!(arena.write_shader(0x100, &[0xdead_beef]), 0x0000_00ff);
     }
 
     /// `rebase_imported` wraps the arena VA like the C `uint64_t` addition, so
@@ -814,7 +564,6 @@ mod tests {
         let mut arena = Arena {
             map: &mut buf,
             va: u64::MAX,
-            size: 64,
         };
         // In-window base 0x1_010c_3c00, off 0x3c00.
         arena.map[0] = 0x010c_3c00;
@@ -822,5 +571,53 @@ mod tests {
         arena.rebase_imported();
         // u64::MAX + 0x3c00 wraps to 0x3bff, masked to 0x00003bff.
         assert_eq!(arena.map[0], 0x0000_3bff);
+    }
+
+    /// Negative control: slicing in place of `get_mut` panics here.
+    #[test]
+    fn a_block_that_does_not_fit_is_skipped_whole() {
+        let mut buf = [7; 0x2c0c / 4];
+        let mut arena = Arena {
+            map: &mut buf,
+            va: 0x1000,
+        };
+        assert_eq!(arena.write_shader(0x2c04, &[1, 2, 3]), 0x3c04);
+        assert_eq!(arena.write_shader(0x1_0000, &[1]), 0x1_1000);
+        arena.write_shader_desc(0x2c00, 1, 2, 3);
+        assert!(arena.map.iter().all(|&word| word == 7));
+        assert_eq!(arena.write_shader(0x2c04, &[1, 2]), 0x3c04);
+        assert_eq!(arena.map[0x2c00 / 4..], [7, 1, 2]);
+        arena.write_vbo_descs(&[5], &[0], &[0], &[0], 1, true);
+        assert_eq!(arena.map[0x2b00 / 4], 5);
+        assert_eq!(arena.map[0x2c00 / 4..], [7, 1, 2]);
+    }
+
+    #[test]
+    fn an_attribute_without_an_entry_is_skipped() {
+        let mut buf = [7; TEST_DWORDS];
+        let mut arena = Arena {
+            map: &mut buf,
+            va: 0,
+        };
+        arena.write_vbo_descs(&[5, 6], &[0], &[0, 0], &[0, 0], 2, true);
+        assert_eq!(arena.map[0x1700 / 4..][..5], [5, 0, 0, 0, 7]);
+    }
+
+    #[test]
+    fn the_chain_gate_follows_the_c_truth_table() {
+        let gate = |all: Option<&str>, chain: Option<&str>, sgpr: Option<&str>| {
+            vs_srd_allattr_chain(
+                all.map(str::as_bytes),
+                chain.map(str::as_bytes),
+                sgpr.map(str::as_bytes),
+            )
+        };
+        assert!(gate(None, None, None));
+        assert!(gate(Some(""), Some(""), Some("")));
+        assert!(gate(Some("no"), Some("0"), Some("0")));
+        assert!(!gate(Some("0off"), None, None));
+        assert!(!gate(None, None, Some("1")));
+        assert!(gate(Some("0"), Some("1"), None));
+        assert!(gate(None, Some("1"), Some("1")));
     }
 }

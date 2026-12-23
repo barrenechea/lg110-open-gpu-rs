@@ -20,6 +20,7 @@ pub(super) const OVERLAY_DIR: &str = "src/userspace/mesa-lg1xx";
 const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
 const C_UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
 const SHIM: &str = "winsys_shim_rs";
+pub(super) const ARENA_SHIM: &str = "arena_shim_rs";
 pub(super) const READBACK_SHIM: &str = "readback_shim_rs";
 pub(super) const SURFACE_SHIM: &str = "surface_shim_rs";
 pub(super) const TEXTURE_SHIM: &str = "texture_shim_rs";

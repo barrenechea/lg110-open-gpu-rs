@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 
 files_lg1xx = files(
-  'lg1xx_arena.c',
   'lg1xx_arena.h',
   'lg1xx_compiler.c',
   'lg1xx_compiler.h',
@@ -21,6 +20,7 @@ files_lg1xx = files(
   'lg1xx_state_map.c',
   'lg1xx_state_map.h',
   'lg1xx_texture.h',
+  'arena_shim_rs.c',
   'readback_shim_rs.c',
   'surface_shim_rs.c',
   'texture_shim_rs.c',

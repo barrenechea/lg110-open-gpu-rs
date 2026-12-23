@@ -23,17 +23,17 @@ What it does:
 5. Compares both drivers to [the C driver baseline](libgallium.abi) captured before the winsys switch. The first group lists the sorted `DT_NEEDED` names from `readelf -d`. The second lists the sorted symbol types and names from `nm -D --defined-only`. Both use the C locale. Review any changes against the previous driver before updating this file.
 6. Runs the standalone probe under QEMU and compares the Rust ioctl number and struct size with Mesa's C `loonggpu_drm.h`.
 
-Result on 2026-12-22 (meson 1.12.1, bindgen 0.73.2, Mesa 26.3.1, GCC 16.2):
+Result on 2026-12-23 (meson 1.12.1, bindgen 0.73.2, Mesa 26.3.1, GCC 16.2):
 
 | Check | rustc 1.85.0 | rustc 1.100.1 |
 |---|---|---|
 | meson setup with Rust on, bindgen accepted | yes | yes |
 | rustc warnings | 0 | 0 |
 | `--edition=2024` on all seven lg1xx Rust targets | yes | yes |
-| capi exports defined in `liblg1xx_capi.a` | 84 of 84 | 84 of 84 |
+| capi exports defined in `liblg1xx_capi.a` | 89 of 89 | 89 of 89 |
 | Local Rust winsys functions checked in each driver, C VA manager definitions | 3 and 0 | 3 and 0 |
 | Probe symbols in `libgallium` | 3, all local (`t`) | 3, all local (`t`) |
 | Exported symbol differences vs the C baseline | 0 | 0 |
 | `NEEDED` differences vs the C baseline | 0 | 0 |
-| `libgallium` size vs the dev env build (113277760 bytes) | +6928 bytes | +408152 bytes |
+| `libgallium` size vs the dev env build (113388296 bytes) | +6928 bytes | +302704 bytes |
 | Probe under QEMU | `ioctl=0xc0206440 size=32 MATCH` | same |

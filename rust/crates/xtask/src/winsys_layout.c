@@ -1,11 +1,15 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/u_inlines.h"
+#include "lg1xx_arena.h"
+#include "lg1xx_context.h"
 #include "lg1xx_readback.h"
 #include "lg1xx_screen.h"
 #include "lg1xx_state.h"
@@ -626,6 +630,96 @@ clear_and_draw(struct pipe_context *ctx)
    return 0;
 }
 
+static int
+draw_attributes(struct pipe_context *ctx)
+{
+   static const uint32_t fs_code[] = { 0xf5000001, 0xf5000002, 0xf5000003 };
+   static const uint32_t vs_code[] = { 1, 2, 3, 4, 0x55000005, 0x55000006 };
+   static struct lg1xx_shader fs = {
+      .code = fs_code,
+      .code_size = sizeof(fs_code),
+      .num_dwords = ARRAY_SIZE(fs_code),
+      .config = { 0xf0, 0xf1, 0xf2, 0xf3 },
+   };
+   static struct lg1xx_shader vs = {
+      .code = vs_code,
+      .code_size = sizeof(vs_code),
+      .num_dwords = ARRAY_SIZE(vs_code),
+      .config = { 0x50, 0x51, 0x52, 0x53 },
+   };
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draw = { .count = 3 };
+   struct pipe_vertex_element elements[4] = { 0 };
+   struct pipe_vertex_buffer buffer = { 0 };
+   void *layout;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(elements); i++) {
+      elements[i].src_offset = 8 * i;
+      elements[i].src_stride = 32;
+      elements[i].src_format = i == 3 ? PIPE_FORMAT_R32G32B32_FLOAT : PIPE_FORMAT_R32G32_FLOAT;
+   }
+   buffer.buffer.resource =
+      pipe_buffer_create(ctx->screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, 4096);
+   if (!buffer.buffer.resource)
+      return 21;
+   layout = ctx->create_vertex_elements_state(ctx, ARRAY_SIZE(elements), elements);
+   ctx->bind_vertex_elements_state(ctx, layout);
+   ctx->set_vertex_buffers(ctx, 1, &buffer);
+   ctx->bind_fs_state(ctx, &fs);
+   ctx->bind_vs_state(ctx, &vs);
+   ctx->draw_vbo(ctx, &info, 0, NULL, &draw, 1);
+   ctx->bind_fs_state(ctx, NULL);
+   ctx->bind_vs_state(ctx, NULL);
+   ctx->set_vertex_buffers(ctx, 0, NULL);
+   pipe_resource_reference(&buffer.buffer.resource, NULL);
+   ctx->bind_vertex_elements_state(ctx, NULL);
+   ctx->delete_vertex_elements_state(ctx, layout);
+   return 0;
+}
+
+static int
+import_and_draw(struct pipe_context *ctx)
+{
+   const uint32_t descriptor[] = { 0x010c3c00, 1 };
+   uint32_t snapshot[0x4000];
+   char path[32];
+   int fd = memfd_create("arena", 0);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(snapshot); i++)
+      snapshot[i] = i * 0x9e3779b1u;
+   memcpy(&snapshot[0xe0 / 4], descriptor, sizeof(descriptor));
+   snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+   if (fd < 0 || write(fd, snapshot, sizeof(snapshot)) != sizeof(snapshot) ||
+       setenv("LG1XX_ARENA_IMPORT", path, 1))
+      return 26;
+   int result = draw_attributes(ctx);
+
+   close(fd);
+   return result;
+}
+
+static int
+observe_arena(struct pipe_context *ctx, int result)
+{
+   static const unsigned offsets[] = {
+      0xe0, 0xe8, 0xf0, 0xf8, 0x1700, 0x1708, 0x1710, 0x1720, 0x1730, 0x1738,
+      0x2800, 0x2808, 0x2c00, 0x2c10,
+   };
+   const struct lg1xx_arena *arena = lg1xx_context(ctx)->arena;
+
+   if (result || !arena)
+      return result ? result : 27;
+   for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
+      uint64_t words;
+
+      memcpy(&words, (const uint8_t *)arena->map + offsets[i], sizeof(words));
+      observe("arena", offsets[i], words);
+   }
+   fake_kernel_observe("layout_arena_va", arena->va);
+   fake_kernel_observe("layout_arena_hash", hash_bytes(arena->map, arena->size));
+   return 0;
+}
+
 int
 run_layout(struct pipe_context *ctx, const char *mode)
 {
@@ -639,6 +733,10 @@ run_layout(struct pipe_context *ctx, const char *mode)
    }
    if (strcmp(mode, "layout-readback") == 0)
       return clear_and_draw(ctx);
+   if (strcmp(mode, "layout-arena") == 0)
+      return observe_arena(ctx, draw_attributes(ctx));
+   if (strcmp(mode, "layout-arena-import") == 0)
+      return observe_arena(ctx, import_and_draw(ctx));
    if (strncmp(mode, "layout-access-", 14) == 0)
       return access_level(ctx, mode + 14);
    if (strcmp(mode, "layout-mipmap") == 0)
@@ -651,13 +749,15 @@ run_layout(struct pipe_context *ctx, const char *mode)
       format = PIPE_FORMAT_Z16_UNORM;
    else if (strcmp(mode, "layout-texture-depth") == 0)
       format = PIPE_FORMAT_Z24X8_UNORM;
-   else if (strcmp(mode, "layout-texture") != 0)
+   else if (strcmp(mode, "layout-texture") != 0 && strcmp(mode, "layout-arena-quad") != 0)
       return 23;
    res = create_texture(ctx, format);
    if (!res)
       return 21;
 
    result = draw_textured(ctx, res, format != PIPE_FORMAT_Z24X8_UNORM);
+   if (strcmp(mode, "layout-arena-quad") == 0)
+      result = observe_arena(ctx, result);
    pipe_resource_reference(&res, NULL);
    return result;
 }

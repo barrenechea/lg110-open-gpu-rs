@@ -47,13 +47,16 @@ struct lg1xx_arena {
    uint64_t size;
 };
 
+/* arena_shim_rs.c defines these functions in the driver. lg1xx_arena.c is the C
+ * reference of the tests. */
 struct lg1xx_arena *lg1xx_arena_create(struct lg1xx_winsys *ws, uint64_t size);
 void lg1xx_arena_destroy(struct lg1xx_arena *arena);
 
 uint64_t lg1xx_arena_va(struct lg1xx_arena *arena);
 struct lg1xx_bo *lg1xx_arena_bo(struct lg1xx_arena *arena);
 
-/* Write a shader's .text at (va_base + offset); returns the shader's GPU VA. */
+/* Write a shader's .text at (va_base + offset); returns the shader's GPU VA.
+ * In the shim, a shader that does not fit in the arena is not written. */
 uint64_t lg1xx_arena_write_shader(struct lg1xx_arena *arena, uint64_t offset,
                                   const struct lg1xx_shader *sh);
 

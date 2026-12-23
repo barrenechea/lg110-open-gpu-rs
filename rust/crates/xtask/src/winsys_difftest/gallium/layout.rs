@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::super::{OVERLAY_DIR, READBACK_SHIM, SURFACE_SHIM, TEXTURE_SHIM};
+use super::super::{ARENA_SHIM, OVERLAY_DIR, READBACK_SHIM, SURFACE_SHIM, TEXTURE_SHIM};
 use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, mesa, record_command};
 use crate::parity::{DRV_DIR, MESA_BUILD};
 use crate::{Paths, capture_stdout};
@@ -19,6 +19,13 @@ const C_SYMBOLS: [&str; 3] = [
     "lg1xx_surface_c_side",
     "lg1xx_tex_format_specs",
     "lg1xx_cb_read_impl",
+];
+const ARENA_CALLS: &[&str] = &[
+    "lg1xx_rs_arena_rebase_imported",
+    "lg1xx_rs_arena_write_shader",
+    "lg1xx_rs_arena_write_shader_desc",
+    "lg1xx_rs_arena_write_vbo_descs",
+    "lg1xx_rs_vs_srd_allattr_chain",
 ];
 const READBACK_CALLS: &[&str] = &[
     "lg1xx_rs_cb_gate_on",
@@ -60,7 +67,7 @@ impl Run {
     }
 }
 
-const RUNS: [Run; 24] = [
+const RUNS: [Run; 28] = [
     Run {
         mode: "layout-texture",
         env: &[],
@@ -507,6 +514,112 @@ const RUNS: [Run; 24] = [
             "layout_read_flags 0x7",
         ],
     },
+    Run {
+        mode: "layout-arena",
+        env: &[],
+        calls: &[
+            "layout_arena_224 0x3000ca800",
+            "layout_arena_232 0xf3000000f1",
+            "layout_arena_240 0x3000cac00",
+            "layout_arena_248 0x5300000051",
+            "layout_arena_5888 0x200003000c0000",
+            "layout_arena_5896 0x5f22c00001000",
+            "layout_arena_5904 0x200003000c0008",
+            "layout_arena_5920 0x200003000c0010",
+            "layout_arena_5936 0x200003000c0018",
+            "layout_arena_5944 0x6f3ac00000fe8",
+            "layout_arena_10240 0xf5000002f5000001",
+            "layout_arena_10248 0xf5000003",
+            "layout_arena_11264 0x0",
+            "layout_arena_11280 0x5500000655000005",
+            "layout_arena_va 0x3000c8000",
+            "layout_arena_hash 0xf6e10897e380c7a9",
+        ],
+    },
+    Run {
+        mode: "layout-arena",
+        env: &[("LG1XX_VS_SRD_SGPR_ALLATTR", "0")],
+        calls: &[
+            "layout_arena_224 0x3000ca800",
+            "layout_arena_232 0xf3000000f1",
+            "layout_arena_240 0x3000cac00",
+            "layout_arena_248 0x5300000051",
+            "layout_arena_5888 0x200003000c0000",
+            "layout_arena_5896 0x5f22c00001000",
+            "layout_arena_5904 0x200003000c0008",
+            "layout_arena_5920 0x200003000c0010",
+            "layout_arena_5936 0x0",
+            "layout_arena_5944 0x0",
+            "layout_arena_10240 0xf5000002f5000001",
+            "layout_arena_10248 0xf5000003",
+            "layout_arena_11264 0x0",
+            "layout_arena_11280 0x5500000655000005",
+            "layout_arena_va 0x3000c8000",
+            "layout_arena_hash 0x320391ed5ecf375d",
+        ],
+    },
+    Run {
+        mode: "layout-arena-import",
+        env: &[],
+        calls: &[
+            "layout_arena_224 0x1000cbc00",
+            "layout_arena_232 0x76c90bcbd891921a",
+            "layout_arena_240 0xb337ff2d1500857c",
+            "layout_arena_248 0xefa6f28f516f78de",
+            "layout_arena_5888 0x200003000c0000",
+            "layout_arena_5896 0x5f22c00001000",
+            "layout_arena_5904 0x200003000c0008",
+            "layout_arena_5920 0x200003000c0010",
+            "layout_arena_5936 0x200003000c0018",
+            "layout_arena_5944 0x6f3ac00000fe8",
+            "layout_arena_10240 0xc8f863b12ac0ea00",
+            "layout_arena_10248 0x5675713672fdd62",
+            "layout_arena_11264 0x0",
+            "layout_arena_11280 0x794ffb75db1881c4",
+            "layout_arena_va 0x3000c8000",
+            "layout_arena_hash 0x19f588fa51081bdf",
+        ],
+    },
+    Run {
+        mode: "layout-arena-quad",
+        env: &[("LG1XX_DRAW2_TEX", "1")],
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_arena_224 0x0",
+            "layout_arena_232 0x0",
+            "layout_arena_240 0x0",
+            "layout_arena_248 0x0",
+            "layout_arena_5888 0x8000105008000",
+            "layout_arena_5896 0x5f22c00004000",
+            "layout_arena_5904 0x0",
+            "layout_arena_5920 0x0",
+            "layout_arena_5936 0x0",
+            "layout_arena_5944 0x0",
+            "layout_arena_10240 0x0",
+            "layout_arena_10248 0x0",
+            "layout_arena_11264 0x8000105008000",
+            "layout_arena_11280 0x0",
+            "layout_arena_va 0x3000c8000",
+            "layout_arena_hash 0xfdc04e6ccd91ef11",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
+    },
 ];
 
 /// Compiles the route driver and the C definitions of the shim functions.
@@ -515,7 +628,7 @@ pub(super) fn compile_objects(
     flags: &[String],
     sources: &Path,
     objects: &Path,
-) -> Result<(PathBuf, [PathBuf; 3]), Box<dyn Error>> {
+) -> Result<(PathBuf, [PathBuf; 4]), Box<dyn Error>> {
     let build = |name: &str, body: &str| -> Result<PathBuf, Box<dyn Error>> {
         let source = sources.join(name);
         let object = objects.join(name).with_extension("o");
@@ -535,6 +648,7 @@ pub(super) fn compile_objects(
             build("winsys_layout_c.c", include_str!("../../winsys_layout_c.c"))?,
             build_reference("lg1xx_texture.c")?,
             build_reference("lg1xx_readback.c")?,
+            build_reference("lg1xx_arena.c")?,
         ],
     ))
 }
@@ -601,6 +715,15 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         check_side(paths, TARGET, c, symbol, RUST_SIDE_SYMBOL)?;
         check_side(paths, TARGET, rust, RUST_SIDE_SYMBOL, symbol)?;
     }
+    let object = paths
+        .repo
+        .join(MESA_BUILD)
+        .join(mesa::driver_shim_object("lg1xx_arena"));
+    // GCC inlines the only name that lg1xx_arena.c does not share with the shim.
+    if object.exists() {
+        return Err(format!("Mesa also builds the C arena: {}", object.display()).into());
+    }
+    check_shim(paths, ARENA_SHIM, ARENA_CALLS)?;
     check_shim(paths, READBACK_SHIM, READBACK_CALLS)?;
     check_shim(paths, SURFACE_SHIM, SURFACE_CALLS)?;
     check_shim(paths, TEXTURE_SHIM, TEXTURE_CALLS)?;
@@ -621,7 +744,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping and color buffer readback calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping, color buffer readback and arena calls match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())

@@ -119,6 +119,10 @@
 //! parser and the scan of `lg1xx_readback.c`. The C side waits, maps, syncs,
 //! sleeps and prints, and keeps the scan inside the buffer.
 //!
+//! Unit 39 adds the arena writers and the descriptor chain gate, mirroring
+//! `lg1xx_arena.c`. The C side creates and destroys the arena, reads the options
+//! and prints the clamp warning.
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -141,6 +145,7 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 
+use lg1xx_hw::arena::{ARENA_VBO_DESC_MAX, Arena, vs_srd_allattr_chain};
 use lg1xx_hw::readback::{CbScan, cb_gate_on, cb_read_parse_dw, cb_scan};
 use lg1xx_hw::surface::{
     ResourceLayout, clear_zs_region_strided, mip_generate_layer_in_map,
@@ -2219,6 +2224,169 @@ pub unsafe extern "C" fn lg1xx_rs_cb_scan(
     })
 }
 
+/// Return the arena mapping as a slice, or `None` for a NULL `map` or a `map_size`
+/// above `isize::MAX`.
+///
+/// # Safety
+///
+/// Supply NULL or, when `map_size` is at most `isize::MAX`, an aligned `map` valid
+/// for reads and writes of `map_size` initialized bytes, which no other CPU code
+/// accesses while the slice lives.
+unsafe fn arena_map<'a>(map: *mut u32, map_size: u64) -> Option<&'a mut [u32]> {
+    let map_size = isize::try_from(map_size).ok()?;
+    if map.is_null() {
+        return None;
+    }
+    // SAFETY: map is non-NULL, aligned and holds map_size initialized bytes that no
+    // other CPU code accesses, and map_size is at most isize::MAX.
+    Some(unsafe { std::slice::from_raw_parts_mut(map, map_size.unsigned_abs() / 4) })
+}
+
+/// Copy a shader to a byte offset of the arena and return its GPU VA.
+///
+/// Mirrors the C `lg1xx_arena_write_shader` (`lg1xx_arena.c:101`). A shader that
+/// does not fit in the first `map_size` bytes is not written. A NULL `map` or
+/// `code`, or a `map_size` above `isize::MAX`, writes nothing. The VA is returned
+/// in every case. `offset` and `code_size` are multiples of 4.
+///
+/// # Safety
+///
+/// Supply NULL or, when `map_size` is at most `isize::MAX`, an aligned `map` valid
+/// for reads and writes of `map_size` initialized bytes, which no other CPU code
+/// accesses during the call. Supply NULL or an aligned `code` valid for reads of
+/// `code_size` initialized bytes outside the map. The GPU may still read the arena:
+/// a clear and the textured quads do not wait for it. A known gap, shared with the C.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_arena_write_shader(
+    map: *mut u32,
+    map_size: u64,
+    va: u64,
+    offset: u64,
+    code: *const u32,
+    code_size: u32,
+) -> u64 {
+    // SAFETY: the caller gives a map that fits this contract for the whole call.
+    let map = unsafe { arena_map(map, map_size) }.unwrap_or_default();
+    let code = if code.is_null() {
+        &[]
+    } else {
+        // INFALLIBLE: usize has 64 bits on every target of this crate.
+        let count = usize::try_from(code_size / 4).unwrap_or(0);
+        // SAFETY: code is non-NULL, aligned and holds code_size initialized bytes.
+        unsafe { std::slice::from_raw_parts(code, count) }
+    };
+    Arena { map, va }.write_shader(offset, code)
+}
+
+/// Write a shader resource descriptor at a byte offset of the arena.
+///
+/// Mirrors the C `lg1xx_arena_write_shader_desc` (`lg1xx_arena.c:112`). A NULL
+/// `map` or a `map_size` above `isize::MAX` writes nothing.
+///
+/// # Safety
+///
+/// The `map` rules of [`lg1xx_rs_arena_write_shader`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_arena_write_shader_desc(
+    map: *mut u32,
+    map_size: u64,
+    offset: u64,
+    target_va: u64,
+    rsrc1: u32,
+    rsrc2: u32,
+) {
+    // SAFETY: the caller gives a map that fits this contract for the whole call.
+    let map = unsafe { arena_map(map, map_size) }.unwrap_or_default();
+    Arena { map, va: 0 }.write_shader_desc(offset, target_va, rsrc1, rsrc2);
+}
+
+/// Rebase the arena-internal VAs of an imported closed-source snapshot.
+///
+/// Mirrors the C `lg1xx_arena_rebase_imported` (`lg1xx_arena.c:132`). A NULL
+/// `map`, a `va` of 0 or a `map_size` above `isize::MAX` does nothing.
+///
+/// # Safety
+///
+/// The `map` rules of [`lg1xx_rs_arena_write_shader`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_arena_rebase_imported(map: *mut u32, map_size: u64, va: u64) {
+    // SAFETY: the caller gives a map that fits this contract for the whole call.
+    let map = unsafe { arena_map(map, map_size) }.unwrap_or_default();
+    Arena { map, va }.rebase_imported();
+}
+
+/// Write one VBO buffer descriptor per attribute into the arena.
+///
+/// Mirrors the C `lg1xx_arena_write_vbo_descs` (`lg1xx_arena.c:196`) without its
+/// clamp warning. `allattr_chain` is the result of
+/// [`lg1xx_rs_vs_srd_allattr_chain`]. A NULL pointer or a `map_size` above
+/// `isize::MAX` writes nothing.
+///
+/// # Safety
+///
+/// The `map` rules of [`lg1xx_rs_arena_write_shader`]. Each array is NULL or
+/// aligned and valid for reads of the smaller of `count` and 8 initialized entries
+/// outside the map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_arena_write_vbo_descs(
+    map: *mut u32,
+    map_size: u64,
+    base_va: *const u64,
+    stride: *const u32,
+    num_records: *const u32,
+    format: *const u32,
+    count: u32,
+    allattr_chain: bool,
+) {
+    if base_va.is_null() || stride.is_null() || num_records.is_null() || format.is_null() {
+        return;
+    }
+    // SAFETY: the caller gives a map that fits this contract for the whole call.
+    let map = unsafe { arena_map(map, map_size) }.unwrap_or_default();
+    // INFALLIBLE: usize has 64 bits on every target of this crate.
+    let len = usize::try_from(count.min(ARENA_VBO_DESC_MAX)).unwrap_or(0);
+    // SAFETY: base_va is non-NULL, aligned and holds len initialized entries.
+    let base_va = unsafe { std::slice::from_raw_parts(base_va, len) };
+    // SAFETY: stride is non-NULL, aligned and holds len initialized entries.
+    let stride = unsafe { std::slice::from_raw_parts(stride, len) };
+    // SAFETY: num_records is non-NULL, aligned and holds len initialized entries.
+    let num_records = unsafe { std::slice::from_raw_parts(num_records, len) };
+    // SAFETY: format is non-NULL, aligned and holds len initialized entries.
+    let format = unsafe { std::slice::from_raw_parts(format, len) };
+    Arena { map, va: 0 }.write_vbo_descs(
+        base_va,
+        stride,
+        num_records,
+        format,
+        count,
+        allattr_chain,
+    );
+}
+
+/// Return whether the attribute descriptor chain is written past attribute 2.
+///
+/// Mirrors the C `lg1xx_vs_srd_allattr_chain` (`lg1xx_arena.c:183`). The arguments
+/// are the values of `LG1XX_VS_SRD_SGPR_ALLATTR`,
+/// `LG1XX_VS_SRD_ALLATTR_CHAIN_ONLY` and `LG1XX_VS_SRD_ALLATTR_SGPR_ONLY`, NULL
+/// when unset.
+///
+/// # Safety
+///
+/// Each argument must be NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_vs_srd_allattr_chain(
+    all: *const c_char,
+    chain_only: *const c_char,
+    sgpr_only: *const c_char,
+) -> bool {
+    let bytes = |option: *const c_char| {
+        // SAFETY: a non-NULL option is a NUL-terminated string that lives through
+        // this call.
+        (!option.is_null()).then(|| unsafe { CStr::from_ptr(option) }.to_bytes())
+    };
+    vs_srd_allattr_chain(bytes(all), bytes(chain_only), bytes(sgpr_only))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2624,6 +2792,97 @@ mod tests {
         // SAFETY: The entry accepts NULL.
         let null = unsafe { lg1xx_rs_cb_scan(ptr::null(), 4, false, 0) };
         assert_eq!(null, CbScan::default());
+    }
+
+    #[test]
+    fn the_capi_arena_writers_accept_null_and_an_oversized_map() {
+        let code = [1, 2];
+        let mut map = [7; 4];
+        // SAFETY: the entry accepts a NULL map, and code holds 8 bytes.
+        let va = unsafe {
+            lg1xx_rs_arena_write_shader(ptr::null_mut(), 16, 0x1000, 4, code.as_ptr(), 8)
+        };
+        assert_eq!(va, 0x1004);
+        // SAFETY: map holds 16 bytes and the entry accepts NULL code.
+        let va =
+            unsafe { lg1xx_rs_arena_write_shader(map.as_mut_ptr(), 16, 0x1000, 4, ptr::null(), 8) };
+        assert_eq!(va, 0x1004);
+        // SAFETY: the entry makes no slice for a size above isize::MAX.
+        unsafe { lg1xx_rs_arena_write_shader_desc(map.as_mut_ptr(), u64::MAX, 0, 1, 2, 3) };
+        // SAFETY: the entry accepts a NULL map.
+        unsafe { lg1xx_rs_arena_rebase_imported(ptr::null_mut(), 16, 1) };
+        // SAFETY: map holds 16 bytes and the entry accepts NULL arrays.
+        unsafe {
+            lg1xx_rs_arena_write_vbo_descs(
+                map.as_mut_ptr(),
+                16,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                true,
+            );
+        }
+        assert_eq!(map, [7; 4]);
+        // SAFETY: map holds 16 bytes.
+        unsafe { lg1xx_rs_arena_write_shader_desc(map.as_mut_ptr(), 16, 0, 1 << 32 | 5, 2, 3) };
+        assert_eq!(map, [5, 1, 2, 3]);
+        // SAFETY: map holds 16 bytes and code holds 8.
+        let va = unsafe {
+            lg1xx_rs_arena_write_shader(map.as_mut_ptr(), 16, 0x1000, 8, code.as_ptr(), 8)
+        };
+        assert_eq!((va, map), (0x1008, [5, 1, 1, 2]));
+        map = [0x010c_0010, 1, 0, 0];
+        // SAFETY: map holds 16 bytes.
+        unsafe { lg1xx_rs_arena_rebase_imported(map.as_mut_ptr(), 16, 0x1_2000_0000) };
+        assert_eq!(map, [0x2000_0010, 1, 0, 0]);
+    }
+
+    /// Negative control: reading `count` entries is out of bounds under Miri.
+    #[test]
+    fn the_capi_arena_vbo_writer_reads_at_most_eight_entries() {
+        for count in [0, 1, 3, 9] {
+            let len = usize::try_from(count).unwrap().min(8);
+            let bases: Vec<u64> = (0x100_u64..).take(len).collect();
+            let words = vec![1; len];
+            let mut map = vec![7; 0x2c10 / 4];
+            // SAFETY: map holds its byte size, and each array holds the smaller of
+            // count and 8 entries.
+            unsafe {
+                lg1xx_rs_arena_write_vbo_descs(
+                    map.as_mut_ptr(),
+                    0x2c10,
+                    bases.as_ptr(),
+                    words.as_ptr(),
+                    words.as_ptr(),
+                    words.as_ptr(),
+                    count,
+                    true,
+                );
+            }
+            let written: Vec<_> = (0..9)
+                .map(|attribute| map[(0x1700 + 0x10 * attribute) / 4])
+                .take_while(|&word| word != 7)
+                .collect();
+            assert!(written.iter().copied().map(u64::from).eq(bases));
+        }
+    }
+
+    /// Negative control: swapping two arguments fails.
+    #[test]
+    fn the_capi_chain_gate_takes_the_options_in_order() {
+        let null = ptr::null();
+        for (all, chain_only, sgpr_only, on) in [
+            (null, null, null, true),
+            (c"0".as_ptr(), null, null, false),
+            (c"0".as_ptr(), c"1".as_ptr(), null, true),
+            (null, null, c"1".as_ptr(), false),
+        ] {
+            // SAFETY: each argument is NULL or a NUL-terminated literal.
+            let gate = unsafe { lg1xx_rs_vs_srd_allattr_chain(all, chain_only, sgpr_only) };
+            assert_eq!(gate, on);
+        }
     }
 
     #[test]

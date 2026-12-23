@@ -117,6 +117,10 @@
  * parser and the scan of lg1xx_readback.c. The caller waits, maps, syncs, sleeps
  * and prints, and keeps the scan inside the buffer.
  *
+ * Unit 39 adds the arena writers and the descriptor chain gate, mirroring
+ * lg1xx_arena.c. The caller creates and destroys the arena, reads the options and
+ * prints the clamp warning.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -767,6 +771,35 @@ bool lg1xx_rs_cb_read_parse_dw(const char *text, uint32_t *value);
  * write them during the call, no CPU thread may. NULL returns zeros. */
 struct lg1xx_rs_cb_scan lg1xx_rs_cb_scan(const uint32_t *words, uint32_t count,
                                          bool use_sentinel, uint32_t sentinel);
+
+/* The arena entries write inside the first map_size bytes of map and skip a block
+ * that does not fit. map is NULL or valid for map_size initialized bytes, which no
+ * other CPU code accesses during the call. NULL writes nothing. Offsets are
+ * multiples of 4. */
+
+/* Copy code_size bytes, a multiple of 4, and return va + offset. A shader that does
+ * not fit is not written, the address is still returned. code is NULL or valid for
+ * code_size bytes. NULL copies nothing. */
+uint64_t lg1xx_rs_arena_write_shader(uint32_t *map, uint64_t map_size, uint64_t va,
+                                     uint64_t offset, const uint32_t *code,
+                                     uint32_t code_size);
+void lg1xx_rs_arena_write_shader_desc(uint32_t *map, uint64_t map_size, uint64_t offset,
+                                      uint64_t target_va, uint32_t rsrc1, uint32_t rsrc2);
+
+/* A va of 0 does nothing. */
+void lg1xx_rs_arena_rebase_imported(uint32_t *map, uint64_t map_size, uint64_t va);
+
+/* Each array is NULL or holds at least min(count, 8) initialized entries. NULL
+ * writes nothing. allattr_chain comes from lg1xx_rs_vs_srd_allattr_chain. */
+void lg1xx_rs_arena_write_vbo_descs(uint32_t *map, uint64_t map_size,
+                                    const uint64_t *base_va, const uint32_t *stride,
+                                    const uint32_t *num_records, const uint32_t *format,
+                                    uint32_t count, bool allattr_chain);
+
+/* The values of LG1XX_VS_SRD_SGPR_ALLATTR, LG1XX_VS_SRD_ALLATTR_CHAIN_ONLY and
+ * LG1XX_VS_SRD_ALLATTR_SGPR_ONLY, each NULL or a NUL-terminated string. */
+bool lg1xx_rs_vs_srd_allattr_chain(const char *all, const char *chain_only,
+                                   const char *sgpr_only);
 
 #ifdef __cplusplus
 }
