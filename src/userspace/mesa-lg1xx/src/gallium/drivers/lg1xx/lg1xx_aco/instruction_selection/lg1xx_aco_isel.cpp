@@ -1017,7 +1017,7 @@ static bool emit_interp(Isel &c, const nir_intrinsic_instr *intr)
  * LG1XX_TEST_D4_SINGLE_FETCH=1 时, N>=2 VS 只发 attr0 取指 (1 条 buffer_load),
  * attr1..N-1 输入不消费 (其 vbase 固定寄存器仍被下游 exp 读取, 但无取指写入,
  * 值无定义)。其余管线状态 (num_attrs=2 呈现 / initiator / VBO 绑定 / 元素数 /
- * SRD 落位) 由 lg1xx_state.c / lg1xx_context.c / lg1xx_arena.c 呈现, 本旋钮不
+ * SRD 落位) 由 state_map_shim_rs.c / lg1xx_context.c / arena_shim_rs.c 呈现, 本旋钮不
  * 触碰 —— 保证判别 D4 的「IB 仍按 2attr、VS 只 1 条取指」语义。 */
 static bool lg1xx_test_d4_single_fetch(void)
 {
@@ -3691,7 +3691,7 @@ lg1xx_vs_srd_sgpr_n4(void) /* T-VS-SRD-SGPR-N4 */
 /* T-VS-SRD-SGPR-ALLATTR（候选 #24 引入；候选 #25 起**默认开**）：4 属性档的 SGPR 落点旋钮。
  * T-VS-SRD-SGPR-ALLATTR: 与 T-VS-SRD-SGPR-N4 **同布局** {0,12,16,20,24,…}（闭源
  * T-VS-SRD-SGPR-ALLATTR: 4attr golden = s0/s12/s16/s20），但**不依赖** N4 门 —— 因为
- * T-VS-SRD-SGPR-ALLATTR: 表侧补第 4 条链槽是另一件事（lg1xx_arena.c），两侧必须一起到位。
+ * T-VS-SRD-SGPR-ALLATTR: 表侧补第 4 条链槽是另一件事（lg1xx-hw 的 arena.rs），两侧必须一起到位。
  * T-VS-SRD-SGPR-ALLATTR: 三个 env 的语义与优先级（详见 RESULT-CAND25.md §2）：
  * T-VS-SRD-SGPR-ALLATTR:   on_a = LG1XX_VS_SRD_SGPR_ALLATTR       **默认开**；仅显式
  * T-VS-SRD-SGPR-ALLATTR:          "0" ⇒ 假（逃生阀，口径同 #21 的 lg1xx_depth_rb_32bit）

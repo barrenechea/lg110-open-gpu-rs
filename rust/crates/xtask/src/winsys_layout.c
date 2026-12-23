@@ -576,15 +576,16 @@ create_texture(struct pipe_context *ctx, enum pipe_format format)
 }
 
 static int
-draw_textured(struct pipe_context *ctx, struct pipe_resource *res, bool with_sampler)
+draw_textured(struct pipe_context *ctx, struct pipe_resource *res, bool with_sampler,
+              bool with_swizzle)
 {
    const struct pipe_sampler_view templ = {
       .format = res->format,
       .target = res->target,
-      .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_r = with_swizzle ? PIPE_SWIZZLE_Z : PIPE_SWIZZLE_X,
       .swizzle_g = PIPE_SWIZZLE_Y,
-      .swizzle_b = PIPE_SWIZZLE_Z,
-      .swizzle_a = PIPE_SWIZZLE_W,
+      .swizzle_b = with_swizzle ? PIPE_SWIZZLE_X : PIPE_SWIZZLE_Z,
+      .swizzle_a = with_swizzle ? PIPE_SWIZZLE_1 : PIPE_SWIZZLE_W,
       .u.tex.first_level = 1,
       .u.tex.last_level = res->last_level,
    };
@@ -720,6 +721,190 @@ observe_arena(struct pipe_context *ctx, int result)
    return 0;
 }
 
+static int
+observe_state(struct pipe_context *ctx, int result)
+{
+   const struct lg1xx_context *lg1xx = lg1xx_context(ctx);
+   const struct {
+      const char *name;
+      struct lg1xx_bo *bo;
+   } shaders[] = {
+      { "layout_state_draw1_vs", lg1xx->draw1_vs_tex_bo },
+      { "layout_state_draw1_fs", lg1xx->draw1_fs_tex_bo },
+      { "layout_state_draw2_vs", lg1xx->draw2_vs_tex_bo },
+      { "layout_state_draw2_fs", lg1xx->draw2_fs_tex_bo },
+   };
+
+   if (result || !lg1xx->arena)
+      return result ? result : 27;
+   fake_kernel_observe("layout_state_arena",
+                       hash_bytes(lg1xx->arena->map, lg1xx->arena->size));
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); i++) {
+      const uint8_t *map = shaders[i].bo ? lg1xx_bo_map(shaders[i].bo) : NULL;
+
+      if (map == MAP_FAILED)
+         return 25;
+      if (map)
+         fake_kernel_observe(shaders[i].name, hash_bytes(map, lg1xx_bo_size(shaders[i].bo)));
+   }
+   return 0;
+}
+
+static struct pipe_resource *
+create_target(struct pipe_context *ctx, enum pipe_format format, unsigned bind)
+{
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = format,
+      .width0 = 100,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = bind,
+   };
+
+   return ctx->screen->resource_create(ctx->screen, &templ);
+}
+
+static int
+observe_read(struct pipe_context *ctx, struct pipe_resource *res, const char *name)
+{
+   const struct pipe_box box = { .width = res->width0, .height = res->height0, .depth = 1 };
+   struct pipe_transfer *transfer;
+   const uint8_t *texels = ctx->texture_map(ctx, res, 0, PIPE_MAP_READ, &box, &transfer);
+
+   if (!texels)
+      return 26;
+   fake_kernel_observe("layout_state_read_stride", transfer->stride);
+   fake_kernel_observe(name, hash_bytes(texels, (uint64_t)transfer->stride * res->height0));
+   ctx->texture_unmap(ctx, transfer);
+   return 0;
+}
+
+static int
+observe_ib(void)
+{
+   uint8_t text[8192];
+   FILE *file = fopen(getenv("LG1XX_IB_DUMP_FILE"), "r");
+
+   if (!file)
+      return 28;
+   size_t size = fread(text, 1, sizeof(text), file);
+
+   fclose(file);
+   fake_kernel_observe("layout_state_ib", hash_bytes(text, size));
+   return 0;
+}
+
+static void
+draw_with_state(struct pipe_context *ctx, struct pipe_resource *color, struct pipe_resource *depth)
+{
+   static const float vs_constants[] = {
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+   };
+   static const float fs_constants[] = { 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
+   const struct pipe_constant_buffer vs_buffer = {
+      .buffer_size = sizeof(vs_constants), .user_buffer = vs_constants,
+   };
+   const struct pipe_constant_buffer fs_buffer = {
+      .buffer_size = sizeof(fs_constants), .user_buffer = fs_constants,
+   };
+   const struct pipe_framebuffer_state framebuffer = {
+      .width = color->width0,
+      .height = color->height0,
+      .nr_cbufs = 1,
+      .cbufs[0] = { .texture = color, .format = color->format },
+      .zsbuf = { .texture = depth, .format = depth->format },
+   };
+   const struct pipe_blend_state blend_templ = {
+      .rt[0] = {
+         .blend_enable = 1,
+         .rgb_func = PIPE_BLEND_ADD,
+         .rgb_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA,
+         .rgb_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA,
+         .alpha_func = PIPE_BLEND_SUBTRACT,
+         .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+         .alpha_dst_factor = PIPE_BLENDFACTOR_DST_ALPHA,
+         .colormask = PIPE_MASK_RGBA,
+      },
+   };
+   const struct pipe_depth_stencil_alpha_state dsa_templ = {
+      .depth_enabled = 1,
+      .depth_writemask = 1,
+      .depth_func = PIPE_FUNC_LEQUAL,
+   };
+   const struct pipe_rasterizer_state rasterizer_templ = { .cull_face = PIPE_FACE_BACK };
+   const struct pipe_viewport_state viewport = {
+      .scale = { 40.0f, -24.0f, 0.375f }, .translate = { 52.0f, 30.0f, 0.5f },
+   };
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draws[] = {
+      { .start = 0, .count = 3 }, { .start = 6, .count = 9 },
+   };
+   void *blend = ctx->create_blend_state(ctx, &blend_templ);
+   void *dsa = ctx->create_depth_stencil_alpha_state(ctx, &dsa_templ);
+   void *rasterizer = ctx->create_rasterizer_state(ctx, &rasterizer_templ);
+
+   ctx->set_framebuffer_state(ctx, &framebuffer);
+   ctx->bind_blend_state(ctx, blend);
+   ctx->bind_depth_stencil_alpha_state(ctx, dsa);
+   ctx->bind_rasterizer_state(ctx, rasterizer);
+   ctx->set_viewport_states(ctx, 0, 1, &viewport);
+   ctx->set_constant_buffer(ctx, MESA_SHADER_VERTEX, 0, &vs_buffer);
+   ctx->set_constant_buffer(ctx, MESA_SHADER_FRAGMENT, 0, &fs_buffer);
+   ctx->draw_vbo(ctx, &info, 0, NULL, draws, ARRAY_SIZE(draws));
+   ctx->set_constant_buffer(ctx, MESA_SHADER_VERTEX, 0, NULL);
+   ctx->set_constant_buffer(ctx, MESA_SHADER_FRAGMENT, 0, NULL);
+   ctx->bind_blend_state(ctx, NULL);
+   ctx->bind_depth_stencil_alpha_state(ctx, NULL);
+   ctx->bind_rasterizer_state(ctx, NULL);
+   ctx->delete_blend_state(ctx, blend);
+   ctx->delete_depth_stencil_alpha_state(ctx, dsa);
+   ctx->delete_rasterizer_state(ctx, rasterizer);
+}
+
+static int
+draw_and_present(struct pipe_context *ctx)
+{
+   const struct pipe_framebuffer_state no_framebuffer = { 0 };
+   struct pipe_resource *color =
+      create_target(ctx, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_BIND_RENDER_TARGET | PIPE_BIND_SCANOUT);
+   struct pipe_resource *depth =
+      create_target(ctx, PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_BIND_DEPTH_STENCIL);
+   int result = 21;
+
+   if (color && depth) {
+      struct lg1xx_resource *target = lg1xx_resource(color);
+      const uint64_t size = lg1xx_bo_size(target->bo);
+      const uint32_t stride = target->stride;
+      uint32_t *map = lg1xx_bo_map(target->bo);
+
+      if (map == MAP_FAILED) {
+         result = 25;
+         goto out;
+      }
+      for (uint64_t j = 0; j < size / 4; j++)
+         map[j] = (uint32_t)j * 0x9e3779b1u;
+      draw_with_state(ctx, color, depth);
+      result = observe_state(ctx, 0);
+      if (!result)
+         result = observe_ib();
+      if (!result)
+         result = observe_read(ctx, color, "layout_state_read");
+      target->stride = 0;
+      if (!result)
+         result = observe_read(ctx, color, "layout_state_read_no_stride");
+      target->stride = stride;
+      ctx->flush(ctx, NULL, 0);
+      fake_kernel_observe("layout_state_present", hash_bytes((const uint8_t *)map, size));
+      ctx->set_framebuffer_state(ctx, &no_framebuffer);
+   }
+out:
+   pipe_resource_reference(&depth, NULL);
+   pipe_resource_reference(&color, NULL);
+   return result;
+}
+
 int
 run_layout(struct pipe_context *ctx, const char *mode)
 {
@@ -737,6 +922,8 @@ run_layout(struct pipe_context *ctx, const char *mode)
       return observe_arena(ctx, draw_attributes(ctx));
    if (strcmp(mode, "layout-arena-import") == 0)
       return observe_arena(ctx, import_and_draw(ctx));
+   if (strcmp(mode, "layout-state") == 0)
+      return draw_and_present(ctx);
    if (strncmp(mode, "layout-access-", 14) == 0)
       return access_level(ctx, mode + 14);
    if (strcmp(mode, "layout-mipmap") == 0)
@@ -749,15 +936,19 @@ run_layout(struct pipe_context *ctx, const char *mode)
       format = PIPE_FORMAT_Z16_UNORM;
    else if (strcmp(mode, "layout-texture-depth") == 0)
       format = PIPE_FORMAT_Z24X8_UNORM;
-   else if (strcmp(mode, "layout-texture") != 0 && strcmp(mode, "layout-arena-quad") != 0)
+   else if (strcmp(mode, "layout-texture") != 0 &&
+            strcmp(mode, "layout-texture-swizzle") != 0 && strcmp(mode, "layout-arena-quad") != 0)
       return 23;
    res = create_texture(ctx, format);
    if (!res)
       return 21;
 
-   result = draw_textured(ctx, res, format != PIPE_FORMAT_Z24X8_UNORM);
+   result = draw_textured(ctx, res, format != PIPE_FORMAT_Z24X8_UNORM,
+                          strcmp(mode, "layout-texture-swizzle") == 0);
    if (strcmp(mode, "layout-arena-quad") == 0)
       result = observe_arena(ctx, result);
+   else
+      result = observe_state(ctx, result);
    pipe_resource_reference(&res, NULL);
    return result;
 }

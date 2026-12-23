@@ -1,13 +1,10 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use super::super::{
-    ARENA_SHIM, OVERLAY_DIR, READBACK_SHIM, STATE_SHIM, SURFACE_SHIM, TEXTURE_SHIM,
-};
-use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, mesa, record_command};
-use crate::parity::{DRV_DIR, MESA_BUILD};
+use super::super::OVERLAY_DIR;
+use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, record_command, shims};
+use crate::parity::DRV_DIR;
 use crate::{Paths, capture_stdout};
 
 pub(super) const WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_surface_level_offset,--wrap=lg1xx_surface_level_layer_stride,\
@@ -21,54 +18,6 @@ const C_SYMBOLS: [&str; 3] = [
     "lg1xx_surface_c_side",
     "lg1xx_tex_format_specs",
     "lg1xx_cb_read_impl",
-];
-// No symbol tells these C files from their shims, so Mesa must not hold their objects.
-const C_ONLY_UNITS: [&str; 2] = ["lg1xx_arena", "lg1xx_state"];
-const ARENA_CALLS: &[&str] = &[
-    "lg1xx_rs_arena_rebase_imported",
-    "lg1xx_rs_arena_write_shader",
-    "lg1xx_rs_arena_write_shader_desc",
-    "lg1xx_rs_arena_write_vbo_descs",
-    "lg1xx_rs_vs_srd_allattr_chain",
-];
-const READBACK_CALLS: &[&str] = &[
-    "lg1xx_rs_cb_gate_on",
-    "lg1xx_rs_cb_read_parse_dw",
-    "lg1xx_rs_cb_scan",
-];
-const STATE_CALLS: &[&str] = &[
-    "lg1xx_rs_draw_state_build_draw1",
-    "lg1xx_rs_draw_state_build_draw2_tex",
-    "lg1xx_rs_draw_state_emit",
-    "lg1xx_rs_draw_state_emit_ib",
-    "lg1xx_rs_draw_state_emit_ib_dual",
-    "lg1xx_rs_draw_state_emit_ib_dual_tex",
-    "lg1xx_rs_draw_state_init",
-    "lg1xx_rs_draw_state_set_desc_table",
-    "lg1xx_rs_draw_state_set_draw1",
-    "lg1xx_rs_draw_state_set_event_va",
-    "lg1xx_rs_draw_state_set_initiator",
-    "lg1xx_rs_draw_state_set_va",
-    "lg1xx_rs_draw_state_set_vertex_count",
-    "lg1xx_rs_draw_state_set_x11_patches",
-];
-const SURFACE_CALLS: &[&str] = &[
-    "lg1xx_rs_clear_zs_region_strided",
-    "lg1xx_rs_mip_generate_layer",
-    "lg1xx_rs_resource_level_layer_stride",
-    "lg1xx_rs_resource_level_offset",
-];
-const TEXTURE_CALLS: &[&str] = &[
-    "lg1xx_rs_texture_filter",
-    "lg1xx_rs_texture_format_mapped",
-    "lg1xx_rs_texture_format_spec_note",
-    "lg1xx_rs_texture_image_format",
-    "lg1xx_rs_texture_last_level",
-    "lg1xx_rs_texture_mip_filter_word2",
-    "lg1xx_rs_texture_pow2_pad",
-    "lg1xx_rs_texture_srd_format",
-    "lg1xx_rs_texture_wrap",
-    "lg1xx_rs_texture_xy_filter_word2",
 ];
 
 struct Run {
@@ -88,26 +37,6 @@ impl Run {
     }
 }
 
-const TEXTURE_ROUTE_CALLS: &[&str] = &[
-    "layout_offset_1 0x4000",
-    "layout_offset_1 0x4000",
-    "layout_tex_image_84 0xa00000000",
-    "layout_tex_image_84 0xa00000000",
-    "layout_tex_last_level_66307 0x2",
-    "layout_tex_last_level_66307 0x2",
-    "layout_tex_mip_filter_1 0x8000000",
-    "layout_tex_mip_filter_1 0x8000000",
-    "layout_tex_pow2_pad_3 0x1",
-    "layout_tex_pow2_pad_3 0x1",
-    "layout_tex_wrap_2 0x2",
-    "layout_tex_wrap_2 0x2",
-    "layout_tex_wrap_3 0x3",
-    "layout_tex_wrap_3 0x3",
-    "layout_tex_wrap_4 0x4",
-    "layout_tex_wrap_4 0x4",
-    "layout_tex_xy_filter_1 0x400000",
-    "layout_tex_xy_filter_1 0x400000",
-];
 const ARENA_ROUTE_CALLS: &[&str] = &[
     "layout_arena_224 0x3000ca800",
     "layout_arena_232 0xf3000000f1",
@@ -127,12 +56,32 @@ const ARENA_ROUTE_CALLS: &[&str] = &[
     "layout_arena_hash 0xf6e10897e380c7a9",
 ];
 
-const RUNS: [Run; 30] = [
+const RUNS: [Run; 32] = [
     Run {
         mode: "layout-texture",
         env: &[],
         ib: None,
-        calls: TEXTURE_ROUTE_CALLS,
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_state_arena 0xfdc04e6ccd91ef11",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
     },
     Run {
         mode: "layout-texture",
@@ -142,6 +91,7 @@ const RUNS: [Run; 30] = [
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
+            "layout_state_arena 0x872f382fb874d032",
             "layout_tex_image_84 0xa00000000",
             "layout_tex_image_84 0xa00000000",
             "layout_tex_image_84 0xa00000000",
@@ -156,6 +106,7 @@ const RUNS: [Run; 30] = [
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
+            "layout_state_arena 0xa4ff44e8ed778671",
             "layout_tex_filter_1 0x1",
             "layout_tex_filter_1 0x1",
             "layout_tex_image_84 0xa00000000",
@@ -181,6 +132,9 @@ const RUNS: [Run; 30] = [
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
+            "layout_state_arena 0x3d294d9ce3ae7034",
+            "layout_state_draw1_vs 0x5f7a880166774b81",
+            "layout_state_draw1_fs 0x8ca806d4140d282e",
             "layout_tex_image_84 0xa00000000",
             "layout_tex_image_84 0xa00000000",
             "layout_tex_last_level_66307 0x2",
@@ -205,7 +159,12 @@ const RUNS: [Run; 30] = [
         mode: "layout-texture",
         env: &[("LG1XX_DRAW1_TEX_MUBUF", "1")],
         ib: Some(144),
-        calls: &["layout_tex_srd_84 0x50fac"],
+        calls: &[
+            "layout_state_arena 0xba3ad845cdeb015e",
+            "layout_state_draw1_vs 0x5f7a880166774b81",
+            "layout_state_draw1_fs 0x798f0c438541dbf7",
+            "layout_tex_srd_84 0x50fac",
+        ],
     },
     Run {
         mode: "layout-texture-z16",
@@ -214,6 +173,7 @@ const RUNS: [Run; 30] = [
         calls: &[
             "layout_offset_1 0x2000",
             "layout_offset_1 0x2000",
+            "layout_state_arena 0x276a5b0bbf3f3a46",
             "layout_tex_image_269 0x1500000000",
             "layout_tex_image_269 0x1500000000",
             "layout_tex_image_269 0x1500000000",
@@ -241,6 +201,7 @@ const RUNS: [Run; 30] = [
         calls: &[
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
+            "layout_state_arena 0x9ef6a0a9b4d04105",
             "layout_tex_filter_2 0x0",
             "layout_tex_filter_2 0x0",
             "layout_tex_image_277 0xa00000000",
@@ -676,13 +637,81 @@ const RUNS: [Run; 30] = [
         mode: "layout-texture",
         env: &[("LG1XX_DRAW2_TEX", "1"), ("LG1XX_DRAW2_DUAL", "1")],
         ib: Some(272),
-        calls: TEXTURE_ROUTE_CALLS,
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_state_arena 0xfdc04e6ccd91ef11",
+            "layout_state_draw2_vs 0x5d0b44cefd054190",
+            "layout_state_draw2_fs 0xe915c2412d9909d3",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
     },
     Run {
         mode: "layout-arena",
         env: &[("LG1XX_WITH_DUAL", "1")],
         ib: Some(272),
         calls: ARENA_ROUTE_CALLS,
+    },
+    Run {
+        mode: "layout-texture-swizzle",
+        env: &[
+            ("LG1XX_DRAW2_TEX", "1"),
+            ("LG1XX_DRAW2_VS_FIXED", "1"),
+            ("LG1XX_CAP_TEXTURE_SWIZZLE", "1"),
+            ("LG1XX_SRD_BASE_LEVEL", "1"),
+            ("LG1XX_SRD_POW2PAD", "0"),
+        ],
+        ib: Some(144),
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_state_arena 0x70de9dedf71aafbc",
+            "layout_state_draw2_vs 0x714d82323d99263",
+            "layout_state_draw2_fs 0xe915c2412d9909d3",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
+    },
+    Run {
+        mode: "layout-state",
+        env: &[("LG1XX_MULTIDRAW", "1"), ("LG1XX_WITH_X11", "1")],
+        ib: Some(144),
+        calls: &[
+            "layout_state_arena 0x7dddd540b7ab0483",
+            "layout_state_ib 0x8b70ec358ae78ec7",
+            "layout_state_read_stride 0x190",
+            "layout_state_read 0xaf95a1d01808b40",
+            "layout_state_read_stride 0x190",
+            "layout_state_read_no_stride 0xaf95a1d01808b40",
+            "layout_state_present 0x67e00904f109b1a1",
+        ],
     },
 ];
 
@@ -692,7 +721,7 @@ pub(super) fn compile_objects(
     flags: &[String],
     sources: &Path,
     objects: &Path,
-) -> Result<(PathBuf, [PathBuf; 5]), Box<dyn Error>> {
+) -> Result<(PathBuf, [PathBuf; 6]), Box<dyn Error>> {
     let build = |name: &str, body: &str| -> Result<PathBuf, Box<dyn Error>> {
         let source = sources.join(name);
         let object = objects.join(name).with_extension("o");
@@ -714,6 +743,7 @@ pub(super) fn compile_objects(
             build_reference("lg1xx_readback.c")?,
             build_reference("lg1xx_arena.c")?,
             build_reference("lg1xx_state.c")?,
+            build_reference("lg1xx_state_map.c")?,
         ],
     ))
 }
@@ -744,39 +774,39 @@ fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the calls of one run and returns its IB dump when the run compares it.
-fn check_run(
+/// Runs one route and returns its record and the path of its IB dump.
+fn run_route(
     paths: &Paths,
     work: &Path,
     binary: &Path,
     run: &Run,
-) -> Result<Option<String>, Box<dyn Error>> {
+) -> Result<(String, PathBuf), Box<dyn Error>> {
     let (mut command, record) = record_command(paths, TARGET, work, binary, run.mode)?;
-    let dump = record.with_extension("ib");
-    let dump_file = if run.ib.is_some() {
+    let dump = if run.ib.is_some() {
+        let dump = record.with_extension("ib");
         if dump.exists() {
             fs::remove_file(&dump)?;
         }
-        dump.as_path()
+        dump
     } else {
-        Path::new("/dev/null")
+        PathBuf::from("/dev/null")
     };
     command
         .env("LG1XX_NO_SUBMIT", "1")
-        .env("LG1XX_IB_DUMP_FILE", dump_file)
+        .env("LG1XX_IB_DUMP_FILE", &dump)
         .envs(run.env.iter().copied());
     capture_stdout(command)?;
     let text = fs::read_to_string(&record).map_err(|e| format!("{}: {e}", record.display()))?;
-    check_calls(&text, run.calls)?;
-    let Some(dwords) = run.ib else {
-        return Ok(None);
-    };
-    let ib = fs::read_to_string(&dump).map_err(|e| format!("{}: {e}", dump.display()))?;
+    Ok((text, dump))
+}
+
+fn read_ib(dump: &Path, dwords: usize) -> Result<String, String> {
+    let ib = fs::read_to_string(dump).map_err(|e| format!("{}: {e}", dump.display()))?;
     let lines = ib.lines().count();
     if lines != dwords {
-        return Err(format!("expected {dwords} IB dwords, got {lines}").into());
+        return Err(format!("expected {dwords} IB dwords, got {lines}"));
     }
-    Ok(Some(ib))
+    Ok(ib)
 }
 
 fn compare_ibs(c: &str, rust: &str) -> Result<(), String> {
@@ -787,60 +817,35 @@ fn compare_ibs(c: &str, rust: &str) -> Result<(), String> {
     Err(format!("the IBs differ, first C and Mesa line: {lines:?}"))
 }
 
-/// Fails unless Mesa's shim object calls each Rust helper.
-fn check_shim(paths: &Paths, shim: &str, calls: &[&str]) -> Result<(), Box<dyn Error>> {
-    let object = paths
-        .repo
-        .join(MESA_BUILD)
-        .join(mesa::driver_shim_object(shim));
-    let mut nm = Command::new(TARGET.nm(paths));
-    nm.arg("--undefined-only").arg(&object);
-    let listing = String::from_utf8(capture_stdout(nm)?)?;
-    for &call in calls {
-        if !listing
-            .lines()
-            .any(|line| line.split_whitespace().last() == Some(call))
-        {
-            return Err(format!("{} does not call {call}", object.display()).into());
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(), Box<dyn Error>> {
     for symbol in C_SYMBOLS {
         check_side(paths, TARGET, c, symbol, RUST_SIDE_SYMBOL)?;
         check_side(paths, TARGET, rust, RUST_SIDE_SYMBOL, symbol)?;
     }
-    for unit in C_ONLY_UNITS {
-        let object = paths
-            .repo
-            .join(MESA_BUILD)
-            .join(mesa::driver_shim_object(unit));
-        if object.exists() {
-            return Err(format!("Mesa also builds the C file: {}", object.display()).into());
-        }
-    }
-    check_shim(paths, ARENA_SHIM, ARENA_CALLS)?;
-    check_shim(paths, READBACK_SHIM, READBACK_CALLS)?;
-    check_shim(paths, STATE_SHIM, STATE_CALLS)?;
-    check_shim(paths, SURFACE_SHIM, SURFACE_CALLS)?;
-    check_shim(paths, TEXTURE_SHIM, TEXTURE_CALLS)?;
+    shims::check(paths)?;
     let mut errors = Vec::new();
     for run in &RUNS {
         let mut dumps = Vec::new();
         for binary in [c, rust] {
-            match check_run(paths, work, binary, run) {
-                Ok(dump) => dumps.push(dump),
-                Err(err) => errors.push(format!(
-                    "{} {} {}: {err}",
-                    binary.display(),
-                    run.mode,
-                    run.label()
-                )),
+            let route = format!("{} {} {}", binary.display(), run.mode, run.label());
+            let (record, dump) = match run_route(paths, work, binary, run) {
+                Ok(outputs) => outputs,
+                Err(err) => {
+                    errors.push(format!("{route}: {err}"));
+                    continue;
+                }
+            };
+            if let Err(err) = check_calls(&record, run.calls) {
+                errors.push(format!("{route}: {err}"));
+            }
+            if let Some(dwords) = run.ib {
+                match read_ib(&dump, dwords) {
+                    Ok(ib) => dumps.push(ib),
+                    Err(err) => errors.push(format!("{route}: {err}")),
+                }
             }
         }
-        if let [Some(c_ib), Some(rust_ib)] = &dumps[..]
+        if let [c_ib, rust_ib] = &dumps[..]
             && let Err(err) = compare_ibs(c_ib, rust_ib)
         {
             errors.push(format!("{} {}: {err}", run.mode, run.label()));
@@ -850,7 +855,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping, color buffer readback, arena calls and draw packets match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping, color buffer readback, arena calls, draw packets and state map match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())

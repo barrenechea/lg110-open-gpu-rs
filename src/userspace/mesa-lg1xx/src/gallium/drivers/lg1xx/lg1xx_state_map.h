@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * lg1xx_state_map.h — A3: "gallium state -> 128-slot DRAW state block" mapper.
+ * lg1xx_state_map.h — A3: "gallium state -> 128-slot DRAW state block" mapper. Driver: state_map_shim_rs.c (Rust). C reference: lg1xx_state_map.c.
  *
  * This is a PURE, standalone module (depends only on <stdint.h>, <stdbool.h> and
  * lg1xx_state.h, which is itself stdint-only).  It does NOT depend on gallium,
@@ -170,7 +170,7 @@ enum lg1xx_blendfactor {
 #define LG1XX_CB_SRD_FORMAT_RGBA8   0x00e40000u
 #define LG1XX_CB_SRD_BASEHI_MASK    0x0000ffffu
 /* GOV-0467: `LG1XX_RB_SWAP_FIX` 的**单一权威解析**（定义在 `lg1xx_context.c`）。
- * ⛔ `lg1xx_state_map.c` 必须调用它，**不得**自行再写一份 env 解析。根因：该文件曾用裸
+ * ⛔ `state_shim_rs.c`、`state_map_shim_rs.c` 与 `lg1xx_state_map.c` 必须调用它，**不得**自行再写一份 env 解析。根因：`lg1xx_state_map.c` 曾用裸
  * `lg1xx_test_env`（真值语义，未设=false=legacy）⇒ 与 context.c 的三态默认（未设=1）
  * 矛盾 ⇒ 门只开一半、且被该函数后半段覆盖（GOV-0467）。 */
 uint32_t lg1xx_rb_swap_fix(void);

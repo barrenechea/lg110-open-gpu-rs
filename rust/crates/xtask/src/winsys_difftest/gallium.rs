@@ -15,6 +15,7 @@ use crate::{Paths, capture_stdout};
 
 mod corner;
 mod layout;
+mod shims;
 
 // lg1xx_state.c:208-229 puts two preamble and two DRAW words before the slots.
 const RED: usize = SLOT_DRAW1_CLEAR_R + 4;

@@ -8,7 +8,7 @@
  * 背景：LG110 与 CPU 共享 DRAM（UMA），但 CPU 的 D-cache 与 GPU 的读写**不保证
  * 硬件一致**（读回侧早已实证：`transfer_map(PIPE_MAP_READ)` 必须
  * `dbar(0) + msync(MS_SYNC|MS_INVALIDATE)` 才能看到 GPU 写回的像素，见
- * `lg1xx_readback.c` / `lg1xx_context.c::lg1xx_transfer_map`）。**上传方向此前
+ * `readback_shim_rs.c` / `lg1xx_context.c::lg1xx_transfer_map`）。**上传方向此前
  * 没有对称屏障**：CPU 写进 BO 的顶点/uniform/纹理脏行可能还留在 D-cache 里，
  * GPU 通过自己的路径读到的是 DRAM 旧内容 —— 静态资源（只写一次、首用前）恰好
  * 命中不到 stale 行，所以既有绿路径从未暴露；一旦同一 BO 跨帧复用（流式 VBO/

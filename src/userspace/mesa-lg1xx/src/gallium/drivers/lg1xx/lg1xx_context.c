@@ -1321,7 +1321,7 @@ lg1xx_cb_srd_strict(void) /* T-CB-SRD-FORMAT */
  * (SWAP_STD=0 for RGBA8 / SWAP_STD_REV=2 for BGRA8,
  *  si_translate_colorswap si_texture.c:2027-2080, si_state.c:2403/2432;
  *  field mask gfx_8_0_sh_mask.h:295-296). */
-uint32_t /* GOV-0200 */ /* GOV-0467: 非 static —— state_map.c 亦调用（单一权威） */
+uint32_t /* GOV-0200 */ /* GOV-0467: 非 static —— state_shim_rs.c、state_map_shim_rs.c 与 C 参考亦调用（单一权威） */
 lg1xx_rb_swap_fix(void) /* GOV-0200 */
 { /* GOV-0200 */
    const char *e = os_get_option("LG1XX_RB_SWAP_FIX"); /* GOV-0200 */
@@ -1775,7 +1775,7 @@ lg1xx_cb_target_bo(struct lg1xx_context *ctx)
  *   - Z24_UNORM_S8_UINT / Z24X8_UNORM / X8Z24_UNORM / S8_UINT_Z24_UNORM：
  *     显式 0x2500（定谳；深度按 depth[31:8] 打包，见 LG110必要参数表 §…）。
  *   - Z16_UNORM：**同为 0x2500**（phase9 定谳）——注意与「可采样深度纹理」
- *     的 dfmt=0x15 是两条不同的路径（纹理侧走 image SRD，见 lg1xx_texture.c）。
+ *     的 dfmt=0x15 是两条不同的路径（纹理侧走 image SRD，见 lg1xx-hw 的 texture.rs）。
  *   - 其余（Z32_FLOAT 等）：**无闭源样本**，保持既有回落 0x2500 不动
  *     （行为零变化；LG1XX_TRACE=1 时打印 [dbg-zbuf] ZBUF-UNMAPPED 提示）。
  *     捕获规格见 docs/30-专题/纹理与资源/T-FMT-格式映射-报告.md §4。
@@ -1964,7 +1964,7 @@ lg1xx_fill_zbuf(struct lg1xx_context *ctx, struct lg1xx_pipe_fb_zbuf *zb)
 
 /* T-PITCH-UNIFY: DRAW#1（清屏）用的 CB 行距（字节）—— 必须与 lg1xx_fill_cbuf 的
  * cb->pitch / DRAW#2 slot38 / CPU 去瓦片 / BO stride **同源**；否则清屏与几何各写一套
- * 瓦片布局（分带互相覆盖）。返回 0 = 无面（slot38 由 state.c 的旧逻辑兜底）。 */
+ * 瓦片布局（分带互相覆盖）。返回 0 = 无面（slot38 由 lg1xx-hw 的 apply.rs 旧逻辑兜底）。 */
 static uint32_t /* T-PITCH-UNIFY */
 lg1xx_draw1_cb_pitch(struct pipe_resource *pres, uint32_t width) /* T-PITCH-UNIFY */
 { /* T-PITCH-UNIFY */
@@ -2396,7 +2396,7 @@ lg1xx_img_srd_apply_level(uint32_t srd[8], const struct pipe_sampler_view *view)
  * R1（审计 pitch-pow2/RESULT.md）：`LG1XX_STRIDE_KERNEL_ALIGN=1` 时 **图像 SRD 必须与
  * BO/KMS/瓦片 pitch 解耦** —— 门把 `res->stride` 从 8192 改成 7680（1920 宽），若 SRD 仍
  * 取 `res->stride/bs` 就会变成 1920，既与门自述「SRD 不在本门内」矛盾，也与闭源锚点
- * 1920→**2048**（`state_map.c:182`）冲突。⇒ 门开时 SRD 固定走 `pitch_pow2_el`（经
+ * 1920→**2048**（`state_map.c`）冲突。⇒ 门开时 SRD 固定走 `pitch_pow2_el`（经
  * `lg1xx_pitch_uni_el(W, 0)`），**而** `res->stride`/CB pitch/slot38/去瓦/导出仍是 7680。 */
 static uint32_t
 lg1xx_tex_pitch_el(const struct pipe_resource *tex)
@@ -2471,7 +2471,7 @@ lg1xx_closed_srd_enabled(void)
  * composed into word3 exactly as si_make_texture_descriptor() does
  *   (si_state.c:3839-3842: DST_SEL_X(map(s0))|Y(map(s1))|Z(map(s2))|W(map(s3))).
  *
- * lg1xx_state_map_dst_sel_closed() (lg1xx_state_map.c:525-544) already
+ * lg1xx_state_map_dst_sel_closed() (lg1xx_state_map.c) already
  * implements the identical table ({5,6,7,0,1} indexed by sel-1, default 4), so
  * this is pure wiring, not a re-derivation.  Gate off => identity 0xFAC =>
  * byte-identical SRDs.
@@ -3810,7 +3810,7 @@ lg1xx_emit_draw_seg(struct lg1xx_context *ctx, unsigned prim, unsigned start,
    } /* T-INDEXED-DRAW */
    lg1xx_fill_const(ctx, &vs_const);
    if (vs_const.base_va)
-      in.consts[0] = &vs_const;   /* 触发 state_map :325-332 写 slot 80/81 = s[4:5] */
+      in.consts[0] = &vs_const;   /* 触发 state_map 写 slot 80/81 = s[4:5] */
    /* T-FS-CONSTBUF: FS 常量缓冲接线（默认关）。关 ⇒ consts[1]=NULL ⇒
     * apply 的 consts 循环不写 FS 槽 104/105 ⇒ 发射字节逐字节同基线。
     * T-FS-UBO-FIX: 本门（默认关）单独即可打开接线，与 LG1XX_FS_USERDATA

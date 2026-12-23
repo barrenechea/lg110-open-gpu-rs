@@ -11,7 +11,7 @@
  * references through the FS user-SGPR slots (slot 100/101 = FS s[0:1] image SRD,
  * 102/103 = FS s[2:3] sampler SRD; SGPR映射与DRAW语义.md §2.1).
  *
- * The descriptor byte layouts live in lg1xx_state_map.c (lg1xx_state_map_image_srd /
+ * The descriptor byte layouts live behind lg1xx_state_map.h (lg1xx_state_map_image_srd /
  * _sampler_srd / _texbuf_srd) so they stay stdint-only and standalone-testable.
  * The functions below only map gallium formats and sampler state onto those pure
  * encoders. texture_shim_rs.c defines them (Rust). lg1xx_texture.c is the C reference.

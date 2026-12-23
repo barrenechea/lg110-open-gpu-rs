@@ -35,5 +35,5 @@ Result on 2026-12-23 (meson 1.12.1, bindgen 0.73.2, Mesa 26.3.1, GCC 16.2):
 | Probe symbols in `libgallium` | 3, all local (`t`) | 3, all local (`t`) |
 | Exported symbol differences vs the C baseline | 0 | 0 |
 | `NEEDED` differences vs the C baseline | 0 | 0 |
-| `libgallium` size vs the dev env build (113518680 bytes) | +6928 bytes | +421264 bytes |
+| `libgallium` size vs the dev env build (113547368 bytes) | +6928 bytes | +366728 bytes |
 | Probe under QEMU | `ioctl=0xc0206440 size=32 MATCH` | same |

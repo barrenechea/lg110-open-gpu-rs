@@ -6,8 +6,8 @@
  * A1 (context state-record layer): the per-context recorded pipe state plus
  * the dirty mask. All set_* / bind_* callbacks only *record* the state and
  * set the corresponding dirty bit here — the translation from these states to
- * the 128-slot DRAW block lives in lg1xx_state_map.c (A3), and draw_vbo (A2) only
- * reads these fields. This keeps the "state -> slot" mapping single-sourced
+ * the 128-slot DRAW block lives behind lg1xx_state_map.h (A3), and draw_vbo (A2)
+ * only reads these fields. This keeps the "state -> slot" mapping single-sourced
  * (architecture agreement #3).
  */
 
