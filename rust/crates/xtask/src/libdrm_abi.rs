@@ -45,9 +45,23 @@ macro_rules! prototypes {
 }
 
 prototypes! {
+    gsgpu_bo_alloc(_, _, _),
+    gsgpu_bo_cpu_map(_, _),
+    gsgpu_bo_cpu_unmap(_),
+    gsgpu_bo_export(_, _, _),
+    gsgpu_bo_free(_),
+    gsgpu_bo_import(_, _, _, _),
+    gsgpu_bo_list_create(_, _, _, _, _),
+    gsgpu_bo_list_destroy(_),
+    gsgpu_bo_list_update(_, _, _, _),
+    gsgpu_bo_query_info(_, _),
+    gsgpu_bo_set_metadata(_, _),
+    gsgpu_bo_wait_for_idle(_, _, _),
+    gsgpu_create_bo_from_user_mem(_, _, _, _),
     gsgpu_device_deinitialize(_),
     gsgpu_device_initialize(_, _, _, _),
     gsgpu_get_marketing_name(_),
+    gsgpu_query_buffer_size_alignment(_, _),
     gsgpu_query_crtc_from_id(_, _, _),
     gsgpu_query_firmware_version(_, _, _, _, _, _),
     gsgpu_query_gds_info(_, _),
@@ -78,7 +92,14 @@ macro_rules! arities {
     };
 }
 
-arities!((A), (A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E, F));
+arities!(
+    (A),
+    (A, B),
+    (A, B, C),
+    (A, B, C, D),
+    (A, B, C, D, E),
+    (A, B, C, D, E, F)
+);
 
 impl<T: CType> CType for *mut T {
     fn base() -> String {
@@ -101,6 +122,18 @@ impl CType for c_void {
 impl CType for c_char {
     fn base() -> String {
         String::from("char")
+    }
+}
+
+impl CType for u8 {
+    fn base() -> String {
+        String::from("__u8")
+    }
+}
+
+impl CType for bool {
+    fn base() -> String {
+        String::from("_Bool")
     }
 }
 
@@ -280,7 +313,7 @@ fn facts() -> Vec<String> {
 fn facts_source() -> String {
     let asserts: String = facts().iter().map(|fact| static_assert(fact)).collect();
     format!(
-        "#include <stddef.h>\ntypedef int32_t __s32;\ntypedef uint32_t __u32;\ntypedef uint64_t __u64;\n{asserts}"
+        "#include <stddef.h>\ntypedef uint8_t __u8;\ntypedef int32_t __s32;\ntypedef uint32_t __u32;\ntypedef uint64_t __u64;\n{asserts}"
     )
 }
 

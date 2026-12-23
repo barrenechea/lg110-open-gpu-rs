@@ -21,10 +21,15 @@ const DEFINES: [&str; 4] = [
     "-DHAVE_LIBDRM_ATOMIC_PRIMITIVES=1",
     "-DHAVE_VISIBILITY=1",
 ];
-const HARNESS: [(&str, &str); 3] = [
+const HARNESS: [(&str, &str); 5] = [
     ("libdrm_fake_kernel.h", include_str!("libdrm_fake_kernel.h")),
     ("libdrm_fake_kernel.c", include_str!("libdrm_fake_kernel.c")),
+    ("libdrm_scenarios.h", include_str!("libdrm_scenarios.h")),
     ("libdrm_scenarios.c", include_str!("libdrm_scenarios.c")),
+    (
+        "libdrm_bo_scenarios.c",
+        include_str!("libdrm_bo_scenarios.c"),
+    ),
 ];
 
 #[derive(Debug)]
@@ -40,7 +45,7 @@ const NO_VERSION: &str = "gsgpu_device_initialize: drmGetVersion failed\n\
                           version 0xaaaaaaaa.0xbbbbbbbb, no device\n\
                           exit 0\n";
 
-const INTENDED_DIFFERENCES: [IntendedDifference; 4] = [
+const INTENDED_DIFFERENCES: [IntendedDifference; 7] = [
     IntendedDifference {
         parity_row: "libdrm-flink-fd-replaced",
         scenario: "authenticate_twice",
@@ -79,6 +84,35 @@ const INTENDED_DIFFERENCES: [IntendedDifference; 4] = [
              same 1\n\
              gsgpu_device_deinitialize = 0\n\
              \x20 close(4)\n",
+    },
+    IntendedDifference {
+        parity_row: "libdrm-flink-fd-replaced",
+        scenario: "replace_the_second_descriptor",
+        c: "\x20 dup(7) = 8\n\
+             gsgpu_device_initialize = 0\n\
+             version 0x1.0x5, device\n\
+             \x20 ioctl(4, 0xc00c642d) PRIME_HANDLE_TO_FD handle=1 flags=0x80000 fd=-1 gives 9 = 0\n\
+             \x20 ioctl(8, 0xc00c642e) PRIME_FD_TO_HANDLE handle=0 flags=0 fd=9 gives handle 1 = 0\n\
+             \x20 close(9)\n",
+        rust: "\x20 dup(7) = 8\n\
+             \x20 close(6)\n\
+             gsgpu_device_initialize = 0\n\
+             version 0x1.0x5, device\n\
+             \x20 ioctl(4, 0xc00c642d) PRIME_HANDLE_TO_FD handle=1 flags=0x80000 fd=-1 gives 6 = 0\n\
+             \x20 ioctl(8, 0xc00c642e) PRIME_FD_TO_HANDLE handle=0 flags=0 fd=6 gives handle 1 = 0\n\
+             \x20 close(6)\n",
+    },
+    IntendedDifference {
+        parity_row: "libdrm-list-failed-result",
+        scenario: "list_buffers",
+        c: "result written\n",
+        rust: "result untouched\n",
+    },
+    IntendedDifference {
+        parity_row: "libdrm-flink-fd-lock",
+        scenario: "replace_the_descriptor_during_a_call",
+        c: "the exports give -1 and 0, the import -1, 3 refused calls\n",
+        rust: "the exports give 0 and 0, the import 0, 0 refused calls\n",
     },
 ];
 
@@ -144,14 +178,20 @@ fn run_side(
     compile
         .args(["-Wall", "-Wextra", "-Werror", "-rdynamic", "-o"])
         .arg(&program)
-        .arg(sources.join("libdrm_scenarios.c"))
-        .arg(sources.join("libdrm_fake_kernel.c"))
+        .args(
+            HARNESS
+                .iter()
+                .map(|(name, _)| sources.join(name))
+                .filter(|path| path.extension() == Some(OsStr::new("c"))),
+        )
         .arg(&library);
     run_command(compile)?;
     let mut scenarios = target.run_command(&program, paths);
     scenarios
         .current_dir(&directory)
         .env("LD_LIBRARY_PATH", &directory)
+        // Before glibc 2.41 calloc skips this cache, and mallinfo2 counts its chunks as in use.
+        .env("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0")
         .env_remove("LIBGL_DEBUG");
     let lines: Vec<String> = capture_stdout(scenarios)?
         .split(|byte| *byte == b'\n')
@@ -232,16 +272,23 @@ fn check_coverage(output: &str, ported: &[&str]) -> Result<(), String> {
     }
 }
 
-fn split_scenarios(output: &str) -> BTreeMap<&str, &str> {
-    output
+fn split_scenarios(output: &str) -> Result<BTreeMap<&str, &str>, String> {
+    let mut records = BTreeMap::new();
+    for (name, record) in output
         .split("== ")
         .filter_map(|scenario| scenario.split_once('\n'))
-        .collect()
+    {
+        if records.insert(name, record).is_some() {
+            return Err(format!("{name}: two scenarios have this name"));
+        }
+    }
+    Ok(records)
 }
 
-/// Requires the same record of each scenario, but for the intended differences.
+/// Requires the same record of each scenario, but for the intended differences, and lists every
+/// scenario that differs.
 fn compare(c: &str, rust: &str) -> Result<usize, String> {
-    let (c, rust) = (split_scenarios(c), split_scenarios(rust));
+    let (c, rust) = (split_scenarios(c)?, split_scenarios(rust)?);
     if !c.keys().eq(rust.keys()) || c.is_empty() {
         return Err(format!(
             "scenarios differ: C {:?}, Rust {:?}",
@@ -249,6 +296,7 @@ fn compare(c: &str, rust: &str) -> Result<usize, String> {
             rust.keys()
         ));
     }
+    let mut differing = Vec::new();
     for (name, c_record) in &c {
         let mut expected = String::from(*c_record);
         for difference in &INTENDED_DIFFERENCES {
@@ -272,7 +320,7 @@ fn compare(c: &str, rust: &str) -> Result<usize, String> {
                 .zip(actual.lines())
                 .take_while(|(expected, actual)| expected == actual)
                 .count();
-            return Err(format!(
+            differing.push(format!(
                 "{name}, line {}: expected {:?}, the Rust library gives {:?}",
                 line + 1,
                 expected.lines().nth(line),
@@ -280,7 +328,11 @@ fn compare(c: &str, rust: &str) -> Result<usize, String> {
             ));
         }
     }
-    Ok(c.len())
+    if differing.is_empty() {
+        Ok(c.len())
+    } else {
+        Err(differing.join("\n"))
+    }
 }
 
 #[cfg(test)]
@@ -312,12 +364,32 @@ mod tests {
     }
 
     #[test]
+    fn compare_lists_every_differing_scenario() {
+        let c = "== a\none\nexit 0\n== b\ntwo\nexit 0\n== c\nthree\nexit 0\n";
+        let rust = "== a\nx\nexit 0\n== b\ntwo\nexit 0\n== c\ny\nexit 0\n";
+
+        let error = compare(c, rust).unwrap_err();
+        assert_eq!(error.lines().count(), 2, "{error}");
+        assert!(
+            error.starts_with("a, line 1") && error.contains("\nc, line 1"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn compare_requires_the_same_scenarios() {
         let (a, b) = ("== a\nx\nexit 0\n", "== b\nx\nexit 0\n");
 
         assert!(compare(a, b).is_err());
         assert!(compare(&[a, b].concat(), a).is_err());
         assert!(compare("", "").is_err());
+    }
+
+    #[test]
+    fn compare_rejects_a_repeated_name() {
+        let twice = "== a\nx\nexit 0\n== a\ny\nexit 0\n";
+
+        assert!(compare(twice, twice).is_err());
     }
 
     #[test]

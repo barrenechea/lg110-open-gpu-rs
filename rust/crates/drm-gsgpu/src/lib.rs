@@ -2,11 +2,16 @@
 //! the C API.
 
 mod asic_ids;
+mod bo;
+mod bo_list;
+mod cs;
 mod device;
 mod drm;
 mod info;
 mod types;
 
+pub use bo::*;
+pub use bo_list::*;
 pub use device::*;
 pub use info::*;
 pub use types::*;

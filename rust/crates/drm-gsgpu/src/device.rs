@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, Weak};
 use lg1xx_uapi::{GSGPU_INFO_ACCEL_WORKING, InfoDevice};
 
 use crate::asic_ids;
-use crate::drm::{self, lock, message};
+use crate::bo::BoTable;
+use crate::drm::{self, DeviceFd, lock, message};
 use crate::info;
 use crate::types::{GSGPU_GPU_VA_RANGE_GENERAL, GSGPU_SW_INFO_ADDRESS32_HI, GpuInfo};
 
@@ -21,33 +22,15 @@ static DEVICES: Mutex<Vec<Weak<Device>>> = Mutex::new(Vec::new());
 #[derive(Debug)]
 pub struct Device {
     c_prefix: [u64; C_PREFIX_WORDS],
-    dev_info: InfoDevice,
+    pub(crate) dev_info: InfoDevice,
     pub(crate) info: GpuInfo,
     pub(crate) fd: DeviceFd,
-    flink_fd: Mutex<Option<DeviceFd>>,
+    pub(crate) flink_fd: Mutex<Option<DeviceFd>>,
     major_version: u32,
     minor_version: u32,
     primary_node_name: Option<OsString>,
     marketing_name: Option<CString>,
-}
-
-#[derive(Debug)]
-pub(crate) struct DeviceFd(pub(crate) c_int);
-
-impl DeviceFd {
-    fn duplicate(fd: c_int) -> Self {
-        // SAFETY: dup accepts any integer and fails on one that is not a descriptor.
-        Self(unsafe { libc::dup(fd) })
-    }
-}
-
-impl Drop for DeviceFd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            // SAFETY: this value owns the descriptor.
-            unsafe { libc::close(self.0) };
-        }
-    }
+    pub(crate) bo_table: Mutex<BoTable>,
 }
 
 impl Device {
@@ -94,6 +77,7 @@ impl Device {
             major_version: major.cast_unsigned(),
             minor_version: minor.cast_unsigned(),
             primary_node_name,
+            bo_table: Mutex::default(),
         })
     }
 }

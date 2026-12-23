@@ -18,7 +18,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 lg1xx-uapi = { path = "../lg1xx-uapi" }
 # The C API reports some errors through errno, which the linux_raw backend of rustix does not set.
-libc = "0.2.191"
+libc.workspace = true
 
 [lints]
 workspace = true

@@ -1,4 +1,3 @@
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,17 +10,11 @@
 #include "gsgpu_drm.h"
 #include "gsgpu_internal.h"
 #include "libdrm_fake_kernel.h"
+#include "libdrm_scenarios.h"
 
-#define CARD 0
-#define RENDER 128
-#define OTHER_CARD 1
 #define ID_TABLE "gsgpu.ids"
-#define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
-#define CALL(function, ...) report(#function, (errno = 0, function(__VA_ARGS__)))
-#define DUMP(value) dump(#value, &(value), sizeof(value))
-
-static int report(const char *function, int result)
+int report(const char *function, int result)
 {
 	int error = errno;
 
@@ -32,7 +25,7 @@ static int report(const char *function, int result)
 	return result;
 }
 
-static void dump(const char *name, const void *data, size_t size)
+void dump(const char *name, const void *data, size_t size)
 {
 	const unsigned char *bytes = data;
 
@@ -42,13 +35,13 @@ static void dump(const char *name, const void *data, size_t size)
 	printf("\n");
 }
 
-static void require(bool condition)
+void require(bool condition)
 {
 	if (!condition)
 		abort();
 }
 
-static gsgpu_device_handle initialize(int fd)
+gsgpu_device_handle initialize(int fd)
 {
 	uint32_t major = 0xaaaaaaaa, minor = 0xbbbbbbbb;
 	gsgpu_device_handle device = (gsgpu_device_handle)1;
@@ -58,7 +51,7 @@ static gsgpu_device_handle initialize(int fd)
 	return device;
 }
 
-static gsgpu_device_handle open_card(void)
+gsgpu_device_handle open_card(void)
 {
 	return initialize(open_node(CARD, true));
 }
@@ -461,12 +454,7 @@ static void query_address_ranges(void)
 	}
 }
 
-#define SCENARIO(function) { #function, function }
-
-static const struct {
-	const char *name;
-	void (*run)(void);
-} scenarios[] = {
+static const struct scenario scenarios[] = {
 	SCENARIO(open_and_close),
 	SCENARIO(open_render_node),
 	SCENARIO(open_two_devices),
@@ -502,6 +490,7 @@ static void reset_kernel(void)
 	kernel.version_major = 1;
 	kernel.version_minor = 5;
 	kernel.accel_working = 1;
+	kernel.failing_whence = -1;
 	for (size_t i = 0; i < sizeof(kernel.device); i++)
 		bytes[i] = (unsigned char)(i * 11 + 5);
 	kernel.device.device_id = 0x7a25;
@@ -513,33 +502,40 @@ static void reset_kernel(void)
 	kernel.device.high_va_max = 0;
 }
 
-int main(void)
+static bool run_all(const struct scenario *scenarios, size_t count)
 {
 	static const char table[] = "# ids\n\n1.0.0\n7A25,\t1,\tLG110 test\n";
 
-	setvbuf(stdout, NULL, _IONBF, 0);
-	start_fake_kernel();
-	if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
-		return 1;
-	for (size_t i = 0; i < COUNT(scenarios); i++) {
+	for (size_t i = 0; i < count; i++) {
 		int status;
 
 		printf("== %s\n", scenarios[i].name);
 		write_table(table, sizeof(table) - 1);
 		pid_t child = fork();
 		if (child < 0)
-			return 1;
+			return false;
 		if (!child) {
 			reset_kernel();
+			alarm(60);
 			scenarios[i].run();
 			exit(0);
 		}
 		if (waitpid(child, &status, 0) != child)
-			return 1;
+			return false;
 		if (WIFSIGNALED(status))
 			printf("signal %d\n", WTERMSIG(status));
 		else
 			printf("exit %d\n", WEXITSTATUS(status));
 	}
-	return 0;
+	return true;
+}
+
+int main(void)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	start_fake_kernel();
+	if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
+		return 1;
+	return !run_all(scenarios, COUNT(scenarios)) ||
+	       !run_all(buffer_scenarios, buffer_scenario_count);
 }

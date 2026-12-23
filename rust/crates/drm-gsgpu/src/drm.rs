@@ -2,13 +2,21 @@ use std::ffi::{CString, OsString, c_char, c_int, c_uint, c_ulong};
 use std::fs;
 use std::io::{self, Write as _};
 use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use lg1xx_uapi::{
+    DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, GemClose,
+    PrimeHandle,
+};
+
 const DRM_IOCTL_BASE: u32 = 0x64;
 const DRM_IOCTL_VERSION: c_ulong = libc::_IOWR::<Version>(DRM_IOCTL_BASE, 0x00);
 const DRM_IOCTL_GET_CLIENT: c_ulong = libc::_IOWR::<Client>(DRM_IOCTL_BASE, 0x05);
+const DRM_IOCTL_GEM_FLINK: c_ulong = libc::_IOWR::<GemFlink>(DRM_IOCTL_BASE, 0x0a);
+const DRM_IOCTL_GEM_OPEN: c_ulong = libc::_IOWR::<GemOpen>(DRM_IOCTL_BASE, 0x0b);
 
 #[repr(C)]
 #[derive(Debug)]
@@ -33,6 +41,40 @@ struct Client {
     uid: c_ulong,
     magic: c_ulong,
     iocs: c_ulong,
+}
+
+#[repr(C)]
+#[derive(Debug, Default)]
+struct GemFlink {
+    handle: u32,
+    name: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default)]
+pub(crate) struct GemOpen {
+    name: u32,
+    pub(crate) handle: u32,
+    pub(crate) size: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct DeviceFd(pub(crate) c_int);
+
+impl DeviceFd {
+    pub(crate) fn duplicate(fd: c_int) -> Self {
+        // SAFETY: dup accepts any integer and fails on one that is not a descriptor.
+        Self(unsafe { libc::dup(fd) })
+    }
+}
+
+impl Drop for DeviceFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: this value owns the descriptor.
+            unsafe { libc::close(self.0) };
+        }
+    }
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -202,4 +244,83 @@ pub(crate) fn version(fd: c_int) -> Option<[c_int; 3]> {
         return None;
     }
     Some([version.major, version.minor, version.patchlevel])
+}
+
+#[expect(
+    clippy::as_conversions,
+    reason = "the kernel takes user pointers as a u64 and accesses memory through them"
+)]
+pub(crate) fn address<T>(pointer: *const T) -> u64 {
+    pointer as u64
+}
+
+/// Issues a core DRM ioctl and passes a failure on as the raw result, with the reason in errno.
+///
+/// # Safety
+///
+/// As for `ioctl`.
+unsafe fn core_call<T>(fd: &DeviceFd, request: c_ulong, argument: &mut T) -> Result<(), c_int> {
+    // SAFETY: the caller upholds the contract of `ioctl`.
+    match unsafe { ioctl(fd.0, request, argument) } {
+        0 => Ok(()),
+        code => Err(code),
+    }
+}
+
+/// Exports a GEM handle as a dma-buf.
+pub(crate) fn prime_handle_to_fd(fd: &DeviceFd, handle: u32) -> Result<OwnedFd, c_int> {
+    let mut prime = PrimeHandle {
+        handle,
+        flags: libc::O_CLOEXEC.cast_unsigned(),
+        fd: -1,
+    };
+    let request = c_ulong::from(DRM_IOCTL_PRIME_HANDLE_TO_FD);
+    // SAFETY: PRIME_HANDLE_TO_FD takes a `PrimeHandle`, which holds no pointer.
+    unsafe { core_call(fd, request, &mut prime) }?;
+    // SAFETY: the kernel made this descriptor for the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
+}
+
+/// Finds or makes the GEM handle of a dma-buf.
+pub(crate) fn prime_fd_to_handle(fd: &DeviceFd, dma_buf: c_int) -> Result<u32, c_int> {
+    let mut prime = PrimeHandle {
+        fd: dma_buf,
+        ..PrimeHandle::default()
+    };
+    let request = c_ulong::from(DRM_IOCTL_PRIME_FD_TO_HANDLE);
+    // SAFETY: PRIME_FD_TO_HANDLE takes a `PrimeHandle`, which holds no pointer.
+    unsafe { core_call(fd, request, &mut prime) }?;
+    Ok(prime.handle)
+}
+
+/// Finds or makes the GEM handle that another DRM file has for the object of a handle.
+pub(crate) fn share_handle(from: &DeviceFd, handle: u32, to: &DeviceFd) -> Result<u32, c_int> {
+    let dma_buf = prime_handle_to_fd(from, handle)?;
+    prime_fd_to_handle(to, dma_buf.as_raw_fd())
+}
+
+/// Names the object of a GEM handle for other processes.
+pub(crate) fn flink(fd: &DeviceFd, handle: u32) -> Result<u32, c_int> {
+    let mut flink = GemFlink { handle, name: 0 };
+    // SAFETY: GEM_FLINK takes a `GemFlink`, which holds no pointer.
+    unsafe { core_call(fd, DRM_IOCTL_GEM_FLINK, &mut flink) }?;
+    Ok(flink.name)
+}
+
+/// Opens the object of a name.
+pub(crate) fn open_name(fd: &DeviceFd, name: u32) -> Result<GemOpen, c_int> {
+    let mut open = GemOpen {
+        name,
+        ..GemOpen::default()
+    };
+    // SAFETY: GEM_OPEN takes a `GemOpen`, which holds no pointer.
+    unsafe { core_call(fd, DRM_IOCTL_GEM_OPEN, &mut open) }?;
+    Ok(open)
+}
+
+/// Closes a GEM handle and ignores a failure, as the C does.
+pub(crate) fn close_handle(fd: &DeviceFd, handle: u32) {
+    let mut close = GemClose { handle, pad: 0 };
+    // SAFETY: GEM_CLOSE takes a `GemClose`, which holds no pointer.
+    unsafe { ioctl(fd.0, c_ulong::from(DRM_IOCTL_GEM_CLOSE), &mut close) };
 }

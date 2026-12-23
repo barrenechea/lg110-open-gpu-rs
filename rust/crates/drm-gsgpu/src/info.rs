@@ -9,8 +9,8 @@ use lg1xx_uapi::{
     InfoQueryHwIp, InfoReadMmrReg, InfoRequest, InfoSensor, InfoVramGtt, QueryFw,
 };
 
-use crate::device::{Device, DeviceFd};
-use crate::drm;
+use crate::device::Device;
+use crate::drm::{self, DeviceFd};
 use crate::types::{GdsResourceInfo, GpuInfo, HeapInfo};
 
 /// Issues one INFO query and returns 0 or a negated errno.
@@ -26,21 +26,13 @@ unsafe fn query(
     value: *mut c_void,
 ) -> c_int {
     let mut info = Info {
-        return_pointer: address(value),
+        return_pointer: drm::address(value),
         return_size: size,
         query,
         request,
     };
     // SAFETY: INFO takes an `Info`, and the caller vouches for the return buffer.
     unsafe { drm::command(fd.0, DRM_IOCTL_GSGPU_INFO, &mut info) }
-}
-
-#[expect(
-    clippy::as_conversions,
-    reason = "the kernel takes the pointer as a u64 and writes through it"
-)]
-fn address(value: *mut c_void) -> u64 {
-    value as u64
 }
 
 pub(crate) fn no_request() -> InfoRequest {
