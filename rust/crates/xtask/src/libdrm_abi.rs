@@ -407,23 +407,29 @@ pub(crate) fn built_library(build: Command) -> Result<PathBuf, Box<dyn Error>> {
         .ok_or_else(|| format!("cargo reported no shared library for {PACKAGE}").into())
 }
 
+fn readelf(library: &Path, flag: &str) -> Result<String, Box<dyn Error>> {
+    let mut command = Command::new(READELF);
+    command
+        .env("LC_ALL", "C")
+        .args(["--wide", flag])
+        .arg(library);
+    Ok(String::from_utf8(capture_stdout(command)?)?)
+}
+
+/// Lists the names a shared library exports.
+pub(super) fn library_exports(library: &Path) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    Ok(exports(&readelf(library, "--dyn-syms")?))
+}
+
 fn check_library(library: &Path, symbols: &str, soname: &str) -> Result<(), Box<dyn Error>> {
-    let readelf = |flag: &str| -> Result<String, Box<dyn Error>> {
-        let mut command = Command::new(READELF);
-        command
-            .env("LC_ALL", "C")
-            .args(["--wide", flag])
-            .arg(library);
-        Ok(String::from_utf8(capture_stdout(command)?)?)
-    };
     let expected_soname = format!("Library soname: [{soname}]");
-    if !readelf("--dynamic")?
+    if !readelf(library, "--dynamic")?
         .lines()
         .any(|line| line.ends_with(&expected_soname))
     {
         return Err(format!("{} lacks {expected_soname}", library.display()).into());
     }
-    check_exports(&exports(&readelf("--dyn-syms")?), symbols)
+    check_exports(&library_exports(library)?, symbols)
 }
 
 /// Lists the names a dynamic symbol table defines.

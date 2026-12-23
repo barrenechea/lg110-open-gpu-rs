@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
 
+mod glshim;
+
 use crate::winsys_difftest::Target;
 use crate::{Paths, capture_stdout, cargo};
 
@@ -26,6 +28,18 @@ const LIBRARIES: [&str; 3] = [EGL_LIBRARY, GLES_LIBRARY, X11_LIBRARY];
 const NULL_CALL_EXIT: i32 = 99;
 const OTHER_FAULT_EXIT: i32 = 98;
 const SIGPIPE: i32 = 13;
+const READ_VARIABLES: [&str; 10] = [
+    "LAB_PLATFORM",
+    "LG1XX_NO_SUBMIT",
+    "GLSHIM_W",
+    "GLSHIM_H",
+    "GLSHIM_SHOW",
+    "GLSHIM_EVERY",
+    "GLSHIM_VERIFY",
+    "GLSHIM_VEVERY",
+    "GLSHIM_DUMP",
+    "GLSHIM_DUMP_AT",
+];
 
 const DLSYM_NAMES: [&str; 8] = [
     "eglGetDisplay",
@@ -172,28 +186,40 @@ impl Outcome {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Profile {
+    Debug,
+    Release,
+}
+
+#[derive(Debug)]
+struct Launch {
+    program: PathBuf,
+    preload: PathBuf,
+}
+
 #[derive(Debug)]
 struct Programs<'a> {
     paths: &'a Paths,
     target: Target,
     stubs: &'a Stubs,
-    reference: PathBuf,
-    port: PathBuf,
+    reference: Launch,
+    port: Launch,
 }
 
 impl Programs<'_> {
     fn start(
         &self,
-        program: &Path,
+        launch: &Launch,
         libraries: &Path,
         environment: &[(&str, &[u8])],
         output: PipeWriter,
     ) -> io::Result<Child> {
-        let mut command = self.target.run_command(program, self.paths);
-        for name in ["LAB_PLATFORM", "LG1XX_NO_SUBMIT"] {
+        let mut command = self.target.run_command(&launch.program, self.paths);
+        for name in READ_VARIABLES {
             command.env_remove(name);
         }
-        let preload = self.stubs.sleep.display();
+        let preload = launch.preload.display();
         match self.target {
             Target::Host => command.env("LD_PRELOAD", preload.to_string()),
             Target::LoongArch => command.env("QEMU_SET_ENV", format!("LD_PRELOAD={preload}")),
@@ -212,12 +238,12 @@ impl Programs<'_> {
 
     fn run(
         &self,
-        program: &Path,
+        launch: &Launch,
         libraries: &Path,
         environment: &[(&str, &[u8])],
     ) -> Result<Outcome, Box<dyn Error>> {
         let (mut reader, writer) = io::pipe()?;
-        let mut child = self.start(program, libraries, environment, writer)?;
+        let mut child = self.start(launch, libraries, environment, writer)?;
         let mut output = Vec::new();
         reader.read_to_end(&mut output)?;
         Ok(Outcome {
@@ -228,12 +254,12 @@ impl Programs<'_> {
 
     fn run_without_reader(
         &self,
-        program: &Path,
+        launch: &Launch,
         libraries: &Path,
     ) -> Result<ExitStatus, Box<dyn Error>> {
         let (reader, writer) = io::pipe()?;
         drop(reader);
-        Ok(self.start(program, libraries, &[], writer)?.wait()?)
+        Ok(self.start(launch, libraries, &[], writer)?.wait()?)
     }
 
     fn compare(
@@ -339,19 +365,19 @@ fn compile_stub(
     Ok(object)
 }
 
-/// Links a stub library, without the symbol `hidden`.
+/// Links a stub library, without the `hidden` symbols.
 fn link_stub(
     paths: &Paths,
     target: Target,
     object: &Path,
     library: &Path,
-    hidden: Option<&str>,
+    hidden: &[&str],
 ) -> Result<(), Box<dyn Error>> {
     let mut cc = Command::new(target.cc(paths));
     cc.arg("-shared").arg(object).arg("-o").arg(library);
-    if let Some(symbol) = hidden {
+    if !hidden.is_empty() {
         let script = library.with_extension("map");
-        fs::write(&script, format!("{{ local: {symbol}; }};\n"))?;
+        fs::write(&script, format!("{{ local: {}; }};\n", hidden.join("; ")))?;
         cc.arg(format!("-Wl,--version-script={}", script.display()));
     }
     capture_stdout(cc)?;
@@ -368,17 +394,17 @@ fn copy_libraries(full: &Path, name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(folder)
 }
 
-/// Copies the stub libraries and links the EGL and GL ones again without `symbol`.
-fn hide_symbol(
+/// Copies the stub libraries and links the EGL and GL ones again without `symbols`.
+fn hide_symbols(
     paths: &Paths,
     target: Target,
     object: &Path,
     full: &Path,
-    symbol: &str,
+    symbols: &[&str],
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let folder = copy_libraries(full, &format!("no-{symbol}"))?;
+    let folder = copy_libraries(full, &format!("no-{}", symbols.join("-")))?;
     let egl = folder.join(EGL_LIBRARY);
-    link_stub(paths, target, object, &egl, Some(symbol))?;
+    link_stub(paths, target, object, &egl, symbols)?;
     fs::copy(egl, folder.join(GLES_LIBRARY))?;
     Ok(folder)
 }
@@ -392,7 +418,13 @@ fn break_libraries(full: &Path, broken: &[&str]) -> Result<PathBuf, Box<dyn Erro
     Ok(folder)
 }
 
-fn build_port(paths: &Paths, target: Target, name: &str) -> Result<PathBuf, Box<dyn Error>> {
+/// Builds a crate and returns the folder of its output.
+fn build_port(
+    paths: &Paths,
+    target: Target,
+    name: &str,
+    profile: Profile,
+) -> Result<PathBuf, Box<dyn Error>> {
     let target_dir = paths.workspace.join("target");
     let args = ["build", "--quiet", "--locked", "--package", name];
     let (mut command, profile_dir) = match target {
@@ -404,8 +436,15 @@ fn build_port(paths: &Paths, target: Target, name: &str) -> Result<PathBuf, Box<
         }
     };
     command.arg("--target-dir").arg(&target_dir);
+    let folder = match profile {
+        Profile::Debug => "debug",
+        Profile::Release => {
+            command.arg("--release");
+            "release"
+        }
+    };
     capture_stdout(command)?;
-    Ok(profile_dir.join("debug").join(name))
+    Ok(profile_dir.join(folder))
 }
 
 fn build_reference(
@@ -416,25 +455,41 @@ fn build_reference(
     demo: &Demo,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let program = dir.join(target.name()).join(demo.name);
+    let source = paths.repo.join(demo.source);
+    let x11 = demo.uses_x11.then_some(stubs.full.as_path());
+    build_program(paths, target, &source, &program, x11)?;
+    Ok(program)
+}
+
+/// Compiles a C program, with the stub Xlib in the folder `x11` when it uses one.
+fn build_program(
+    paths: &Paths,
+    target: Target,
+    source: &Path,
+    program: &Path,
+    x11: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
     let mut cc = Command::new(target.cc(paths));
     cc.args(["-std=gnu11", "-O2"])
-        .arg(paths.repo.join(demo.source))
+        .arg(source)
         .arg("-o")
-        .arg(&program)
+        .arg(program)
         .arg("-ldl");
-    if demo.uses_x11 {
+    if let Some(folder) = x11 {
         cc.arg("-idirafter")
             .arg(paths.sysroot().join("usr/include"))
             .arg("-L")
-            .arg(&stubs.full)
+            .arg(folder)
             .arg(format!("-l:{X11_LIBRARY}"));
     }
     capture_stdout(cc)?;
-    Ok(program)
+    Ok(())
 }
 
 #[derive(Debug)]
 struct Stubs {
+    gl_object: PathBuf,
+    x11_object: PathBuf,
     full: PathBuf,
     no_core_display: PathBuf,
     broken_gles: PathBuf,
@@ -446,30 +501,32 @@ struct Stubs {
 impl Stubs {
     fn build(paths: &Paths, target: Target, dir: &Path) -> Result<Self, Box<dyn Error>> {
         let [gl, x11, sleep] = STUB_SOURCES.map(|(name, _)| compile_stub(paths, target, dir, name));
-        let (object, sleep) = (gl?, sleep?);
+        let (object, x11, sleep) = (gl?, x11?, sleep?);
         let full = object.with_file_name("full");
         fs::create_dir_all(&full)?;
-        link_stub(paths, target, &x11?, &full.join(X11_LIBRARY), None)?;
+        link_stub(paths, target, &x11, &full.join(X11_LIBRARY), &[])?;
         let sleep_library = sleep.with_extension("so");
-        link_stub(paths, target, &sleep, &sleep_library, None)?;
-        link_stub(paths, target, &object, &full.join(EGL_LIBRARY), None)?;
+        link_stub(paths, target, &sleep, &sleep_library, &[])?;
+        link_stub(paths, target, &object, &full.join(EGL_LIBRARY), &[])?;
         fs::copy(full.join(EGL_LIBRARY), full.join(GLES_LIBRARY))?;
         let mut altered = vec![
             break_libraries(&full, &[EGL_LIBRARY])?,
             break_libraries(&full, &[EGL_LIBRARY, GLES_LIBRARY])?,
         ];
         for symbol in DLSYM_NAMES {
-            altered.push(hide_symbol(paths, target, &object, &full, symbol)?);
+            altered.push(hide_symbols(paths, target, &object, &full, &[symbol])?);
         }
         let only_in_gles = copy_libraries(&full, "symbol-in-gles")?;
         let egl = only_in_gles.join(EGL_LIBRARY);
-        link_stub(paths, target, &object, &egl, Some("eglInitialize"))?;
+        link_stub(paths, target, &object, &egl, &["eglInitialize"])?;
         altered.push(only_in_gles);
         Ok(Self {
-            no_core_display: hide_symbol(paths, target, &object, &full, CORE_DISPLAY)?,
+            no_core_display: hide_symbols(paths, target, &object, &full, &[CORE_DISPLAY])?,
             broken_gles: break_libraries(&full, &[GLES_LIBRARY])?,
             no_x11: break_libraries(&full, &[X11_LIBRARY])?,
             sleep: sleep_library,
+            gl_object: object,
+            x11_object: x11,
             full,
             altered,
         })
@@ -554,22 +611,29 @@ fn check(programs: &Programs<'_>, demo: &Demo) -> Result<usize, Box<dyn Error>> 
 
 fn check_target(paths: &Paths, target: Target, dir: &Path) -> Result<(), Box<dyn Error>> {
     let stubs = Stubs::build(paths, target, dir)?;
+    let report = |name: &str, cases: Result<usize, Box<dyn Error>>| {
+        let cases = cases.map_err(|err| format!("{name}: {err}"))?;
+        eprintln!(
+            "demo-difftest: {cases} {name} cases pass on {}",
+            target.name()
+        );
+        Ok::<_, Box<dyn Error>>(())
+    };
     for demo in DEMOS {
+        let launch = |program: PathBuf| Launch {
+            program,
+            preload: stubs.sleep.clone(),
+        };
         let programs = Programs {
             paths,
             target,
             stubs: &stubs,
-            reference: build_reference(paths, target, dir, &stubs, demo)?,
-            port: build_port(paths, target, demo.name)?,
+            reference: launch(build_reference(paths, target, dir, &stubs, demo)?),
+            port: launch(build_port(paths, target, demo.name, Profile::Debug)?.join(demo.name)),
         };
-        let cases = check(&programs, demo).map_err(|err| format!("{}: {err}", demo.name))?;
-        eprintln!(
-            "demo-difftest: {cases} {} cases pass on {}",
-            demo.name,
-            target.name()
-        );
+        report(demo.name, check(&programs, demo))?;
     }
-    Ok(())
+    report(glshim::NAME, glshim::check(paths, target, dir, &stubs))
 }
 
 pub(crate) fn run(paths: &Paths, is_host_only: bool) -> Result<(), Box<dyn Error>> {

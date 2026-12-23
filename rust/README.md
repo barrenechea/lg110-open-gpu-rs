@@ -18,6 +18,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 | `demo-egl` | The surfaceless EGL setup, the OpenGL ES 2.0 calls, and the library loader and output helpers the demo ports share. It opens the libraries at run time. Its `print_line` writes to stdout itself, because the demos print environment values that may not be UTF-8 | out of tree: Rust 1.100 |
 | `corner` | The port of [`demos/CORNER.c`](../demos/CORNER.c), which checks if the Y mirror is specific to the default framebuffer | out of tree: Rust 1.100 |
 | `show` | The port of [`demos/SHOW.c`](../demos/SHOW.c), which renders off screen and shows the picture in an X window for 20 s. It opens `libX11.so.6` at run time | out of tree: Rust 1.100 |
+| `glshim` | The port of [`demos/GLSHIM.c`](../demos/GLSHIM.c), an `LD_PRELOAD` library that renders an X11 EGL program on the LG110 and copies the frames into its window. A `cdylib` that hooks `dlsym` with a function per architecture, and exports the symbols of the C library and no others | out of tree: Rust 1.100 |
 | `xtask` | Build, lint and ABI checks | out of tree: Rust 1.100 |
 | `lg1xx-parity` | The Rust half of the parity corpus gate: deserializes a serialized NIR blob and compiles it through the `lg1xx-compiler-nir` pipeline, printing the dwords and register counts the xtask diffs against the C++ replay. A standalone workspace root, so the workspace build does not link it | out of tree: Rust 1.100 |
 | `lg1xx-hw-fuzz` | cargo-fuzz targets for the `lg1xx-hw` tiling and detile functions: arbitrary geometry and gates exercised against the C contract. A standalone workspace root outside `crates/*`, so the workspace build does not link it. `ci` runs a fmt, clippy and build step on it on the host | out of tree: Rust 1.100 |
@@ -30,7 +31,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 - `bindgen` on `PATH` (`cargo install bindgen-cli`), which Mesa needs whenever Rust is on.
 - `qemu-user`, for `qemu-loongarch64`.
 - A host C compiler named `cc` with pthreads and support for ThreadSanitizer and the UndefinedBehaviorSanitizer null check. Both sanitizers must report source file names.
-- A host `nm` (binutils), which `winsys-difftest` uses, and `readelf` (binutils), which `libdrm-abi` uses.
+- A host `nm` (binutils), which `winsys-difftest` uses, and `readelf` (binutils), which `libdrm-abi` and `demo-difftest` use.
 - Python 3 on `PATH` for splitting the quoted compiler commands in `winsys-difftest` and for the format table of the C libdrm in `libdrm-difftest`.
 - `git` and `sha256sum` to check the files used to build the Mesa archive.
 - `build/recipes/dev-env/setup.sh`, run once. It provides the LoongArch cross compiler and `nm` wrappers in `build/env/bin`, the sysroot in `build/env/sysroot`, libdrm's `drm.h` in that sysroot, and the Mesa source and build trees in `build/trees`.
@@ -328,8 +329,11 @@ LoongArch half needs its cross compiler too. Neither half needs a Mesa build. A 
 picture it is given, and a preloaded stub replaces the sleep of 20 s. Each logs its
 calls to the pipe the program prints to. The bytes in that pipe and the exit code must
 be equal, so the order of calls and lines is compared too. The Xlib functions that are
-macros in C are not logged. Their results show in the arguments of later calls. The
-harness does not touch a GPU or an X server.
+macros in C are not logged, but for `XDestroyImage`, and neither is
+`XVisualIDFromVisual`. Their results show in the arguments of later calls or in the
+printed lines. The GL calls for the pack state, which C does not make, are logged only
+when the context refuses them or none is current. The harness does not touch a GPU or an
+X server.
 
 The cases cover each library that cannot be opened, each missing symbol and entry point,
 each failing call, GL errors, an incomplete framebuffer, a mirrored default framebuffer,
@@ -348,6 +352,30 @@ need it. These kinds of case expect a difference:
 - `XCreateImage` returns NULL. C passes it on, so only the port runs, and it must print
   `XIMAGE=FAIL` and exit 3.
 - The reader of the pipe is gone. C must die of SIGPIPE, and the port must exit 0.
+
+`GLSHIM.c` is a library, so its half of `demo-difftest` runs one X11 and EGL program
+(`demo_app_glshim.c`) under the C shim and under the Rust shim, which is built for debug
+and for release. The lines of the program, the stubs and the shim go to one pipe. Both
+shims must export the same symbols. The C corner demo runs under both too, as a program
+without libX11. These cases expect a difference. The port must be right, and C must show
+the defect where its result is stable:
+
+- The config list has a `SURFACE_TYPE`, `EGL_NONE` as a value, or more than 130 values. C
+  passes on a list without an end, or one that is cut. The runs that compare a list with a
+  `SURFACE_TYPE` log only its first pairs, and the port must pass on all of it.
+- A library looks up a symbol before the shim has started. On x86_64 C answers NULL.
+- A library calls the `eglGetConfigAttrib` of the shim that early. C calls NULL.
+- The mask of a visual template does not name its ID. C logs the field, the port logs 0.
+- There is no memory for the frame, where C writes through NULL.
+- The program uses XCB. C takes its connection as an Xlib display, and reads 8 bytes
+  through the pointer to its window, which has 4.
+- An Xlib call of the copy swaps again. The port skips the inner copy.
+- libX11 lacks a function, where C dies at the first call.
+- `glReadPixels` writes nothing. The port must show a black frame.
+- The program has set a pack state (row length, skips, alignment or a pack buffer). C writes
+  past its buffer or shows another picture. The port must show the picture of a program
+  without that state, and leave the state as it was. The port stops the copies when GL
+  lacks a function for that.
 
 `uapi-layout` has two parts:
 

@@ -1,0 +1,22 @@
+[package]
+name = "glshim"
+version = "0.1.0"
+description = "Puts an X11 EGL program on the LG110 with LD_PRELOAD, the port of demos/GLSHIM.c"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

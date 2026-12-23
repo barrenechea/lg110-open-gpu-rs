@@ -9,6 +9,12 @@
 #define EGL_NONE 0x3038
 #define GL_SCISSOR_TEST 0x0C11
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_VERSION 0x1F02
+#define GL_EXTENSIONS 0x1F03
+#define GL_PACK_ROW_LENGTH 0x0D02
+#define GL_PACK_ALIGNMENT 0x0D05
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#define GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
 
 enum { MAX_SIDE = 800 };
 
@@ -21,6 +27,8 @@ static struct target window, texture;
 static struct target *bound = &window;
 static unsigned clear_pixel;
 static int scissor[4], scissor_on;
+/* Row length, skipped rows, skipped pixels, alignment: the order of the GL names. */
+static int pack[4] = {0, 0, 0, 4}, pack_buffer;
 static char display, config, context, surface;
 
 static void log_call(const char *format, ...) {
@@ -41,10 +49,21 @@ static void exit_on_null_call(int number, siginfo_t *info, void *state) {
     _exit(info->si_addr ? OTHER_FAULT_EXIT : NULL_CALL_EXIT);
 }
 
-/* The host's core dump helper takes seconds for each crash. */
-__attribute__((constructor)) static void catch_null_calls(void) {
+/* The host's core dump helper takes seconds for each crash, and a hang has no other end. */
+__attribute__((constructor)) static void set_up_stub(void) {
     struct sigaction action = {.sa_sigaction = exit_on_null_call, .sa_flags = SA_SIGINFO};
     sigaction(SIGSEGV, &action, NULL);
+    alarm(60);
+    window.width = window.height = MAX_SIDE;
+}
+
+/* A preloaded library may still be loading this one when its hooks are called. */
+__attribute__((constructor)) static void open_display_early(void) {
+    if (!getenv("STUB_LOADING"))
+        return;
+    void *(*get_display)(void *) = dlsym(RTLD_DEFAULT, "eglGetDisplay");
+    if (get_display)
+        log_call("early display %d\n", get_display(NULL) != NULL);
 }
 
 static const char *classify(const void *given, const void *expected) {
@@ -59,7 +78,9 @@ static int fails(const char *name) {
 }
 
 static void log_attributes(const int *list) {
-    for (; list && *list != EGL_NONE; list += 2)
+    /* demos/GLSHIM.c passes on a list without an end, so only the port may be read to EGL_NONE. */
+    const char *limit = getenv("STUB_ATTRIBUTES");
+    for (int left = limit ? atoi(limit) : -1; list && left && *list != EGL_NONE; list += 2, left--)
         log_call(" %#x=%d", list[0], list[1]);
     log_call("\n");
 }
@@ -75,7 +96,7 @@ void *eglGetPlatformDisplay(unsigned platform, void *native, const int *list) {
     return fails("eglGetPlatformDisplay") ? NULL : &display;
 }
 
-static void *eglGetPlatformDisplayEXT(unsigned platform, void *native, const int *list) {
+void *eglGetPlatformDisplayEXT(unsigned platform, void *native, const int *list) {
     log_call("EXT ");
     return eglGetPlatformDisplay(platform, native, list);
 }
@@ -110,14 +131,24 @@ void *eglCreateContext(void *dpy, void *cfg, void *share, const int *list) {
 void *eglCreatePbufferSurface(void *dpy, void *cfg, const int *list) {
     log_call("eglCreatePbufferSurface %s %s", classify(dpy, &display), classify(cfg, &config));
     log_attributes(list);
-    window.width = list[1];
-    window.height = list[3];
+    window.width = list[1] < MAX_SIDE ? list[1] : MAX_SIDE;
+    window.height = list[3] < MAX_SIDE ? list[3] : MAX_SIDE;
     return fails("eglCreatePbufferSurface") ? NULL : &surface;
+}
+
+unsigned eglGetConfigAttrib(void *dpy, void *cfg, int attribute, int *value) {
+    log_call("eglGetConfigAttrib %s %s %#x %d\n", classify(dpy, &display),
+             classify(cfg, &config), attribute, value != NULL);
+    if (value)
+        *value = attribute ^ 0x5a;
+    return value != NULL;
 }
 
 unsigned eglMakeCurrent(void *dpy, void *draw, void *read, void *ctx) {
     log_call("eglMakeCurrent %s %s %s %s\n", classify(dpy, &display), classify(draw, &surface),
              classify(read, &surface), classify(ctx, &context));
+    if (getenv("STUB_VERSION"))
+        log_call("GL version [%s]\n", getenv("STUB_VERSION"));
     return !fails("eglMakeCurrent");
 }
 
@@ -147,15 +178,59 @@ static void glViewport(int x, int y, int width, int height) {
     log_call("glViewport %d %d %d %d\n", x, y, width, height);
 }
 
+static const char *glGetString(unsigned name) {
+    const char *version = getenv("STUB_VERSION"), *extensions = getenv("STUB_EXTENSIONS");
+    if (version && !*version)
+        return NULL;
+    if (name == GL_VERSION)
+        return version ? version : "OpenGL ES 3.2 stub";
+    return extensions ? extensions : "";
+}
+
+/* demos/GLSHIM.c makes none of these calls, so one is logged only when it fails. */
+static int *pack_value(unsigned name) {
+    int is_buffer = name == GL_PIXEL_PACK_BUFFER_BINDING || name == GL_PIXEL_PACK_BUFFER;
+    const char *extension = is_buffer ? "GL_NV_pixel_buffer_object" : "GL_NV_pack_subimage";
+    static int refused;
+    if (!glGetString(GL_VERSION)) {
+        log_call("GL has no context for %#x\n", name);
+        return &refused;
+    }
+    int is_old = strstr(glGetString(GL_VERSION), "ES 2") || strstr(glGetString(GL_VERSION), "ES-");
+    if (name != GL_PACK_ALIGNMENT && is_old && !strstr(glGetString(GL_EXTENSIONS), extension)) {
+        log_call("GL refuses %#x\n", name);
+        return &refused;
+    }
+    return is_buffer ? &pack_buffer : &pack[name - GL_PACK_ROW_LENGTH];
+}
+
+static void glGetIntegerv(unsigned name, int *value) {
+    if (glGetString(GL_VERSION))
+        *value = *pack_value(name);
+}
+
+static void glPixelStorei(unsigned name, int value) {
+    *pack_value(name) = value;
+}
+
+static void glBindBuffer(unsigned target, unsigned name) {
+    *pack_value(target) = name;
+}
+
 static void glReadPixels(int x, int y, int width, int height, unsigned format,
                          unsigned type, unsigned char *out) {
     log_call("glReadPixels %d %d %d %d %#x %#x\n", x, y, width, height, format, type);
-    if (getenv("STUB_NO_READ"))
+    if (getenv("STUB_NO_READ") || width < 0 || height < 0 || pack_buffer)
         return;
+    int columns = width < bound->width ? width : bound->width;
+    int rows = height < bound->height ? height : bound->height;
+    size_t stride = (size_t)(pack[0] ? pack[0] : width) * 4;
+    stride = (stride + pack[3] - 1) / pack[3] * pack[3];
+    out += pack[1] * stride + pack[2] * 4;
     int flip = bound == &window && getenv("STUB_FLIP");
-    for (int row = 0; row < height; row++) {
+    for (int row = 0; row < rows; row++) {
         int from = flip ? bound->height - 1 - y - row : y + row;
-        memcpy(out + row * width * 4, bound->pixels + from * bound->width + x, width * 4);
+        memcpy(out + row * stride, bound->pixels + from * bound->width + x, columns * 4);
     }
 }
 
@@ -229,6 +304,7 @@ static const struct {
 } entries[] = {
     ENTRY(eglGetPlatformDisplayEXT), ENTRY(glClearColor), ENTRY(glClear),
     ENTRY(glFinish), ENTRY(glViewport), ENTRY(glReadPixels),
+    ENTRY(glGetString), ENTRY(glGetIntegerv), ENTRY(glPixelStorei), ENTRY(glBindBuffer),
     ENTRY(glScissor), ENTRY(glEnable), ENTRY(glDisable),
     ENTRY(glGetError), ENTRY(glGenTextures), ENTRY(glBindTexture),
     ENTRY(glTexImage2D), ENTRY(glTexParameteri), ENTRY(glGenFramebuffers),
@@ -236,8 +312,11 @@ static const struct {
 };
 
 void *eglGetProcAddress(const char *name) {
-    log_call("eglGetProcAddress %s\n", name);
-    if (is_named("STUB_MISSING", name))
+    /* demos/GLSHIM.c never looks these up, so they are not logged. */
+    if (!name || (strcmp(name, "glGetString") && strcmp(name, "glGetIntegerv") &&
+                  strcmp(name, "glPixelStorei") && strcmp(name, "glBindBuffer")))
+        log_call("eglGetProcAddress %s\n", name ? name : "NULL");
+    if (!name || is_named("STUB_MISSING", name))
         return NULL;
     for (unsigned i = 0; i < sizeof entries / sizeof *entries; i++)
         if (!strcmp(entries[i].name, name))
