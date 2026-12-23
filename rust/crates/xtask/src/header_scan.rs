@@ -37,7 +37,9 @@ pub(crate) fn main_file_text(
                 let main = *main_file.get_or_insert(file);
                 in_main_file = file == main;
                 if !in_main_file && !allowed_includes.contains(file) {
-                    return Err(format!("{main} includes {file}, which drm.h does not"));
+                    return Err(format!(
+                        "{main} includes {file}, which its include baseline does not"
+                    ));
                 }
             }
             continue;

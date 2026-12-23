@@ -6,9 +6,9 @@ use serde_json::Value;
 
 use crate::{
     Paths, apply_difftest, arena_difftest, cargo, cb_surface_difftest, clear_zs_difftest,
-    detile_difftest, difftest, gen_isa, gen_knobs, mipgen_difftest, parity, readback_difftest,
-    run_command, srd_difftest, state_difftest, state_map_difftest, surface_difftest,
-    texture_difftest, tile_difftest, uapi_layout, winsys_difftest,
+    detile_difftest, difftest, gen_isa, gen_knobs, libdrm_abi, mipgen_difftest, parity,
+    readback_difftest, run_command, srd_difftest, state_difftest, state_map_difftest,
+    surface_difftest, texture_difftest, tile_difftest, uapi_layout, winsys_difftest,
 };
 
 const PROFILE_EDITION: &str = "2024";
@@ -124,6 +124,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     gen_isa::check(paths)?;
     gen_knobs::check(paths)?;
     uapi_layout::run(paths)?;
+    libdrm_abi::run(paths)?;
     difftest::run(paths)?;
     srd_difftest::run(paths)?;
     tile_difftest::run(paths)?;
@@ -215,11 +216,11 @@ fn profile_crates(metadata: &Value) -> Result<Vec<String>, Box<dyn Error>> {
         .as_array()
         .ok_or("cargo metadata has no packages array")?;
     let own_version = full_version(env!("CARGO_PKG_RUST_VERSION"));
-    // A mesa-profile crate may depend on another crate in this workspace, so
-    // the gate only fails a dependency that reaches outside it. The meson
-    // build wires the workspace edges by hand with `link_with`.
-    let workspace_members: Vec<String> = packages
+    let profile_members: Vec<String> = packages
         .iter()
+        .filter(|package| {
+            package["rust_version"].as_str().map(full_version) != Some(own_version.clone())
+        })
         .filter_map(|package| package["name"].as_str().map(str::to_owned))
         .collect();
     let mut profile = Vec::new();
@@ -233,7 +234,7 @@ fn profile_crates(metadata: &Value) -> Result<Vec<String>, Box<dyn Error>> {
         if version == own_version {
             continue;
         }
-        if let Some(reason) = profile_rule_broken(package, &version, &workspace_members)? {
+        if let Some(reason) = profile_rule_broken(package, &version, &profile_members)? {
             return Err(format!("{name} sets rust-version {version} and {reason}").into());
         }
         profile.push(name.to_owned());
@@ -244,14 +245,11 @@ fn profile_crates(metadata: &Value) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(profile)
 }
 
-/// Names the first mesa-profile rule a package breaks. `workspace_members`
-/// holds every crate in this workspace and `MESA_VENDED` the crates Mesa
-/// vendors, both of which a mesa-profile crate may depend on. Anything else
-/// that is a normal dependency is external and fails.
+/// Names the first mesa-profile rule a package breaks.
 fn profile_rule_broken(
     package: &Value,
     version: &str,
-    workspace_members: &[String],
+    profile_members: &[String],
 ) -> Result<Option<String>, Box<dyn Error>> {
     let mesa_version = full_version(MESA_RUST_VERSION);
     if version != mesa_version {
@@ -274,20 +272,18 @@ fn profile_rule_broken(
             )));
         }
     }
-    let has_external_dependency = package["dependencies"]
+    let has_outside_dependency = package["dependencies"]
         .as_array()
         .ok_or("package without dependencies")?
         .iter()
         .any(|dependency| {
             let name = dependency["name"].as_str().unwrap_or_default();
             dependency["kind"].is_null()
-                && !workspace_members
-                    .iter()
-                    .any(|member| member.as_str() == name)
+                && !profile_members.iter().any(|member| member.as_str() == name)
                 && !MESA_VENDED.contains(&name)
         });
-    if has_external_dependency {
-        return Ok(Some(String::from("has an external dependency")));
+    if has_outside_dependency {
+        return Ok(Some(String::from("has a dependency outside the profile")));
     }
     let has_build_script = targets
         .iter()
@@ -559,12 +555,30 @@ mod tests {
 
         assert_eq!(
             actual,
-            "a sets rust-version 1.85.0 and has an external dependency"
+            "a sets rust-version 1.85.0 and has a dependency outside the profile"
         );
     }
 
     #[test]
-    fn profile_crates_allows_a_dependency_on_a_workspace_crate() {
+    fn profile_crates_rejects_a_dependency_on_an_out_of_tree_crate() {
+        let mut crate_a = package("a", Some("1.85"), &["lib"]);
+        crate_a["dependencies"] = json!([{ "name": "drm-gsgpu", "kind": null }]);
+        let out_of_tree = package(
+            "drm-gsgpu",
+            Some(env!("CARGO_PKG_RUST_VERSION")),
+            &["cdylib"],
+        );
+
+        let actual = profile_error(&[crate_a, out_of_tree]);
+
+        assert_eq!(
+            actual,
+            "a sets rust-version 1.85.0 and has a dependency outside the profile"
+        );
+    }
+
+    #[test]
+    fn profile_crates_allows_a_dependency_on_a_profile_crate() {
         let mut crate_a = package("a", Some("1.85"), &["lib"]);
         crate_a["dependencies"] = json!([{ "name": "lg1xx-isa", "kind": null }]);
         let metadata = json!({ "packages": [
@@ -579,7 +593,7 @@ mod tests {
     }
 
     /// A mesa-profile crate may depend on a crate Mesa vendors, so `rustix`
-    /// passes the external-dependency rule. Negative control: dropping the
+    /// passes the dependency rule. Negative control: dropping the
     /// `MESA_VENDED.contains` exclusion in `profile_rule_broken` fails this.
     #[test]
     fn profile_crates_allows_a_vendored_dependency() {

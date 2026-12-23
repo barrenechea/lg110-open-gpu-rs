@@ -11,6 +11,7 @@ mod gen_isa;
 mod gen_knobs;
 mod gen_nir;
 mod header_scan;
+mod libdrm_abi;
 mod mipgen_difftest;
 mod parity;
 mod readback_difftest;
@@ -93,6 +94,21 @@ impl Paths {
             .env("QEMU_LD_PREFIX", self.sysroot());
         command
     }
+
+    /// Runs an xtask command built for `LoongArch` and returns its stdout.
+    fn cross_xtask(&self, name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        capture_stdout(self.cross_cargo(&[
+            "run",
+            "--quiet",
+            "--locked",
+            "--package",
+            "xtask",
+            "--target",
+            Self::LOONGARCH,
+            "--",
+            name,
+        ]))
+    }
 }
 
 fn cargo(workspace: &Path, toolchain: Option<&str>, args: &[&str]) -> Command {
@@ -153,6 +169,8 @@ fn main() -> ExitCode {
         Some("corpus-capture") => parity::capture(&paths),
         Some("uapi-layout") => uapi_layout::run(&paths),
         Some("uapi-facts") => uapi_layout::print_facts(),
+        Some("libdrm-abi") => libdrm_abi::run(&paths),
+        Some("libdrm-facts") => libdrm_abi::print_facts(),
         Some("gen-isa") => gen_isa::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
         Some("gen-knobs") => {
             gen_knobs::run(&paths, env::args().nth(2).as_deref() == Some("--check"))
@@ -164,9 +182,9 @@ fn main() -> ExitCode {
              surface-difftest | mipgen-difftest | clear-zs-difftest | arena-difftest | \
              readback-difftest | state-difftest | state-map-difftest [host] | \
              winsys-difftest | parity-corpus | corpus-capture | uapi-layout | \
-             gen-isa [--check] | \
+             libdrm-abi | gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
-             (uapi-facts and readback-source are internal)"
+             (uapi-facts, libdrm-facts and readback-source are internal)"
                 .into(),
         ),
     });

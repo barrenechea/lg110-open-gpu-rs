@@ -11,12 +11,12 @@ use lg1xx_uapi as uapi;
 use crate::header_scan::{
     ScannedHeader, anonymous_member_type as anonymous, included_files, main_file_text, scan,
 };
-use crate::{Paths, capture_stdout, run_command};
+use crate::{Paths, run_command};
 
 const KERNEL_HEADER: &str = "src/kernel/tree-stride2/kernel-staging/include/uapi/drm/gsgpu_drm.h";
 const LIBDRM_HEADER: &str = "bridge/libdrm-gsgpu/include/drm/gsgpu_drm.h";
 const HEADER_GUARD: &str = "__GSGPU_DRM_H__";
-const C_STANDARD: &str = "-std=gnu11";
+pub(crate) const C_STANDARD: &str = "-std=gnu11";
 const LIBDRM_COPY: &str = "UAPI_LAYOUT_LIBDRM_COPY";
 
 const FUNCTION_MACROS: &[&str] = &["GSGPU_TILING_GET", "GSGPU_TILING_SET"];
@@ -74,7 +74,7 @@ const DRM_H_AGGREGATES: &[&str] = &[
     "struct drm_prime_handle",
 ];
 
-trait CType {
+pub(crate) trait CType {
     fn base() -> String;
 
     fn dims() -> String {
@@ -120,7 +120,7 @@ impl Fact {
 
     fn c_lines(&self) -> String {
         let assertion = &self.assertion;
-        let holds = format!("_Static_assert({assertion}, \"{assertion}\");\n");
+        let holds = static_assert(assertion);
         let Some(name) = self.constant else {
             return holds;
         };
@@ -298,18 +298,7 @@ pub(crate) fn print_facts() -> Result<(), Box<dyn Error>> {
 }
 
 fn loongarch_facts_source(paths: &Paths) -> Result<String, Box<dyn Error>> {
-    let stdout = capture_stdout(paths.cross_cargo(&[
-        "run",
-        "--quiet",
-        "--locked",
-        "--package",
-        "xtask",
-        "--target",
-        Paths::LOONGARCH,
-        "--",
-        "uapi-facts",
-    ]))?;
-    Ok(String::from_utf8(stdout)?)
+    Ok(String::from_utf8(paths.cross_xtask("uapi-facts")?)?)
 }
 
 fn facts() -> Result<Vec<Fact>, Box<dyn Error>> {
@@ -324,7 +313,11 @@ fn facts() -> Result<Vec<Fact>, Box<dyn Error>> {
     Ok(facts)
 }
 
-fn constant_assertion(name: &str, value: i128) -> String {
+pub(crate) fn static_assert(assertion: &str) -> String {
+    format!("_Static_assert({assertion}, \"{assertion}\");\n")
+}
+
+pub(crate) fn constant_assertion(name: &str, value: i128) -> String {
     if value < 0 {
         format!("(long long)({name}) == {value}LL")
     } else {
@@ -348,10 +341,16 @@ fn check_completeness(
     preprocessors: &Preprocessors<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let rust = RustMirror::new()?;
-    let kernel = CHeader::read_with_all(kernel_header, None, preprocessors)?;
+    let kernel = CHeader::read_with_all(
+        kernel_header,
+        HEADER_GUARD,
+        &preprocessors.include.join("drm.h"),
+        preprocessors,
+    )?;
     let libdrm = CHeader::read_with_all(
         libdrm_header,
-        Some(&libdrm_header.with_file_name("drm.h")),
+        HEADER_GUARD,
+        &libdrm_header.with_file_name("drm.h"),
         preprocessors,
     )?;
     let mut problems: Vec<String> = header_only_problems(&kernel, &rust, &[])
@@ -378,9 +377,9 @@ fn check_completeness(
 }
 
 #[derive(Debug)]
-struct Preprocessors<'a> {
-    compilers: [&'a Path; 2],
-    include: &'a Path,
+pub(crate) struct Preprocessors<'a> {
+    pub(crate) compilers: [&'a Path; 2],
+    pub(crate) include: &'a Path,
 }
 
 impl Preprocessors<'_> {
@@ -408,22 +407,22 @@ impl Preprocessors<'_> {
 }
 
 #[derive(Debug)]
-struct CHeader {
+pub(crate) struct CHeader {
     types: ScannedHeader,
     macros: HeaderMacros,
 }
 
 impl CHeader {
-    /// Reads a header with both compilers and requires them to agree.
-    fn read_with_all(
+    /// Reads what a header adds to an include baseline, and requires both compilers to agree.
+    pub(crate) fn read_with_all(
         header: &Path,
-        drm_h: Option<&Path>,
+        guard: &str,
+        baseline: &Path,
         preprocessors: &Preprocessors<'_>,
     ) -> Result<Self, Box<dyn Error>> {
-        let drm_h = drm_h.map_or_else(|| preprocessors.include.join("drm.h"), Path::to_path_buf);
         let [first_compiler, other_compiler] = preprocessors.compilers;
-        let first = Self::read(header, &drm_h, preprocessors, first_compiler)?;
-        let other = Self::read(header, &drm_h, preprocessors, other_compiler)?;
+        let first = Self::read(header, guard, baseline, preprocessors, first_compiler)?;
+        let other = Self::read(header, guard, baseline, preprocessors, other_compiler)?;
         let difference: Vec<String> = first
             .summary()
             .symmetric_difference(&other.summary())
@@ -444,25 +443,29 @@ impl CHeader {
 
     fn read(
         header: &Path,
-        drm_h: &Path,
+        guard: &str,
+        baseline: &Path,
         preprocessors: &Preprocessors<'_>,
         compiler: &Path,
     ) -> Result<Self, Box<dyn Error>> {
         let run = |file: &Path, flags: &[&str]| preprocessors.run(compiler, file, flags);
-        let drm_files = included_files(&run(drm_h, &["-E"])?);
-        let types = scan(&main_file_text(&run(header, &["-E"])?, &drm_files)?)?;
-        let with_header = HeaderMacros::parse(&run(header, &["-E", "-dM"])?);
-        let drm_only = HeaderMacros::parse(&run(drm_h, &["-E", "-dM"])?);
+        let baseline_files = included_files(&run(baseline, &["-E"])?);
+        let types = scan(&main_file_text(&run(header, &["-E"])?, &baseline_files)?)?;
+        let mut with_header = HeaderMacros::parse(&run(header, &["-E", "-dM"])?);
+        let baseline_only = HeaderMacros::parse(&run(baseline, &["-E", "-dM"])?);
+        if !with_header.object.remove(guard) {
+            return Err(format!("{} has no guard {guard}", header.display()).into());
+        }
         Ok(Self {
             types,
             macros: HeaderMacros {
-                object: &with_header.object - &drm_only.object,
-                function: &with_header.function - &drm_only.function,
+                object: &with_header.object - &baseline_only.object,
+                function: &with_header.function - &baseline_only.function,
             },
         })
     }
 
-    fn summary(&self) -> BTreeSet<String> {
+    pub(crate) fn summary(&self) -> BTreeSet<String> {
         let macros = self
             .macros
             .object
@@ -511,7 +514,7 @@ impl HeaderMacros {
             let (name, rest) = definition.split_at(name_end);
             if rest.starts_with('(') {
                 macros.function.insert(name.to_owned());
-            } else if name != HEADER_GUARD {
+            } else {
                 macros.object.insert(name.to_owned());
             }
         }
@@ -658,7 +661,7 @@ fn drm_h_aggregates_problems(rust: &RustMirror) -> Vec<String> {
 }
 
 /// Emits a type-compatibility fact for a member, or None when the mirrored spelling equals the member's header type, since that fact would be a tautology and the member's own layout facts are emitted separately.
-fn member_type_fact(c_type: &str, member: &str, spelling: &str) -> Option<String> {
+pub(crate) fn member_type_fact(c_type: &str, member: &str, spelling: &str) -> Option<String> {
     let lhs = anonymous(c_type, member);
     if lhs == spelling {
         return None;
@@ -667,7 +670,7 @@ fn member_type_fact(c_type: &str, member: &str, spelling: &str) -> Option<String
 }
 
 /// Spells a mirrored field's C type for the type-compatibility fact. The _project closure is never called. It carries the field's type F through fn-pointer coercion.
-fn field_spelling<T, F: CType>(_project: fn(&T) -> *const F) -> String {
+pub(crate) fn field_spelling<T, F: CType>(_project: fn(&T) -> *const F) -> String {
     format!("{}{}", F::base(), F::dims())
 }
 

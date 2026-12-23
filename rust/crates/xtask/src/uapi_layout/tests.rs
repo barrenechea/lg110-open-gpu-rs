@@ -256,7 +256,7 @@ fn header_only_allowlist_reports_a_stale_entry() {
 
 #[test]
 fn macro_parser_splits_object_and_function_like_macros() {
-    let defines = "#define GSGPU_X 1\n#define GSGPU_F(a,b) ((a) | (b))\n#define __GSGPU_DRM_H__\n";
+    let defines = "#define GSGPU_X 1\n#define GSGPU_F(a,b) ((a) | (b))\n";
 
     let actual = HeaderMacros::parse(defines);
 
@@ -288,7 +288,7 @@ fn main_file_text_rejects_an_include_outside_the_drm_h_chain() {
     assert_eq!(
         actual,
         Err(String::from(
-            "/a/gsgpu_drm.h includes /a/extra.h, which drm.h does not"
+            "/a/gsgpu_drm.h includes /a/extra.h, which its include baseline does not"
         ))
     );
 }

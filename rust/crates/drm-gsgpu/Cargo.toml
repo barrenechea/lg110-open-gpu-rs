@@ -1,0 +1,19 @@
+[package]
+name = "drm-gsgpu"
+version = "0.1.0"
+description = "Rust port of libdrm_gsgpu, the C library over the gsgpu kernel driver of the LG110 GPU"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "drm_gsgpu"
+crate-type = ["cdylib", "lib"]
+
+[lints]
+workspace = true

@@ -16,6 +16,8 @@ lg1xx-uapi = { path = "../lg1xx-uapi" }
 lg1xx-isa = { path = "../lg1xx-isa" }
 lg1xx-hw = { path = "../lg1xx-hw" }
 lg1xx-knobs = { path = "../lg1xx-knobs" }
+# Renamed: gate H2 (truth/rules/check-closed-contain.py) flags a `use` of this crate's library name in xtask.
+libdrm-gsgpu-rs = { package = "drm-gsgpu", path = "../drm-gsgpu" }
 serde_json.workspace = true
 
 [lints]

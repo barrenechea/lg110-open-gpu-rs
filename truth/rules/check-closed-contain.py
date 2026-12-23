@@ -29,8 +29,8 @@ CLOSED_LIBS = ('loong-gpucomp', 'ldrm', 'gsgpu_glapi', 'drm_gsgpu', 'EGL_gsgpu',
 CLOSED_LIB_RE = {lib: re.compile(r'(?:lib|-l|(?<![\w-]))' + re.escape(lib) + r'(?![\w])') for lib in CLOSED_LIBS}
 # truth/ is left out of H2 because its oracle probes run the closed compiler as a truth target, not as a driver dependency.
 SCAN_DEP = ['src', 'bridge', 'demos', 'rust', 'build/recipes/dev-env', 'build/recipes/mesa-rust-probe']
-# bridge/libdrm-gsgpu is an open libdrm_gsgpu under the closed library's name, and the DDX links it.
-SELF_NAMED = {'bridge/libdrm-gsgpu': 'drm_gsgpu', 'bridge/ddx/vendor-src': 'drm_gsgpu'}
+# bridge/libdrm-gsgpu and its Rust port rust/crates/drm-gsgpu are an open libdrm_gsgpu under the closed library's name, and the DDX links it.
+SELF_NAMED = {'bridge/libdrm-gsgpu': 'drm_gsgpu', 'bridge/ddx/vendor-src': 'drm_gsgpu', 'rust/crates/drm-gsgpu': 'drm_gsgpu'}
 BUILDISH = ('.build', '.mk', '.sh', '.py', '.meson', '.rs', '.toml', '.pc', '.pc.in', 'Makefile', 'Makefile.am',
             'Kbuild', 'CMakeLists.txt', 'configure.ac', 'plumbing.patch')
 SCAN_ALL = 'build/recipes/dev-env/'

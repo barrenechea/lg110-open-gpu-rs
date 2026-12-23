@@ -224,17 +224,7 @@ pub(crate) fn print_source() -> Result<(), Box<dyn Error>> {
 
 fn check(paths: &Paths, main: &Path, cross: bool) -> Result<(), Box<dyn Error>> {
     let batch = if cross {
-        String::from_utf8(capture_stdout(paths.cross_cargo(&[
-            "run",
-            "--quiet",
-            "--locked",
-            "--package",
-            "xtask",
-            "--target",
-            Paths::LOONGARCH,
-            "--",
-            "readback-source",
-        ]))?)?
+        String::from_utf8(paths.cross_xtask("readback-source")?)?
     } else {
         generate()?
     };
