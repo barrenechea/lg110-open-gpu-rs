@@ -12,6 +12,7 @@ mod gen_knobs;
 mod gen_nir;
 mod header_scan;
 mod libdrm_abi;
+mod libdrm_difftest;
 mod mipgen_difftest;
 mod parity;
 mod readback_difftest;
@@ -170,6 +171,7 @@ fn main() -> ExitCode {
         Some("uapi-layout") => uapi_layout::run(&paths),
         Some("uapi-facts") => uapi_layout::print_facts(),
         Some("libdrm-abi") => libdrm_abi::run(&paths),
+        Some("libdrm-difftest") => libdrm_difftest::run(&paths),
         Some("libdrm-facts") => libdrm_abi::print_facts(),
         Some("gen-isa") => gen_isa::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
         Some("gen-knobs") => {
@@ -182,7 +184,7 @@ fn main() -> ExitCode {
              surface-difftest | mipgen-difftest | clear-zs-difftest | arena-difftest | \
              readback-difftest | state-difftest | state-map-difftest [host] | \
              winsys-difftest | parity-corpus | corpus-capture | uapi-layout | \
-             libdrm-abi | gen-isa [--check] | \
+             libdrm-abi | libdrm-difftest | gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts, libdrm-facts and readback-source are internal)"
                 .into(),

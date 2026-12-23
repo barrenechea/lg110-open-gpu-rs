@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::ffi::{c_char, c_void};
 use std::fs;
 use std::io::{self, Write as _};
 use std::mem::{align_of, offset_of, size_of};
@@ -25,74 +26,81 @@ const PACKAGE: &str = "drm-gsgpu";
 const WORK_DIR: &str = "target/libdrm-abi";
 const READELF: &str = "readelf";
 
-const NOT_PORTED: &[&str] = &[
-    "gsgpu_bo_alloc",
-    "gsgpu_bo_cpu_map",
-    "gsgpu_bo_cpu_unmap",
-    "gsgpu_bo_export",
-    "gsgpu_bo_free",
-    "gsgpu_bo_import",
-    "gsgpu_bo_list_create",
-    "gsgpu_bo_list_destroy",
-    "gsgpu_bo_list_update",
-    "gsgpu_bo_query_info",
-    "gsgpu_bo_set_metadata",
-    "gsgpu_bo_va_op",
-    "gsgpu_bo_va_op_raw",
-    "gsgpu_bo_wait_for_idle",
-    "gsgpu_create_bo_from_user_mem",
-    "gsgpu_cs_chunk_fence_info_to_data",
-    "gsgpu_cs_chunk_fence_to_dep",
-    "gsgpu_cs_create_semaphore",
-    "gsgpu_cs_create_syncobj",
-    "gsgpu_cs_create_syncobj2",
-    "gsgpu_cs_ctx_create",
-    "gsgpu_cs_ctx_create2",
-    "gsgpu_cs_ctx_free",
-    "gsgpu_cs_destroy_semaphore",
-    "gsgpu_cs_destroy_syncobj",
-    "gsgpu_cs_export_syncobj",
-    "gsgpu_cs_fence_to_handle",
-    "gsgpu_cs_import_syncobj",
-    "gsgpu_cs_query_fence_status",
-    "gsgpu_cs_query_reset_state",
-    "gsgpu_query_sw_info",
-    "gsgpu_cs_signal_semaphore",
-    "gsgpu_cs_submit",
-    "gsgpu_cs_submit_raw",
-    "gsgpu_cs_syncobj_export_sync_file",
-    "gsgpu_cs_syncobj_import_sync_file",
-    "gsgpu_cs_syncobj_reset",
-    "gsgpu_cs_syncobj_signal",
-    "gsgpu_cs_syncobj_wait",
-    "gsgpu_cs_wait_fences",
-    "gsgpu_cs_wait_semaphore",
-    "gsgpu_device_deinitialize",
-    "gsgpu_device_initialize",
-    "gsgpu_get_marketing_name",
-    "gsgpu_hw_sema_get",
-    "gsgpu_hw_sema_put",
-    "gsgpu_query_buffer_size_alignment",
-    "gsgpu_query_crtc_from_id",
-    "gsgpu_query_firmware_version",
-    "gsgpu_query_gds_info",
-    "gsgpu_query_gpu_info",
-    "gsgpu_query_heap_info",
-    "gsgpu_query_hw_ip_count",
-    "gsgpu_query_hw_ip_info",
-    "gsgpu_query_info",
-    "gsgpu_query_sensor_info",
-    "gsgpu_read_mm_registers",
-    "gsgpu_va_range_alloc",
-    "gsgpu_va_range_free",
-    "gsgpu_va_range_query",
-    "gsgpu_vm_reserve_vmid",
-    "gsgpu_vm_unreserve_vmid",
-];
+macro_rules! prototypes {
+    ($($function:ident($($argument:tt),*)),* $(,)?) => {
+        pub(crate) const PORTED: &[&str] = &[$(stringify!($function)),*];
+
+        /// Spells the C type of each ported function.
+        fn prototype_facts() -> Vec<String> {
+            vec![$({
+                let function: unsafe extern "C" fn($($argument),*) -> _ = abi::$function;
+                format!(
+                    "__builtin_types_compatible_p(__typeof__({}), {})",
+                    stringify!($function),
+                    function.spelling()
+                )
+            }),*]
+        }
+    };
+}
+
+prototypes! {
+    gsgpu_device_deinitialize(_),
+    gsgpu_device_initialize(_, _, _, _),
+    gsgpu_get_marketing_name(_),
+    gsgpu_query_crtc_from_id(_, _, _),
+    gsgpu_query_firmware_version(_, _, _, _, _, _),
+    gsgpu_query_gds_info(_, _),
+    gsgpu_query_gpu_info(_, _),
+    gsgpu_query_heap_info(_, _, _, _),
+    gsgpu_query_hw_ip_count(_, _, _),
+    gsgpu_query_hw_ip_info(_, _, _, _),
+    gsgpu_query_info(_, _, _, _),
+    gsgpu_query_sensor_info(_, _, _, _),
+    gsgpu_query_sw_info(_, _, _),
+    gsgpu_read_mm_registers(_, _, _, _, _, _),
+    gsgpu_va_range_query(_, _, _, _),
+}
+
+trait Prototype {
+    fn spelling(self) -> String;
+}
+
+macro_rules! arities {
+    ($(($($argument:ident),*)),* $(,)?) => {
+        $(impl<R: CType, $($argument: CType),*> Prototype
+            for unsafe extern "C" fn($($argument),*) -> R
+        {
+            fn spelling(self) -> String {
+                format!("{} ({})", R::base(), [$($argument::base()),*].join(", "))
+            }
+        })*
+    };
+}
+
+arities!((A), (A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E, F));
 
 impl<T: CType> CType for *mut T {
     fn base() -> String {
         format!("{} *", T::base())
+    }
+}
+
+impl<T: CType> CType for *const T {
+    fn base() -> String {
+        format!("{} const *", T::base())
+    }
+}
+
+impl CType for c_void {
+    fn base() -> String {
+        String::from("void")
+    }
+}
+
+impl CType for c_char {
+    fn base() -> String {
+        String::from("char")
     }
 }
 
@@ -113,6 +121,7 @@ handles! {
     Bo = "struct gsgpu_bo",
     BoList = "struct gsgpu_bo_list",
     Context = "struct gsgpu_context",
+    Device = "struct gsgpu_device",
 }
 
 macro_rules! constants {
@@ -218,7 +227,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&work)?;
     check_completeness(paths, &library.join(HEADER), &work)?;
     let symbols = fs::read_to_string(library.join(SYMBOLS))?;
-    let soname = soname(&fs::read_to_string(library.join(MESON_BUILD))?)?;
+    let soname = reference_soname(paths)?;
     for target in [Target::Host, Target::LoongArch] {
         let facts = work.join(format!("{}.c", target.name()));
         fs::write(&facts, facts_for(paths, target)?)?;
@@ -228,12 +237,16 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
             .arg(library.join(HEADER))
             .arg(facts);
         run_command(compile)?;
-        check_library(&build(paths, target)?, &symbols, &soname)?;
+        check_library(
+            &built_library(library_build(paths, target))?,
+            &symbols,
+            &soname,
+        )?;
     }
     eprintln!(
         "libdrm-abi: {} facts match {C_LIBRARY}/{HEADER}, {soname} exports {} of {} symbols, on the host and {}",
         facts().len(),
-        symbols.lines().count() - NOT_PORTED.len(),
+        PORTED.len(),
         symbols.lines().count(),
         Paths::LOONGARCH
     );
@@ -259,13 +272,16 @@ fn facts() -> Vec<String> {
         .map(|constant| constant_assertion(constant.name, constant.value))
         .collect();
     facts.extend(struct_facts());
+    facts.extend(prototype_facts());
     facts
 }
 
 /// Spells the facts as C, with the kernel type names standing for the stdint types of the header.
 fn facts_source() -> String {
     let asserts: String = facts().iter().map(|fact| static_assert(fact)).collect();
-    format!("#include <stddef.h>\ntypedef uint32_t __u32;\ntypedef uint64_t __u64;\n{asserts}")
+    format!(
+        "#include <stddef.h>\ntypedef int32_t __s32;\ntypedef uint32_t __u32;\ntypedef uint64_t __u64;\n{asserts}"
+    )
 }
 
 /// Requires the header and the Rust mirror to have the same structs, members and constants.
@@ -315,6 +331,12 @@ fn require_same(
     .into())
 }
 
+/// Reads the soname of the C library from its build file.
+pub(crate) fn reference_soname(paths: &Paths) -> Result<String, Box<dyn Error>> {
+    let meson_build = paths.repo.join(C_LIBRARY).join(MESON_BUILD);
+    Ok(soname(&fs::read_to_string(meson_build)?)?)
+}
+
 /// Derives the soname meson gives the C library.
 fn soname(meson_build: &str) -> Result<String, String> {
     let quoted = |line: &str| line.split('\'').nth(1).map(str::to_owned);
@@ -347,8 +369,8 @@ fn soname(meson_build: &str) -> Result<String, String> {
     Ok(format!("lib{name}.so.{major}"))
 }
 
-/// Builds the Rust shared library for one target.
-fn build(paths: &Paths, target: Target) -> Result<PathBuf, Box<dyn Error>> {
+/// Prepares the cargo build of the Rust shared library for one target.
+pub(crate) fn library_build(paths: &Paths, target: Target) -> Command {
     let args = [
         "build",
         "--locked",
@@ -356,12 +378,17 @@ fn build(paths: &Paths, target: Target) -> Result<PathBuf, Box<dyn Error>> {
         PACKAGE,
         "--message-format=json-render-diagnostics",
     ];
-    let messages = capture_stdout(match target {
+    match target {
         Target::Host => cargo(&paths.workspace, None, &args),
         Target::LoongArch => {
             paths.cross_cargo(&[args.as_slice(), &["--target", Paths::LOONGARCH]].concat())
         }
-    })?;
+    }
+}
+
+/// Runs a build from `library_build` and returns the shared library.
+pub(crate) fn built_library(build: Command) -> Result<PathBuf, Box<dyn Error>> {
+    let messages = capture_stdout(build)?;
     String::from_utf8(messages)?
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -417,39 +444,63 @@ fn exports(dyn_syms: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Requires the exports and `NOT_PORTED` to split the C library's symbols.
+/// Requires the exports to be the ported functions, all of them symbols of the C library.
 fn check_exports(exports: &BTreeSet<String>, symbols: &str) -> Result<(), Box<dyn Error>> {
-    let not_ported: BTreeSet<String> = NOT_PORTED.iter().copied().map(String::from).collect();
-    let both: Vec<&String> = exports.intersection(&not_ported).collect();
-    if !both.is_empty() {
-        return Err(format!("exported, but still on NOT_PORTED: {both:?}").into());
+    let ported = PORTED.iter().copied().map(String::from).collect();
+    require_same("ported list", &ported, "Rust library", exports)?;
+    let unknown: Vec<&str> = PORTED
+        .iter()
+        .copied()
+        .filter(|name| !symbols.lines().any(|symbol| symbol == *name))
+        .collect();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{SYMBOLS} lacks {unknown:?}").into())
     }
-    let c = symbols.lines().map(String::from).collect();
-    require_same(SYMBOLS, &c, "Rust library", &(exports | &not_ported))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TYPES_RS: &str = include_str!("../../drm-gsgpu/src/types.rs");
-
-    fn public_items(keyword: &str) -> BTreeSet<&'static str> {
-        TYPES_RS
-            .lines()
-            .filter_map(|line| line.strip_prefix("pub ")?.strip_prefix(keyword))
-            .filter_map(|rest| rest.split([':', ' ']).next())
+    fn public_items(keyword: &str) -> BTreeSet<String> {
+        let sources = concat!(env!("CARGO_MANIFEST_DIR"), "/../drm-gsgpu/src");
+        fs::read_dir(sources)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .flat_map(|source| {
+                source
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("pub ")?.strip_prefix(keyword))
+                    .filter_map(|rest| rest.split([':', ' ']).next())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
     #[test]
-    fn every_public_item_of_types_rs_is_a_listed_constant_or_struct() {
-        let consts: BTreeSet<&str> = constants().iter().map(|constant| constant.rust).collect();
-        let structs: BTreeSet<&str> = RUST_STRUCTS.iter().chain(RUST_HANDLES).copied().collect();
+    fn every_public_item_is_a_listed_constant_or_struct_or_a_function() {
+        let consts = constants()
+            .iter()
+            .map(|constant| constant.rust.to_owned())
+            .collect();
+        let structs = RUST_STRUCTS
+            .iter()
+            .chain(RUST_HANDLES)
+            .copied()
+            .map(str::to_owned)
+            .collect();
 
         assert_eq!(public_items("const "), consts);
         assert_eq!(public_items("struct "), structs);
-        assert_eq!(public_items(""), BTreeSet::from(["const", "struct"]));
+        assert_eq!(
+            public_items(""),
+            ["const", "struct", "unsafe", "use"]
+                .map(String::from)
+                .into()
+        );
     }
 
     #[test]
@@ -491,20 +542,24 @@ mod tests {
     }
 
     #[test]
-    fn exports_must_complete_the_symbol_list_without_overlap() {
-        let mut symbols = NOT_PORTED.join("\n");
-        assert!(check_exports(&BTreeSet::new(), &symbols).is_ok());
-
-        let exported = BTreeSet::from([String::from("gsgpu_new")]);
-        assert!(check_exports(&exported, &symbols).is_err());
-        symbols.push_str("\ngsgpu_new\n");
-        assert!(check_exports(&exported, &symbols).is_ok());
+    fn exports_must_be_the_ported_c_symbols() {
+        let ported: BTreeSet<String> = PORTED.iter().copied().map(String::from).collect();
+        let symbols = PORTED.join("\n");
+        assert!(check_exports(&ported, &symbols).is_ok());
+        assert!(check_exports(&ported, "").is_err());
         assert!(check_exports(&BTreeSet::new(), &symbols).is_err());
 
-        let both = exported
-            .into_iter()
-            .chain([String::from(NOT_PORTED[0])])
-            .collect();
-        assert!(check_exports(&both, &symbols).is_err());
+        let extra = ported.into_iter().chain([String::from("extra")]).collect();
+        assert!(check_exports(&extra, &format!("{symbols}\nextra")).is_err());
+    }
+
+    #[test]
+    fn a_prototype_spells_the_c_function_type() {
+        let function: unsafe extern "C" fn(_, _) -> _ = abi::gsgpu_query_gpu_info;
+
+        assert_eq!(
+            function.spelling(),
+            "__s32 (struct gsgpu_device *, struct gsgpu_gpu_info *)"
+        );
     }
 }

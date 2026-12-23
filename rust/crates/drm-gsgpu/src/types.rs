@@ -134,7 +134,7 @@ pub struct HeapInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct GpuInfo {
     pub asic_id: u32,
     pub chip_rev: u32,
