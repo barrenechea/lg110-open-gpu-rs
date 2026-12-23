@@ -113,6 +113,10 @@
  * functions of lg1xx_texture.c. The caller reads the Gallium structs and handles
  * their NULL cases.
  *
+ * Unit 38 adds the colour-buffer readback scan, mirroring the gate, the dword
+ * parser and the scan of lg1xx_readback.c. The caller waits, maps, syncs, sleeps
+ * and prints, and keeps the scan inside the buffer.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -742,6 +746,27 @@ uint32_t lg1xx_rs_texture_last_level(uint8_t first, uint8_t last,
 uint32_t lg1xx_rs_texture_mip_filter_word2(uint32_t mip_filter);
 uint32_t lg1xx_rs_texture_xy_filter_word2(uint32_t mag, uint32_t min);
 uint32_t lg1xx_rs_texture_pow2_pad(uint8_t resource_last);
+
+/* The counts and the verdict of one readback scan. nsent and covered are 0
+ * without a sentinel. */
+struct lg1xx_rs_cb_scan {
+   uint32_t nonzero;
+   uint32_t nsent;
+   uint32_t covered;
+   bool settled;
+};
+
+/* option is NULL or a NUL-terminated string. NULL is off. */
+bool lg1xx_rs_cb_gate_on(const char *option);
+
+/* Parse a decimal or 0x hexadecimal dword. An invalid text or a NULL pointer
+ * returns false and leaves *value alone. *value may be uninitialized. */
+bool lg1xx_rs_cb_read_parse_dw(const char *text, uint32_t *value);
+
+/* Scan count dwords once. words is NULL or valid for count dwords. The GPU may
+ * write them during the call, no CPU thread may. NULL returns zeros. */
+struct lg1xx_rs_cb_scan lg1xx_rs_cb_scan(const uint32_t *words, uint32_t count,
+                                         bool use_sentinel, uint32_t sentinel);
 
 #ifdef __cplusplus
 }

@@ -4131,10 +4131,10 @@ lg1xx_emit_draw_seg(struct lg1xx_context *ctx, unsigned prim, unsigned start,
             /* T-CB-READ-GATE: 改走门控入口 —— 未设 LG1XX_CB_READ（或 =0）时
              * T-CB-READ-GATE: 只等 fence（提交串行化语义不变），跳过 dbar/msync/全帧扫描/15 s
              * T-CB-READ-GATE: 轮询，且 res.settled=true ⇒ 下面的 §75 重提交分支不触发；
-             * T-CB-READ-GATE: LG1XX_CB_READ=1 时与历史逐字节相同（含哨兵/重提交）。
-             * T-CB-READ-GATE: 等价性：legacy 判据下 res.settled ⇔ (res.nonzero == 65536)，故
-             * T-CB-READ-GATE: 下一行 `settled ? 65536 : 0` 与旧 `cb_full_nz = res.nonzero`
-             * T-CB-READ-GATE: 逐字节等价（哨兵判据下才是新语义，见 lg1xx_readback.h）。 */
+             * T-CB-READ-GATE: LG1XX_CB_READ=1 且 CB 容纳整个扫描范围时与历史逐字节相同（含哨兵/重提交）。
+             * T-CB-READ-GATE: legacy 判据下，扫描执行过时 res.settled ⇔ (res.nonzero == res.total)。全帧扫描且 CB
+             * T-CB-READ-GATE: 不小于 256 KiB 时 total=65536，下一行与旧 `cb_full_nz = res.nonzero` 等价。
+             * T-CB-READ-GATE: 更小的 CB 只能看 settled（哨兵判据是新语义，见 lg1xx_readback.h）。 */
             /* T-CB-SETTLE: 读回一旦启用（本模式或 LG1XX_CB_READ=1），旧路径用 200 ms 粒度轮询。 */ /* T-CB-SETTLE */
             /* T-CB-SETTLE: 本模式把"等完成"换成 GPU 侧 seq + **一次** dbar/msync/扫描。 */ /* T-CB-SETTLE */
             /* T-CB-SETTLE: 判据不变；默认关 ⇒ 走原门控入口，零行为变化。 */ /* T-CB-SETTLE */

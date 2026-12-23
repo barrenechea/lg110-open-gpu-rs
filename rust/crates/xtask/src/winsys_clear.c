@@ -27,6 +27,8 @@ main(int argc, char **argv)
    if (argc != 2)
       return 1;
    alarm(15);
+   if (strcmp(argv[1], "layout-readback") == 0)
+      fake_kernel_set_info(INFO_IB_32);
    int fd = fake_kernel_open();
    if (fd < 0)
       return 2;

@@ -48,7 +48,7 @@ struct lg1xx_fence;
 /* Owned result (no live-service references; plain data only). */
 struct lg1xx_cb_read_result {
    unsigned nonzero;      /* dwords read back non-zero in the final scan */
-   unsigned total;        /* dwords scanned (LG1XX_CB_DWORDS) */
+   unsigned total;        /* dwords scanned, LG1XX_CB_DWORDS with the gate off */
    unsigned elapsed_ms;   /* ms to convergence, or the deadline on timeout */
    bool fence_ok;         /* lg1xx_fence_wait() result for this submission */
    bool settled;          /* 判据收敛（legacy: nonzero==total；哨兵见下） */ /* T-CB-READ-GATE */
@@ -62,6 +62,12 @@ struct lg1xx_cb_read_result {
  * polling granularity between full-frame scans. The stable
  * `[cb-read] 全帧 非零=X/65536 (t=Yms)` diagnostic line is emitted from here;
  * its exact format is a real-machine runbook grep target and must not change.
+ *
+ * In the Gallium driver readback_shim_rs.c defines the functions of this header
+ * over Rust. lg1xx_readback.c is the C reference. In the shim every scan stops at
+ * the end of the BO, and the line shows the dwords scanned. A region that starts
+ * at or past the end falls back to the full frame. The "逐字节相同" notes below
+ * hold when the BO holds the whole scanned range.
  *
  * Returns true iff the whole frame settled (out->settled). On a NULL cb_bo the
  * fence is still awaited (out->fence_ok reflects it) but no scan is done. */

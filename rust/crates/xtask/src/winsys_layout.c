@@ -6,6 +6,7 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/u_inlines.h"
+#include "lg1xx_readback.h"
 #include "lg1xx_screen.h"
 #include "lg1xx_state.h"
 #include "lg1xx_surface.h"
@@ -39,6 +40,8 @@ __typeof__(lg1xx_texture_mip_filter_word2) __real_lg1xx_texture_mip_filter_word2
 __typeof__(lg1xx_texture_xy_filter_word2) __real_lg1xx_texture_xy_filter_word2,
    __wrap_lg1xx_texture_xy_filter_word2;
 __typeof__(lg1xx_texture_pow2_pad) __real_lg1xx_texture_pow2_pad, __wrap_lg1xx_texture_pow2_pad;
+__typeof__(lg1xx_cb_read) __real_lg1xx_cb_read, __wrap_lg1xx_cb_read;
+__typeof__(lg1xx_cb_read_gated) __real_lg1xx_cb_read_gated, __wrap_lg1xx_cb_read_gated;
 
 static uint64_t
 hash_bytes(const uint8_t *bytes, uint64_t size)
@@ -184,16 +187,66 @@ __wrap_lg1xx_texture_pow2_pad(const struct pipe_resource *tex)
 
 static bool counts_sleeps;
 static unsigned sleeps;
+static uint32_t *late_word;
 int __real_usleep(useconds_t usec);
 int __wrap_usleep(useconds_t usec);
 
 int
 __wrap_usleep(useconds_t usec)
 {
+   if (late_word) {
+      *late_word = 1;
+      return 0;
+   }
    if (!counts_sleeps)
       return __real_usleep(usec);
    sleeps++;
    return 0;
+}
+
+static void
+fill_all_but_one_word(struct lg1xx_bo *bo)
+{
+   uint32_t *map = lg1xx_bo_map(bo);
+
+   if (map == MAP_FAILED)
+      return;
+   for (uint64_t j = 0; j < lg1xx_bo_size(bo) / 4; j++)
+      map[j] = 0xff000000u | j;
+   late_word = &map[77];
+   *late_word = 0;
+}
+
+static bool
+observe_readback(bool settled, const struct lg1xx_cb_read_result *result)
+{
+   late_word = NULL;
+   fake_kernel_observe("layout_read_nonzero", result->nonzero);
+   fake_kernel_observe("layout_read_total", result->total);
+   fake_kernel_observe("layout_read_elapsed", result->elapsed_ms);
+   fake_kernel_observe("layout_read_flags",
+                       result->fence_ok << 2 | result->settled << 1 | settled);
+   return settled;
+}
+
+bool
+__wrap_lg1xx_cb_read(struct lg1xx_bo *cb_bo, struct lg1xx_fence *fence, unsigned deadline_ms,
+                     unsigned poll_ms, struct lg1xx_cb_read_result *out)
+{
+   fill_all_but_one_word(cb_bo);
+   return observe_readback(__real_lg1xx_cb_read(cb_bo, fence, deadline_ms, poll_ms, out), out);
+}
+
+bool
+__wrap_lg1xx_cb_read_gated(struct lg1xx_bo *cb_bo, struct lg1xx_fence *fence,
+                           unsigned deadline_ms, unsigned poll_ms, const char *gate_opt,
+                           const char *sentinel_opt, uint32_t sentinel,
+                           struct lg1xx_cb_read_result *out)
+{
+   fill_all_but_one_word(cb_bo);
+   return observe_readback(__real_lg1xx_cb_read_gated(cb_bo, fence, deadline_ms, poll_ms,
+                                                      gate_opt, sentinel_opt, sentinel, out),
+                           out);
 }
 
 struct depth_route {
@@ -561,6 +614,18 @@ draw_textured(struct pipe_context *ctx, struct pipe_resource *res, bool with_sam
    return 0;
 }
 
+static int
+clear_and_draw(struct pipe_context *ctx)
+{
+   const union pipe_color_union color = { .f = { 0.25f, 0.5f, 0.75f, 1.0f } };
+   const struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
+   const struct pipe_draw_start_count_bias draw = { .count = 3 };
+
+   ctx->clear(ctx, PIPE_CLEAR_COLOR0, ~0u, 255, NULL, &color, 1, 0);
+   ctx->draw_vbo(ctx, &info, 0, NULL, &draw, 1);
+   return 0;
+}
+
 int
 run_layout(struct pipe_context *ctx, const char *mode)
 {
@@ -572,6 +637,8 @@ run_layout(struct pipe_context *ctx, const char *mode)
       if (strcmp(mode, depth_routes[i].mode) == 0)
          return clear_depth(ctx, &depth_routes[i]);
    }
+   if (strcmp(mode, "layout-readback") == 0)
+      return clear_and_draw(ctx);
    if (strncmp(mode, "layout-access-", 14) == 0)
       return access_level(ctx, mode + 14);
    if (strcmp(mode, "layout-mipmap") == 0)

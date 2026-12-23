@@ -302,6 +302,7 @@ build_mesa() {
     cut -f2 <<<"$targets" | xargs -d '\n' rm -f --
     # The shims include lg1xx_rs.h from the crate. An older timestamp can hide an edit from Ninja.
     rm -f -- "${mesa_build:?}/src/gallium/winsys/lg1xx/drm/liblg1xxwinsys.a.p/winsys_shim_rs.c.o"
+    rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/readback_shim_rs.c.o"
     rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/surface_shim_rs.c.o"
     rm -f -- "${mesa_build:?}/src/gallium/drivers/lg1xx/liblg1xx.a.p/texture_shim_rs.c.o"
   fi

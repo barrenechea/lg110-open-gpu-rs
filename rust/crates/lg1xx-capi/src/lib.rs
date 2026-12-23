@@ -115,6 +115,10 @@
 //! functions of `lg1xx_texture.c`. The C side reads the Gallium structs and
 //! handles their NULL cases.
 //!
+//! Unit 38 adds the colour-buffer readback scan, mirroring the gate, the dword
+//! parser and the scan of `lg1xx_readback.c`. The C side waits, maps, syncs,
+//! sleeps and prints, and keeps the scan inside the buffer.
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -131,12 +135,13 @@
 //! panic on external input, and returns the C error convention, a NULL handle on
 //! a failed create.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
 
 use rustix::io::Errno;
 
+use lg1xx_hw::readback::{CbScan, cb_gate_on, cb_read_parse_dw, cb_scan};
 use lg1xx_hw::surface::{
     ResourceLayout, clear_zs_region_strided, mip_generate_layer_in_map,
     resource_level_layer_stride, resource_level_offset,
@@ -2139,13 +2144,87 @@ pub extern "C" fn lg1xx_rs_texture_pow2_pad(resource_last: u8) -> u32 {
     texture::pow2_pad(resource_last)
 }
 
+/// Return whether a readback gate option turns the gate on.
+///
+/// Mirrors the C `lg1xx_cb_gate_on` (`lg1xx_readback.c:47`). NULL is off.
+///
+/// # Safety
+///
+/// `option` must be NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cb_gate_on(option: *const c_char) -> bool {
+    if option.is_null() {
+        return cb_gate_on(None);
+    }
+    // SAFETY: option is a NUL-terminated string that lives through this call.
+    let option = unsafe { CStr::from_ptr(option) };
+    cb_gate_on(Some(option.to_bytes()))
+}
+
+/// Parse a decimal or `0x` hexadecimal dword offset or count.
+///
+/// Mirrors the C `lg1xx_cb_read_parse_dw` (`lg1xx_readback.c:30`). An invalid
+/// text or a NULL pointer returns false and writes nothing.
+///
+/// # Safety
+///
+/// `text` must be NULL or a NUL-terminated string. `value` must be NULL or
+/// aligned and valid for writes of one `u32`. It may be uninitialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cb_read_parse_dw(text: *const c_char, value: *mut u32) -> bool {
+    if text.is_null() || value.is_null() {
+        return false;
+    }
+    // SAFETY: text is a NUL-terminated string that lives through this call.
+    let text = unsafe { CStr::from_ptr(text) };
+    let Some(parsed) = cb_read_parse_dw(text.to_bytes()) else {
+        return false;
+    };
+    // SAFETY: value is not NULL, so it is aligned and valid for writes of one u32.
+    unsafe { value.write(parsed) };
+    true
+}
+
+/// Scan `count` dwords of a mapped colour buffer once and return the counts and
+/// the settle verdict.
+///
+/// Mirrors the scan loops of the C `lg1xx_cb_read_impl` (`lg1xx_readback.c:223`
+/// and `:173`). `sentinel` is ignored without `use_sentinel`. NULL `words` returns
+/// zeros and not settled.
+///
+/// # Safety
+///
+/// `words` must be NULL or aligned and valid for reads of `count` initialized
+/// dwords for the whole call. No CPU thread may write them during the call. The GPU
+/// may, so the entry reads each dword once with a volatile read and makes no
+/// reference to the buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_cb_scan(
+    words: *const u32,
+    count: u32,
+    use_sentinel: bool,
+    sentinel: u32,
+) -> CbScan {
+    if words.is_null() {
+        return CbScan::default();
+    }
+    cb_scan(count, use_sentinel.then_some(sentinel), |index| {
+        // INFALLIBLE: usize has 64 bits on every target of this crate.
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        // SAFETY: index is below count, and words is valid for count dwords.
+        let word = unsafe { words.add(index) };
+        // SAFETY: word is aligned and in bounds. No CPU thread writes it during this
+        // call. The GPU may, which the volatile read allows for.
+        unsafe { ptr::read_volatile(word) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lg1xx_hw::surface::{
         PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R32G32_FLOAT,
     };
-    use std::ffi::CStr;
     use std::mem::{align_of, offset_of, size_of, size_of_val};
     use std::os::fd::AsRawFd;
 
@@ -2461,6 +2540,90 @@ mod tests {
         // SAFETY: The entry accepts NULL.
         let stride = unsafe { lg1xx_rs_resource_level_layer_stride(ptr::null(), 0) };
         assert_eq!((offset, stride), (0, 0));
+    }
+
+    fn cb_scan_probe_source() -> String {
+        let scan = CbScan::default();
+        let mut probes = vec![
+            String::from("#include \"lg1xx_rs.h\""),
+            String::from("#include <stddef.h>"),
+            format!(
+                "_Static_assert(sizeof(struct lg1xx_rs_cb_scan) == {}, \"sizeof\");",
+                size_of::<CbScan>()
+            ),
+            format!(
+                "_Static_assert(_Alignof(struct lg1xx_rs_cb_scan) == {}, \"alignof\");",
+                align_of::<CbScan>()
+            ),
+        ];
+        macro_rules! field {
+            ($field:ident) => {
+                probes.extend(field_probe_lines(
+                    "struct lg1xx_rs_cb_scan",
+                    stringify!($field),
+                    offset_of!(CbScan, $field),
+                    c_type_of(&scan.$field),
+                ));
+            };
+        }
+        field!(nonzero);
+        field!(nsent);
+        field!(covered);
+        field!(settled);
+        probes.push(String::new());
+        probes.join("\n")
+    }
+
+    /// Negative control: swapping two header fields fails the `offsetof` asserts.
+    #[test]
+    #[cfg_attr(miri, ignore = "compiles a C layout probe")]
+    fn the_capi_cb_scan_matches_the_rust_cb_scan() {
+        assert_layout_probe("lg1xx_capi_cb_scan", &cb_scan_probe_source());
+    }
+
+    #[test]
+    fn the_capi_cb_gate_reads_the_first_character() {
+        for (option, on) in [(c"", false), (c"0", false), (c"1", true)] {
+            // SAFETY: The literal is NUL-terminated.
+            assert_eq!(unsafe { lg1xx_rs_cb_gate_on(option.as_ptr()) }, on);
+        }
+        // SAFETY: The entry accepts NULL.
+        assert!(!unsafe { lg1xx_rs_cb_gate_on(ptr::null()) });
+    }
+
+    #[test]
+    fn the_capi_cb_parser_writes_only_a_valid_dword() {
+        let mut value = 7;
+        // SAFETY: The literal is NUL-terminated and value is valid.
+        assert!(!unsafe { lg1xx_rs_cb_read_parse_dw(c"12 ".as_ptr(), &raw mut value) });
+        // SAFETY: The entry accepts NULL and value is valid.
+        assert!(!unsafe { lg1xx_rs_cb_read_parse_dw(ptr::null(), &raw mut value) });
+        assert_eq!(value, 7);
+        let mut unset = std::mem::MaybeUninit::uninit();
+        // SAFETY: The literal is NUL-terminated and unset is valid for writes.
+        assert!(unsafe { lg1xx_rs_cb_read_parse_dw(c"0x12".as_ptr(), unset.as_mut_ptr()) });
+        // SAFETY: The call returned true, so it wrote the value.
+        assert_eq!(unsafe { unset.assume_init() }, 0x12);
+        // SAFETY: The literal is NUL-terminated and the entry accepts NULL.
+        assert!(!unsafe { lg1xx_rs_cb_read_parse_dw(c"1".as_ptr(), ptr::null_mut()) });
+    }
+
+    /// Negative control: swapping `nsent` and `covered` fails the sentinel case.
+    #[test]
+    fn the_capi_cb_scan_reads_only_count_dwords() {
+        let words = [5, 9, 9, 0];
+        let scan = |count, use_sentinel| {
+            // SAFETY: words holds at least count dwords, and nothing writes them.
+            let scan = unsafe { lg1xx_rs_cb_scan(words.as_ptr(), count, use_sentinel, 5) };
+            (scan.nonzero, scan.nsent, scan.covered, scan.settled)
+        };
+        assert_eq!(scan(4, false), (3, 0, 0, false));
+        assert_eq!(scan(3, false), (3, 0, 0, true));
+        assert_eq!(scan(4, true), (3, 1, 3, true));
+        assert_eq!(scan(1, true), (1, 1, 0, false));
+        // SAFETY: The entry accepts NULL.
+        let null = unsafe { lg1xx_rs_cb_scan(ptr::null(), 4, false, 0) };
+        assert_eq!(null, CbScan::default());
     }
 
     #[test]

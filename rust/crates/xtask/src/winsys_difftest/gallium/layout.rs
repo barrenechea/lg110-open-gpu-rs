@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::super::{OVERLAY_DIR, SURFACE_SHIM, TEXTURE_SHIM};
+use super::super::{OVERLAY_DIR, READBACK_SHIM, SURFACE_SHIM, TEXTURE_SHIM};
 use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, mesa, record_command};
 use crate::parity::{DRV_DIR, MESA_BUILD};
 use crate::{Paths, capture_stdout};
@@ -14,8 +14,17 @@ pub(super) const WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_surface_level_offset,--wrap
      --wrap=lg1xx_texture_image_format,--wrap=lg1xx_texture_srd_format,--wrap=lg1xx_texture_wrap,\
      --wrap=lg1xx_texture_filter,--wrap=lg1xx_texture_last_level,\
      --wrap=lg1xx_texture_mip_filter_word2,--wrap=lg1xx_texture_xy_filter_word2,\
-     --wrap=lg1xx_texture_pow2_pad";
-const C_SYMBOLS: [&str; 2] = ["lg1xx_surface_c_side", "lg1xx_tex_format_specs"];
+     --wrap=lg1xx_texture_pow2_pad,--wrap=lg1xx_cb_read,--wrap=lg1xx_cb_read_gated";
+const C_SYMBOLS: [&str; 3] = [
+    "lg1xx_surface_c_side",
+    "lg1xx_tex_format_specs",
+    "lg1xx_cb_read_impl",
+];
+const READBACK_CALLS: &[&str] = &[
+    "lg1xx_rs_cb_gate_on",
+    "lg1xx_rs_cb_read_parse_dw",
+    "lg1xx_rs_cb_scan",
+];
 const SURFACE_CALLS: &[&str] = &[
     "lg1xx_rs_clear_zs_region_strided",
     "lg1xx_rs_mip_generate_layer",
@@ -51,7 +60,7 @@ impl Run {
     }
 }
 
-const RUNS: [Run; 22] = [
+const RUNS: [Run; 24] = [
     Run {
         mode: "layout-texture",
         env: &[],
@@ -474,6 +483,30 @@ const RUNS: [Run; 22] = [
             "layout_access_hash 0x68e013c3ce050da5",
         ],
     },
+    Run {
+        mode: "layout-readback",
+        env: &[("LG1XX_NO_SUBMIT", "0"), ("LG1XX_CLEAR_READBACK", "1")],
+        calls: &[
+            "layout_read_nonzero 0x10000",
+            "layout_read_total 0x10000",
+            "layout_read_elapsed 0xc8",
+            "layout_read_flags 0x7",
+            "layout_read_nonzero 0x0",
+            "layout_read_total 0x10000",
+            "layout_read_elapsed 0x0",
+            "layout_read_flags 0x3",
+        ],
+    },
+    Run {
+        mode: "layout-readback",
+        env: &[("LG1XX_NO_SUBMIT", "0"), ("LG1XX_CB_READ", "1")],
+        calls: &[
+            "layout_read_nonzero 0x10000",
+            "layout_read_total 0x10000",
+            "layout_read_elapsed 0xc8",
+            "layout_read_flags 0x7",
+        ],
+    },
 ];
 
 /// Compiles the route driver and the C definitions of the shim functions.
@@ -482,7 +515,7 @@ pub(super) fn compile_objects(
     flags: &[String],
     sources: &Path,
     objects: &Path,
-) -> Result<(PathBuf, [PathBuf; 2]), Box<dyn Error>> {
+) -> Result<(PathBuf, [PathBuf; 3]), Box<dyn Error>> {
     let build = |name: &str, body: &str| -> Result<PathBuf, Box<dyn Error>> {
         let source = sources.join(name);
         let object = objects.join(name).with_extension("o");
@@ -490,24 +523,24 @@ pub(super) fn compile_objects(
         compile(paths, TARGET, flags, NO_EXTRA_FLAGS, &source, &object)?;
         Ok(object)
     };
-    let texture = objects.join("lg1xx_texture.o");
-    let source = paths
-        .repo
-        .join(OVERLAY_DIR)
-        .join(DRV_DIR)
-        .join("lg1xx_texture.c");
-    compile(paths, TARGET, flags, NO_EXTRA_FLAGS, &source, &texture)?;
+    let build_reference = |name: &str| -> Result<PathBuf, Box<dyn Error>> {
+        let source = paths.repo.join(OVERLAY_DIR).join(DRV_DIR).join(name);
+        let object = objects.join(name).with_extension("o");
+        compile(paths, TARGET, flags, NO_EXTRA_FLAGS, &source, &object)?;
+        Ok(object)
+    };
     Ok((
         build("winsys_layout.c", include_str!("../../winsys_layout.c"))?,
         [
             build("winsys_layout_c.c", include_str!("../../winsys_layout_c.c"))?,
-            texture,
+            build_reference("lg1xx_texture.c")?,
+            build_reference("lg1xx_readback.c")?,
         ],
     ))
 }
 
-/// Compares the calls of each surface helper in call order, and the texture calls
-/// sorted. C leaves the order between the offset and stride helpers open in the
+/// Compares the texture calls sorted, and the other calls in call order within each
+/// group of helpers. C leaves the order between the offset and stride helpers open in the
 /// depth clear, and between the texture calls in one argument list.
 fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
     let mut calls: Vec<&str> = record
@@ -568,6 +601,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         check_side(paths, TARGET, c, symbol, RUST_SIDE_SYMBOL)?;
         check_side(paths, TARGET, rust, RUST_SIDE_SYMBOL, symbol)?;
     }
+    check_shim(paths, READBACK_SHIM, READBACK_CALLS)?;
     check_shim(paths, SURFACE_SHIM, SURFACE_CALLS)?;
     check_shim(paths, TEXTURE_SHIM, TEXTURE_CALLS)?;
     let mut errors = Vec::new();
@@ -587,7 +621,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access and texture mapping calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access, texture mapping and color buffer readback calls match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())
