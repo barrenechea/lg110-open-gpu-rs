@@ -1,7 +1,8 @@
 use std::error::Error;
+use std::path::Path;
 
 use super::fixture::{ClosedFile, Fixture};
-use super::tree_cases;
+use super::{contents_cases, firmware_cases, tree_cases};
 use crate::closed_files::CLOSED_FILES_TSV;
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV, OPCODE_COUNT};
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, OPNAMES};
@@ -12,16 +13,26 @@ pub(super) enum Expected {
     Passes,
     Fails,
     Raises,
+    Skips,
+    Warns,
 }
 
 type Edit = fn(&mut Fixture) -> Result<(), Box<dyn Error>>;
+type Step = fn(&Path) -> Result<(), Box<dyn Error>>;
 pub(super) type Verdicts = &'static [(&'static str, Expected)];
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Change {
+    None,
+    Edit(Edit),
+    Step(Step),
+}
 
 #[derive(Debug)]
 pub(super) struct Case {
     pub(super) name: &'static str,
     pub(super) expected: Vec<(&'static str, Expected)>,
-    pub(super) edit: Option<Edit>,
+    pub(super) change: Change,
     pub(super) required: &'static [&'static str],
     pub(super) has_fixed_records: bool,
 }
@@ -33,19 +44,25 @@ const ONE_ROW_LESS: Verdicts = &[("A1", Fails), ("A2", Fails), ("A3", Fails), ("
 const WRONG_BITS: Verdicts = &[("A2", Fails), ("B2", Fails)];
 
 pub(super) fn case(name: &'static str, expected: Verdicts, edit: Edit) -> Case {
-    Case {
-        name,
-        expected: expected.to_vec(),
-        edit: Some(edit),
-        required: &[],
-        has_fixed_records: false,
-    }
+    changed_case(name, expected, Change::Edit(edit))
+}
+
+/// Makes a case that changes the files or the git index after `git add`.
+pub(super) fn step_case(name: &'static str, expected: Verdicts, step: Step) -> Case {
+    changed_case(name, expected, Change::Step(step))
 }
 
 fn unedited(name: &'static str) -> Case {
+    changed_case(name, ALL_PASS, Change::None)
+}
+
+fn changed_case(name: &'static str, expected: Verdicts, change: Change) -> Case {
     Case {
-        edit: None,
-        ..case(name, ALL_PASS, |_| Ok(()))
+        name,
+        expected: expected.to_vec(),
+        change,
+        required: &[],
+        has_fixed_records: false,
     }
 }
 
@@ -76,6 +93,8 @@ pub(super) fn all(original: &Fixture) -> Vec<Case> {
     cases.extend(bstrins_proof());
     cases.extend(closed_table());
     cases.extend(tree_cases::all(original));
+    cases.extend(firmware_cases::all());
+    cases.extend(contents_cases::all());
     cases.extend(required_gates());
     cases
 }

@@ -3,6 +3,10 @@ use std::error::Error;
 use super::cases::Expected::{Fails, Raises};
 use super::cases::{ALL_PASS, Case, Verdicts, case};
 use super::fixture::{Entry, Fixture, Tree, fake_gcc, shell_script};
+use crate::parity::MESA_BUILD;
+use crate::verify_core::contents::{CONFIGURED_FILES, VENDOR_KERNEL};
+use crate::verify_core::firmware::FIRMWARE;
+use crate::verify_core::git;
 use crate::verify_core::sources::{
     DRIVER, INTEGRATION_PATCH, KERNEL, KERNEL_MAIN, MESON_OPTIONS, VULKAN, WINSYS,
 };
@@ -25,16 +29,23 @@ pub(super) fn all(original: &Fixture) -> Vec<Case> {
 
 fn real_tree(original: &Fixture) -> Case {
     let include = format!("{SYSROOT}/{}", INCLUDE_FOLDERS[0]);
-    let expected = [
+    let build_file = format!("{MESA_BUILD}/{}", CONFIGURED_FILES[0]);
+    let mut expected: Vec<_> = [
         ("C3", MESON_OPTIONS, Raises),
         ("D1", TBLGEN, Raises),
         ("D2", &include, Fails),
         ("D3", CROSS_GCC, Raises),
+        ("G3", &build_file, Fails),
+        ("G7", VENDOR_KERNEL, Fails),
     ]
     .into_iter()
     .filter(|(_, file, _)| !original.repo.join(file).exists())
     .map(|(gate, _, expected)| (gate, expected))
     .collect();
+    let firmware = original.repo.join(FIRMWARE);
+    if git(&firmware, &["ls-files"]).is_err() {
+        expected.push(("G1", Raises));
+    }
     Case {
         expected,
         ..case("real tree", ALL_PASS, |fixture| {
@@ -49,37 +60,37 @@ fn file_counts() -> Vec<Case> {
     const C2: Verdicts = &[("C2", Fails)];
     vec![
         case("driver: one file short", C1, |fixture| {
-            remove(fixture, &format!("{DRIVER}/1"))
+            fixture.remove(&format!("{DRIVER}/1"))
         }),
         case("winsys: one file short", C1, |fixture| {
-            remove(fixture, &format!("{WINSYS}/1"))
+            fixture.remove(&format!("{WINSYS}/1"))
         }),
         case("Vulkan: one file short", C1, |fixture| {
-            remove(fixture, &format!("{VULKAN}/1"))
+            fixture.remove(&format!("{VULKAN}/1"))
         }),
         case("kernel: one file short", C2, |fixture| {
-            remove(fixture, &format!("{KERNEL}/1"))
+            fixture.remove(&format!("{KERNEL}/1"))
         }),
         case("driver: folder missing", C1, |fixture| {
-            remove_folder(fixture, DRIVER)
+            fixture.remove_folder(DRIVER)
         }),
         case("winsys: folder missing", C1, |fixture| {
-            remove_folder(fixture, WINSYS)
+            fixture.remove_folder(WINSYS)
         }),
         case("Vulkan: folder missing", C1, |fixture| {
-            remove_folder(fixture, VULKAN)
+            fixture.remove_folder(VULKAN)
         }),
         case("kernel: folder missing", C2, |fixture| {
-            remove_folder(fixture, KERNEL)
+            fixture.remove_folder(KERNEL)
         }),
         case("driver: link to a folder for a file", C1, |fixture| {
-            set(fixture, &format!("{DRIVER}/1"), Entry::Link("inner"))
+            fixture.set(&format!("{DRIVER}/1"), Entry::Link("inner"))
         }),
         case("driver: broken link for a file", ALL_PASS, |fixture| {
-            set(fixture, &format!("{DRIVER}/1"), Entry::Link("nothing"))
+            fixture.set(&format!("{DRIVER}/1"), Entry::Link("nothing"))
         }),
         case("driver: link to a file for a file", ALL_PASS, |fixture| {
-            set(fixture, &format!("{DRIVER}/1"), Entry::Link("2"))
+            fixture.set(&format!("{DRIVER}/1"), Entry::Link("2"))
         }),
         case("driver: the folder is a link", ALL_PASS, |fixture| {
             fixture.entries(|entries| {
@@ -99,21 +110,17 @@ fn source_files() -> Vec<Case> {
     const C1: Verdicts = &[("C1", Fails)];
     vec![
         case("patch: missing", C1, |fixture| {
-            remove(fixture, INTEGRATION_PATCH)
+            fixture.remove(INTEGRATION_PATCH)
         }),
         case("patch: changed", C1, |fixture| {
-            set(fixture, INTEGRATION_PATCH, Entry::File(b"other".to_vec()))
+            fixture.set(INTEGRATION_PATCH, Entry::File(b"other".to_vec()))
         }),
         case("patch: a folder", &[("C1", Raises)], |fixture| {
-            set(fixture, INTEGRATION_PATCH, Entry::Folder)
+            fixture.set(INTEGRATION_PATCH, Entry::Folder)
         }),
         case("kernel: main file renamed", &[("C2", Fails)], |fixture| {
-            remove(fixture, &format!("{KERNEL}/{KERNEL_MAIN}"))?;
-            set(
-                fixture,
-                &format!("{KERNEL}/other.c"),
-                Entry::File(Vec::new()),
-            )
+            fixture.remove(&format!("{KERNEL}/{KERNEL_MAIN}"))?;
+            fixture.set(&format!("{KERNEL}/other.c"), Entry::File(Vec::new()))
         }),
     ]
 }
@@ -182,7 +189,7 @@ fn meson_options() -> Vec<Case> {
             )
         }),
         case("options: missing", RAISES, |fixture| {
-            remove(fixture, MESON_OPTIONS)
+            fixture.remove(MESON_OPTIONS)
         }),
     ]
 }
@@ -213,13 +220,9 @@ fn tblgen() -> Vec<Case> {
             let line = format!("{}é{}x", "a".repeat(9), "b".repeat(50));
             set_script(fixture, TBLGEN, &format!("echo 8.0.1\necho {line}\n"))
         }),
-        case("tblgen: missing", RAISES, |fixture| remove(fixture, TBLGEN)),
+        case("tblgen: missing", RAISES, |fixture| fixture.remove(TBLGEN)),
         case("tblgen: not executable", RAISES, |fixture| {
-            set(
-                fixture,
-                TBLGEN,
-                Entry::File(b"#!/bin/sh\necho 8.0.1\n".to_vec()),
-            )
+            fixture.set(TBLGEN, Entry::File(b"#!/bin/sh\necho 8.0.1\n".to_vec()))
         }),
         case("tblgen: stdout not UTF-8", RAISES, |fixture| {
             set_script(fixture, TBLGEN, "printf '8.0.1\\377'\n")
@@ -233,18 +236,17 @@ fn tblgen() -> Vec<Case> {
 fn sysroot() -> Vec<Case> {
     vec![
         case("sysroot: first folder only", ALL_PASS, |fixture| {
-            remove(fixture, &format!("{SYSROOT}/{}", INCLUDE_FOLDERS[1]))
+            fixture.remove(&format!("{SYSROOT}/{}", INCLUDE_FOLDERS[1]))
         }),
         case("sysroot: no folder", &[("D2", Fails)], |fixture| {
-            remove_folder(fixture, SYSROOT)
+            fixture.remove_folder(SYSROOT)
         }),
         case(
             "sysroot: a file for the folder",
             &[("D2", Fails)],
             |fixture| {
-                remove_folder(fixture, SYSROOT)?;
-                set(
-                    fixture,
+                fixture.remove_folder(SYSROOT)?;
+                fixture.set(
                     &format!("{SYSROOT}/{}", INCLUDE_FOLDERS[0]),
                     Entry::File(Vec::new()),
                 )
@@ -258,7 +260,7 @@ fn cross_gcc() -> Vec<Case> {
     const RAISES: Verdicts = &[("D3", Raises)];
     vec![
         case("gcc: writes an x86-64 ELF", FAILS, |fixture| {
-            set(fixture, CROSS_GCC, fake_gcc(EM_X86_64)?)
+            fixture.set(CROSS_GCC, fake_gcc(EM_X86_64)?)
         }),
         case("gcc: two lines on stderr", FAILS, |fixture| {
             set_script(
@@ -277,34 +279,17 @@ fn cross_gcc() -> Vec<Case> {
         case("gcc: killed by a signal", FAILS, |fixture| {
             set_script(fixture, CROSS_GCC, "kill -9 $$\n")
         }),
-        case("gcc: missing", RAISES, |fixture| remove(fixture, CROSS_GCC)),
+        case("gcc: missing", RAISES, |fixture| fixture.remove(CROSS_GCC)),
         case("gcc: stderr not UTF-8", RAISES, |fixture| {
             set_script(fixture, CROSS_GCC, "printf '\\377' >&2\nexit 1\n")
         }),
     ]
 }
 
-fn set(fixture: &mut Fixture, name: &str, entry: Entry) -> Result<(), Box<dyn Error>> {
-    fixture.entries(|entries| drop(entries.insert(name.to_owned(), entry)))
-}
-
 fn set_options(fixture: &mut Fixture, options: impl AsRef<[u8]>) -> Result<(), Box<dyn Error>> {
-    set(
-        fixture,
-        MESON_OPTIONS,
-        Entry::File(options.as_ref().to_vec()),
-    )
+    fixture.set(MESON_OPTIONS, Entry::File(options.as_ref().to_vec()))
 }
 
 fn set_script(fixture: &mut Fixture, name: &str, code: &str) -> Result<(), Box<dyn Error>> {
-    set(fixture, name, shell_script(code))
-}
-
-fn remove(fixture: &mut Fixture, name: &str) -> Result<(), Box<dyn Error>> {
-    fixture.entries(|entries| drop(entries.remove(name)))
-}
-
-fn remove_folder(fixture: &mut Fixture, folder: &str) -> Result<(), Box<dyn Error>> {
-    let prefix = format!("{folder}/");
-    fixture.entries(|entries| entries.retain(|name, _| !name.starts_with(&prefix)))
+    fixture.set(name, shell_script(code))
 }

@@ -34,7 +34,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 - A host `nm` (binutils), which `winsys-difftest` uses, and `readelf` (binutils), which `libdrm-abi` and `demo-difftest` use.
 - `file`, which gate D3 in `verify-core` uses.
 - Python 3 on `PATH` for splitting the quoted compiler commands in `winsys-difftest`, `gen-nir` and `parity-corpus`, for the format table of the C libdrm in `libdrm-difftest`, for gate B3 in `verify-core` and for the gate script that `verify-core-difftest` runs.
-- `git` and `sha256sum` to check the files used to build the Mesa archive. Gate C1 in `verify-core` uses `sha256sum` too.
+- `git` and `sha256sum` to check the files used to build the Mesa archive. Gate C1 in `verify-core` uses `sha256sum` too, and gate G1 and `verify-core-difftest` use `git`.
 - `build/recipes/dev-env/setup.sh`, run once. It provides the LoongArch cross compiler, the `nm` wrappers and `llvm-tblgen` in `build/env/bin`, the sysroot in `build/env/sysroot`, libdrm's `drm.h` in that sysroot, and the Mesa source and build trees in `build/trees`.
 
 ## Commands
@@ -46,7 +46,7 @@ cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolch
 cargo xtask uapi-layout         # check the Rust uAPI against both C copies of gsgpu_drm.h
 cargo xtask libdrm-abi          # check the structs, constants, functions and soname of the Rust libdrm_gsgpu against the C one
 cargo xtask libdrm-difftest     # compare the Rust libdrm_gsgpu against the C one over a fake kernel, on the host and LoongArch
-cargo xtask verify-core         # run gates A1 to D3 of truth/rules/verify-core.py in Rust. Gate IDs as arguments limit the exit code to them
+cargo xtask verify-core         # run gates A1 to G7 of truth/rules/verify-core.py in Rust. Gate IDs as arguments limit the exit code to them
 cargo xtask verify-core-difftest # compare verify-core with the Python script over edited copies of the files the gates read
 cargo xtask encoder-difftest    # compare the Rust lg1xx-isa family encoders against the C lg1xx_encoder.c, word for word, on the host
 cargo xtask srd-difftest        # compare the Rust SRD encoders against the C lg1xx_state_map.c SRD encoders, word for word, on the host
@@ -410,7 +410,7 @@ Any difference not on these lists fails. Mesa's `loonggpu_drm.h` is another copy
 
 `libdrm-difftest` builds the C library and the Rust one, links the scenarios (`libdrm_scenarios.c`, and `libdrm_bo_scenarios.c` for buffers) and their fake kernel to each, and compares what the two programs print: results, errno, outputs, messages, every ioctl with the decoded request of those the fake kernel answers, the `dup`, `close` and `mmap` of device descriptors with the matching `munmap`, the `lseek` and `close` of dma-bufs, any `close` that fails, any `munmap` of no live map, and the memory left after repeated use. While two threads run, the fake kernel prints nothing. The scenario then prints how many calls it refused, a `munmap` of no live map included, with how many maps are left or the results of the calls. Every ported function needs a call that does not fail. `INTENDED_DIFFERENCES` in `libdrm_difftest.rs` holds the text of both sides where the Rust library differs on purpose, and `PARITY.tsv` says why.
 
-`verify-core` prints the lines and gives the exit code of `truth/rules/verify-core.py`, which stays the gate. It has gates A1 to D3 so far. `verify-core-difftest` cuts the script before the first gate that is not ported and runs both on the same files: the real tables with small stand-ins for the sources, the tools and the Mesa build tree, then copies with one edit each. A case names the gates that must not pass in Python, and an edit that changes nothing is an error. One case gives gate A2 the real closed library, and both sides must fail there without it. Every other case uses an ELF built from the tables. One case links the real `src`, `build/env` and `build/trees`, and a gate must fail there on both sides when the file it needs is missing. The name of the closed library comes from `truth/rules/closed-files.tsv`, since gate H2 allows none in a Rust file.
+`verify-core` prints the lines and gives the exit code of `truth/rules/verify-core.py`, which stays the gate. It has gates A1 to G7 so far. `verify-core-difftest` cuts the script before the first gate that is not ported and runs both on the same files: the real tables and firmware files with small stand-ins for the sources, the tools and the Mesa build tree, then copies with one edit each. A case names the gates that must not pass in Python, and an edit that changes nothing is an error. G2 and G5 must be skipped unless a case says otherwise. Each copy with stand-ins is a git repository of its own with the firmware in its index, and the comparison stops when a variable such as `GIT_DIR` is set. One case gives gate A2 the real closed library, and both sides must fail there without it. Every other case uses an ELF built from the tables. One case links the real `src`, `firmware`, `bridge`, `build/env`, `build/trees`, `build/recipes` and `vendor/kernel-gpl`, and a gate must fail there on both sides when the file or the git repository it needs is missing. Git only reads there. The name of the closed library comes from `truth/rules/closed-files.tsv`, since gate H2 allows none in a Rust file.
 
 ## Reading parity results
 

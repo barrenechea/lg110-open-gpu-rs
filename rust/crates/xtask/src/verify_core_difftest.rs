@@ -1,4 +1,6 @@
 mod cases;
+mod contents_cases;
+mod firmware_cases;
 mod fixture;
 mod tree_cases;
 
@@ -11,7 +13,7 @@ use std::process::{Command, Output};
 use crate::Paths;
 use crate::verify_core::toolchain::{self, FILE_TEXT_LIMIT};
 use crate::verify_core::{self, Record, Verdict};
-use cases::{Case, Expected};
+use cases::{Case, Change, Expected};
 use fixture::{EM_LOONGARCH, Fixture, executable_header};
 
 const WORK_DIR: &str = "target/verify-core-difftest";
@@ -19,6 +21,8 @@ const SCRIPT: &str = "truth/rules/verify-core.py";
 const HELPERS: &str = "truth/rules/gate_hashes.py";
 const GATE_START: &str = "\ntry:\n";
 const SUMMARY_START: &str = "print('\\n' + '='*68)\n";
+const PUBLIC_TREE_VERDICTS: [(&str, Expected); 2] =
+    [("G2", Expected::Skips), ("G5", Expected::Skips)];
 const FIXED_RECORDS: [(&str, Verdict, &str); 3] = [
     ("X1-skipped", Verdict::Skip, "a fixed skip"),
     ("X2-warned", Verdict::Warn, "a fixed warning"),
@@ -27,6 +31,7 @@ const FIXED_RECORDS: [(&str, Verdict, &str); 3] = [
 
 /// Compares `cargo xtask verify-core` with the Python gate script.
 pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    check_git_environment()?;
     let work = paths
         .workspace
         .join(WORK_DIR)
@@ -38,6 +43,19 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     check_command_line(&records)?;
     eprintln!("verify-core-difftest: {count} cases and the command line match");
     Ok(())
+}
+
+/// Fails when a variable could point git at another repository or configuration.
+fn check_git_environment() -> Result<(), Box<dyn Error>> {
+    let names =
+        verify_core::git_output(Command::new("git").args(["rev-parse", "--local-env-vars"]))?;
+    match std::str::from_utf8(&names)?
+        .lines()
+        .find(|name| std::env::var_os(name).is_some())
+    {
+        Some(name) => Err(format!("{name} is set, and the comparison runs git").into()),
+        None => Ok(()),
+    }
 }
 
 fn run_in(paths: &Paths, work: &Path, records: &[Record]) -> Result<usize, Box<dyn Error>> {
@@ -79,19 +97,26 @@ fn check_smoke_description(work: &Path) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Writes the fixture of a case and fails when its edit changes nothing.
+/// Writes the fixture of a case, runs its step and fails when its edit changes nothing.
 fn prepare(case: &Case, original: &Fixture, root: &Path) -> Result<(), Box<dyn Error>> {
     if root.exists() {
         fs::remove_dir_all(root)?;
     }
     let mut fixture = original.clone();
-    if let Some(edit) = case.edit {
+    if let Change::Edit(edit) = case.change {
         edit(&mut fixture)?;
         if fixture == *original {
             return Err("the edit changes nothing".into());
         }
     }
-    fixture.write(root)
+    fixture.write(root)?;
+    match case.change {
+        Change::Step(_) if case.expected.is_empty() => {
+            Err("nothing shows that the step changes anything".into())
+        }
+        Change::Step(step) => step(root),
+        Change::None | Change::Edit(_) => Ok(()),
+    }
 }
 
 /// Splits the script into the ported gates and the summary.
@@ -199,10 +224,13 @@ fn check_expected(case: &Case, id: &str, line: &str) -> Result<bool, Box<dyn Err
     let expected = case
         .expected
         .iter()
+        .chain(&PUBLIC_TREE_VERDICTS)
         .find(|(name, _)| *name == gate)
         .map_or(Expected::Passes, |(_, expected)| *expected);
     let actual = match verdict {
         "PASS" => Expected::Passes,
+        "SKIP" => Expected::Skips,
+        "WARN" => Expected::Warns,
         _ if raised => Expected::Raises,
         _ => Expected::Fails,
     };

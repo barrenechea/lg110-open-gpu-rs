@@ -5,7 +5,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{Outcome, Record, Verdict, python_bool, python_list, run_text};
+use super::{Outcome, Record, Verdict, python_bool, python_list, run_text, walk_files};
 
 pub(crate) const DRIVER: &str = "src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx";
 pub(crate) const WINSYS: &str = "src/userspace/mesa-lg1xx/src/gallium/winsys/lg1xx/drm";
@@ -35,9 +35,9 @@ pub(super) fn gates(repo: &Path) -> Vec<Record> {
 }
 
 fn mesa_sources(repo: &Path) -> Outcome {
-    let driver = count_files(&repo.join(DRIVER));
-    let winsys = count_files(&repo.join(WINSYS));
-    let vulkan = count_files(&repo.join(VULKAN));
+    let driver = walk_files(&repo.join(DRIVER)).len();
+    let winsys = walk_files(&repo.join(WINSYS)).len();
+    let vulkan = walk_files(&repo.join(VULKAN)).len();
     let patch = repo.join(INTEGRATION_PATCH);
     let patch_matches = patch.exists() && file_sha256(&patch)? == INTEGRATION_PATCH_SHA256;
     Ok((
@@ -92,7 +92,7 @@ fn vulkan_not_built(repo: &Path) -> Outcome {
 
 fn kernel_sources(repo: &Path) -> (Verdict, String) {
     let folder = repo.join(KERNEL);
-    let files = count_files(&folder);
+    let files = walk_files(&folder).len();
     let has_main = folder.join(KERNEL_MAIN).exists();
     (
         Verdict::pass_if(files >= MIN_KERNEL_FILES && has_main),
@@ -101,22 +101,4 @@ fn kernel_sources(repo: &Path) -> (Verdict, String) {
             python_bool(has_main)
         ),
     )
-}
-
-/// Counts the files below a folder as a walk with Python's `os.walk` does.
-fn count_files(folder: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => count_files(&path),
-                Ok(kind) if kind.is_symlink() => usize::from(!path.is_dir()),
-                _ => 1,
-            }
-        })
-        .sum()
 }

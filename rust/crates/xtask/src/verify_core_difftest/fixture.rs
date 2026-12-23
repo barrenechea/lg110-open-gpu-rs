@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt::Write;
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::Paths;
 use crate::closed_files::{self, CLOSED_DIR, CLOSED_FILES_TSV};
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV};
+use crate::parity::MESA_BUILD;
+use crate::verify_core::contents::{
+    COMPILE_COMMANDS, CONFIGURED_FILES, DDX, MIN_VENDOR_KERNEL_FILES, OPT_PATCHES, VENDOR_KERNEL,
+};
+use crate::verify_core::firmware::{FIRMWARE, PACKAGE};
+use crate::verify_core::git_output;
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, INSTBITS_SIZE, OPNAMES};
 use crate::verify_core::sources::{
     DRIVER, INTEGRATION_PATCH, KERNEL, KERNEL_MAIN, MESON_OPTIONS, MIN_DRIVER_FILES,
@@ -17,7 +25,17 @@ use crate::verify_core::toolchain::{CROSS_GCC, INCLUDE_FOLDERS, SMOKE_SOURCE, SY
 
 const TBLGEN_TEXT: &str = "LLVM (http://llvm.org/):\n  LLVM version 8.0.1\n  Optimized build.\n  Default target: x86_64-pc-linux-gnu\n  Host CPU: goldmont\n";
 pub(super) const EM_LOONGARCH: u16 = 258;
-const LINKED_FOLDERS: [&str; 3] = ["src", "build/env", "build/trees"];
+const LINKED_FOLDERS: [&str; 7] = [
+    "src",
+    "build/env",
+    "build/trees",
+    "build/recipes",
+    "bridge",
+    "firmware",
+    "vendor/kernel-gpl",
+];
+const COMPILE_COMMANDS_TEXT: &str = r#"[{"file": "../src/gallium/drivers/lg1xx/a.c"}, {"file": "../src/gallium/winsys/lg1xx/drm/b.c"}, {"directory": "."}]"#;
+const GIT_SETTINGS: &str = "[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n";
 const FILES: [&str; 6] = [
     INSTBITS_TSV,
     OPNAMES,
@@ -42,7 +60,7 @@ pub(super) enum ClosedFile {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Entry {
     File(Vec<u8>),
-    Program(Vec<u8>),
+    Program(Vec<u8>, u32),
     Folder,
     Link(&'static str),
 }
@@ -97,7 +115,10 @@ impl Fixture {
             ClosedFile::Built(elf) => fs::write(closed.join(&self.closed_name), elf.build()?)?,
         }
         match &self.tree {
-            Tree::Built(entries) => write_entries(root, entries),
+            Tree::Built(entries) => {
+                write_entries(root, entries)?;
+                start_repository(root)
+            }
             Tree::Real => link_folders(root, &self.repo),
         }
     }
@@ -113,6 +134,19 @@ impl Fixture {
             }
             Tree::Real => Err("the tree is not a built one".into()),
         }
+    }
+
+    pub(super) fn set(&mut self, name: &str, entry: Entry) -> Result<(), Box<dyn Error>> {
+        self.entries(|entries| drop(entries.insert(name.to_owned(), entry)))
+    }
+
+    pub(super) fn remove(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
+        self.entries(|entries| drop(entries.remove(name)))
+    }
+
+    pub(super) fn remove_folder(&mut self, folder: &str) -> Result<(), Box<dyn Error>> {
+        let prefix = format!("{folder}/");
+        self.entries(|entries| entries.retain(|name, _| !name.starts_with(&prefix)))
     }
 
     pub(super) fn bytes(&mut self, file: &str) -> Result<&mut Vec<u8>, Box<dyn Error>> {
@@ -295,7 +329,7 @@ fn put(file: &mut [u8], offset: usize, width: usize, value: u64, little: bool) {
     }
 }
 
-/// Makes the source, tool and Mesa build files that gates C1 to D3 pass with, each count at its limit.
+/// Makes the files besides the ISA tables with which no gate fails, each count at its limit.
 fn build_tree(repo: &Path) -> Result<Entries, Box<dyn Error>> {
     let mut entries = Entries::new();
     for (folder, count) in [
@@ -303,6 +337,7 @@ fn build_tree(repo: &Path) -> Result<Entries, Box<dyn Error>> {
         (WINSYS, MIN_WINSYS_FILES),
         (VULKAN, MIN_VULKAN_FILES),
         (KERNEL, MIN_KERNEL_FILES - 1),
+        (VENDOR_KERNEL, MIN_VENDOR_KERNEL_FILES),
     ] {
         entries.insert(format!("{folder}/inner/0"), Entry::File(Vec::new()));
         for index in 1..count {
@@ -320,13 +355,27 @@ fn build_tree(repo: &Path) -> Result<Entries, Box<dyn Error>> {
             shell_script(&format!("cat <<'END'\n{TBLGEN_TEXT}END\n")),
         ),
         (CROSS_GCC.to_owned(), fake_gcc(EM_LOONGARCH)?),
+        (format!("{OPT_PATCHES}/a.patch"), Entry::File(Vec::new())),
+        (format!("{DDX}/inner/COPYING"), Entry::File(Vec::new())),
+        (
+            format!("{MESA_BUILD}/{COMPILE_COMMANDS}"),
+            Entry::File(COMPILE_COMMANDS_TEXT.into()),
+        ),
     ]);
+    entries.extend(
+        CONFIGURED_FILES.map(|file| (format!("{MESA_BUILD}/{file}"), Entry::File(Vec::new()))),
+    );
+    for (file, _) in PACKAGE {
+        let name = format!("{FIRMWARE}/{file}");
+        let contents = fs::read(repo.join(&name))?;
+        entries.insert(name, Entry::File(contents));
+    }
     entries.extend(INCLUDE_FOLDERS.map(|folder| (format!("{SYSROOT}/{folder}"), Entry::Folder)));
     Ok(entries)
 }
 
 pub(super) fn shell_script(code: &str) -> Entry {
-    Entry::Program(format!("#!/bin/sh\n{code}").into_bytes())
+    Entry::Program(format!("#!/bin/sh\n{code}").into_bytes(), 0o755)
 }
 
 /// Makes a compiler that accepts only the smoke program and writes an ELF header for a machine.
@@ -359,9 +408,9 @@ fn write_entries(root: &Path, entries: &Entries) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(path.parent().ok_or("an entry has no folder")?)?;
         match entry {
             Entry::File(contents) => fs::write(path, contents)?,
-            Entry::Program(contents) => {
+            Entry::Program(contents, mode) => {
                 fs::write(&path, contents)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(*mode))?;
             }
             Entry::Folder => fs::create_dir_all(path)?,
             Entry::Link(target) => symlink(target, path)?,
@@ -376,4 +425,33 @@ fn link_folders(root: &Path, repo: &Path) -> Result<(), Box<dyn Error>> {
         symlink(repo.join(folder), root.join(folder))?;
     }
     Ok(())
+}
+
+/// Makes the fixture a git repository of its own that takes no ignore or attributes file of the user.
+fn start_repository(root: &Path) -> Result<(), Box<dyn Error>> {
+    isolated_git(
+        root,
+        &["init", "-q", "--template=", "--object-format=sha1", "."],
+    )?;
+    OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/config"))?
+        .write_all(GIT_SETTINGS.as_bytes())?;
+    isolated_git(root, &["add", FIRMWARE]).map(drop)
+}
+
+/// Runs git without the settings of the user and the system.
+pub(super) fn isolated_git(folder: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
+    let output = git_output(isolated_git_command(folder).args(arguments))?;
+    Ok(String::from_utf8(output)?)
+}
+
+pub(super) fn isolated_git_command(folder: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(folder)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1");
+    command
 }

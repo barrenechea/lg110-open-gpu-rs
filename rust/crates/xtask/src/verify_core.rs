@@ -1,3 +1,5 @@
+pub(crate) mod contents;
+pub(crate) mod firmware;
 pub(crate) mod isa;
 pub(crate) mod sources;
 pub(crate) mod toolchain;
@@ -5,10 +7,12 @@ pub(crate) mod toolchain;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::Utf8Error;
 
 use crate::Paths;
 
@@ -65,6 +69,8 @@ pub(crate) fn gates(repo: &Path) -> Vec<Record> {
     let mut records = isa::gates(repo);
     records.extend(sources::gates(repo));
     records.extend(toolchain::gates(repo));
+    records.extend(firmware::gates(repo));
+    records.extend(contents::gates(repo));
     records
 }
 
@@ -145,6 +151,44 @@ fn run_text(command: &mut Command) -> Result<Finished, Box<dyn Error>> {
         stdout: String::from_utf8(output.stdout)?,
         stderr: String::from_utf8(output.stderr)?,
     })
+}
+
+pub(crate) fn git(folder: &Path, arguments: &[&str]) -> Result<Vec<u8>, Box<dyn Error>> {
+    git_output(Command::new("git").args(arguments).current_dir(folder))
+}
+
+/// Runs a git command and gives what it prints, or the first line of its error.
+pub(crate) fn git_output(command: &mut Command) -> Result<Vec<u8>, Box<dyn Error>> {
+    let output = command.output()?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let message = String::from_utf8_lossy(&output.stderr);
+    let line = message.lines().next().unwrap_or_default();
+    Err(format!("{command:?}: {line}").into())
+}
+
+/// Splits a list that git prints with `-z`.
+fn split_git_list(list: &[u8]) -> Result<Vec<&str>, Utf8Error> {
+    let list = std::str::from_utf8(list)?;
+    Ok(list.split('\0').filter(|text| !text.is_empty()).collect())
+}
+
+/// Lists the files below a folder as a walk with Python's `os.walk` does.
+fn walk_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files.extend(walk_files(&path)),
+            Ok(kind) if kind.is_symlink() && path.is_dir() => {}
+            _ => files.push(path),
+        }
+    }
+    files
 }
 
 const fn python_bool(value: bool) -> &'static str {
