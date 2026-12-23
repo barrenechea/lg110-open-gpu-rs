@@ -2,11 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
 
-use super::{Outcome, Record, Verdict};
+use super::{Outcome, Record, Verdict, python_bool, run_text};
 use crate::closed_files::{self, CLOSED_DIR};
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV, OPCODE_COUNT};
 
@@ -179,17 +178,9 @@ fn formula_shape(repo: &Path, instbits: &[InstBits]) -> Outcome {
 fn bstrins_semantics(repo: &Path) -> Outcome {
     let script = repo.join(BSTRINS_PROOF);
     let directory = script.parent().ok_or("the script has no folder")?;
-    let output = Command::new("python3")
-        .arg(&script)
-        .current_dir(directory)
-        .output()?;
-    let status = output
-        .status
-        .code()
-        .or_else(|| output.status.signal().map(|signal| -signal))
-        .ok_or("the script has no exit status")?;
-    let printed = [output.stdout, output.stderr].concat();
-    let printed = String::from_utf8_lossy(&printed);
+    let finished = run_text(Command::new("python3").arg(&script).current_dir(directory))?;
+    let status = finished.status;
+    let printed = finished.stdout + &finished.stderr;
     let found = BSTRINS_WORDS.iter().all(|word| printed.contains(word));
     Ok((
         Verdict::pass_if(status == 0 && found),
@@ -257,10 +248,6 @@ fn parse_integer(text: &str, radix: u32) -> Result<i128, Box<dyn Error>> {
     }
     let magnitude = i128::from_str_radix(digits, radix).map_err(|_| invalid())?;
     Ok(if negative { -magnitude } else { magnitude })
-}
-
-const fn python_bool(value: bool) -> &'static str {
-    if value { "True" } else { "False" }
 }
 
 /// Reads the bytes that an ELF64 file maps at an address.

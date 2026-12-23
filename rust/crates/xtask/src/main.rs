@@ -217,6 +217,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::{Paths, target_env};
     use crate::parity::{MESA_BUILD, MESA_SRC};
+    use crate::verify_core::{sources, toolchain};
     use crate::winsys_difftest::OVERLAY_DIR;
 
     const SETUP_SH: &str = include_str!("../../../../build/recipes/dev-env/setup.sh");
@@ -270,6 +271,23 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("local name=\"$cross_prefix$1\"")),
             "write_wrapper does not name wrappers from cross_prefix"
+        );
+    }
+
+    #[test]
+    fn verify_core_paths_match_the_dev_env() {
+        let env = Paths::DEV_ENV;
+        let bin = format!("{env}/{}", Paths::DEV_ENV_BIN);
+
+        assert_eq!(toolchain::TBLGEN, format!("{bin}/llvm-tblgen"));
+        assert_eq!(toolchain::SYSROOT, format!("{env}/{}", Paths::SYSROOT));
+        assert_eq!(
+            toolchain::CROSS_GCC,
+            format!("{bin}/{}{}", Paths::CROSS_PREFIX, Paths::CROSS_GCC)
+        );
+        assert_eq!(
+            sources::MESON_OPTIONS,
+            format!("{MESA_BUILD}/meson-info/intro-buildoptions.json")
         );
     }
 

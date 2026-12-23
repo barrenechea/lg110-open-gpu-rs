@@ -1,10 +1,14 @@
 pub(crate) mod isa;
+pub(crate) mod sources;
+pub(crate) mod toolchain;
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::Command;
 
 use crate::Paths;
 
@@ -58,7 +62,10 @@ pub(crate) fn run(paths: &Paths, required: &[String]) -> Result<(), Box<dyn Erro
 
 /// Runs the ported gates on a repository.
 pub(crate) fn gates(repo: &Path) -> Vec<Record> {
-    isa::gates(repo)
+    let mut records = isa::gates(repo);
+    records.extend(sources::gates(repo));
+    records.extend(toolchain::gates(repo));
+    records
 }
 
 /// Writes the records and their summary, and fails unless the required gates pass.
@@ -107,8 +114,7 @@ pub(crate) fn report(
     if missing.is_empty() {
         return Ok(());
     }
-    let missing: Vec<String> = missing.iter().map(|id| format!("'{id}'")).collect();
-    Err(format!("required gates not passing: [{}]", missing.join(", ")).into())
+    Err(format!("required gates not passing: {}", python_list(missing)).into())
 }
 
 fn ids_with(records: &[Record], verdict: Verdict) -> Vec<&'static str> {
@@ -117,4 +123,35 @@ fn ids_with(records: &[Record], verdict: Verdict) -> Vec<&'static str> {
         .filter(|record| record.verdict() == verdict)
         .map(|record| record.id)
         .collect()
+}
+
+#[derive(Debug)]
+struct Finished {
+    status: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs a program to its end and gives its status as Python's `subprocess.run` does, and its text.
+fn run_text(command: &mut Command) -> Result<Finished, Box<dyn Error>> {
+    let output = command.output()?;
+    let status = output
+        .status
+        .code()
+        .or_else(|| output.status.signal().map(|signal| -signal))
+        .ok_or("the program has no exit status")?;
+    Ok(Finished {
+        status,
+        stdout: String::from_utf8(output.stdout)?,
+        stderr: String::from_utf8(output.stderr)?,
+    })
+}
+
+const fn python_bool(value: bool) -> &'static str {
+    if value { "True" } else { "False" }
+}
+
+fn python_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    let items: Vec<String> = items.into_iter().map(|item| format!("'{item}'")).collect();
+    format!("[{}]", items.join(", "))
 }

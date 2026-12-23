@@ -1,5 +1,6 @@
 mod cases;
 mod fixture;
+mod tree_cases;
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -8,9 +9,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use crate::Paths;
+use crate::verify_core::toolchain::{self, FILE_TEXT_LIMIT};
 use crate::verify_core::{self, Record, Verdict};
 use cases::{Case, Expected};
-use fixture::Fixture;
+use fixture::{EM_LOONGARCH, Fixture, executable_header};
 
 const WORK_DIR: &str = "target/verify-core-difftest";
 const SCRIPT: &str = "truth/rules/verify-core.py";
@@ -29,26 +31,25 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
         .workspace
         .join(WORK_DIR)
         .join(format!("work-{}", std::process::id()));
-    let count = run_in(paths, &work)
+    let records = verify_core::gates(&paths.repo);
+    let count = run_in(paths, &work, &records)
         .map_err(|err| format!("{err}. The work dir is kept at {}", work.display()))?;
     drop(fs::remove_dir_all(&work));
-    check_command_line(paths)?;
+    check_command_line(&records)?;
     eprintln!("verify-core-difftest: {count} cases and the command line match");
     Ok(())
 }
 
-fn run_in(paths: &Paths, work: &Path) -> Result<usize, Box<dyn Error>> {
+fn run_in(paths: &Paths, work: &Path, records: &[Record]) -> Result<usize, Box<dyn Error>> {
     let source = fs::read_to_string(paths.repo.join(SCRIPT))?;
-    let ported: BTreeSet<&str> = verify_core::gates(&paths.repo)
-        .iter()
-        .map(|record| record.id)
-        .collect();
+    let ported: BTreeSet<&str> = records.iter().map(|record| record.id).collect();
     let (gates, summary) = cut_script(&source, &ported)?;
     let original = Fixture::load(paths)?;
     let cases = cases::all(&original);
     let root = work.join("repo");
+    check_smoke_description(work)?;
     for case in &cases {
-        let records = if case.has_fixed_records {
+        let fixed_records = if case.has_fixed_records {
             fixed_record_calls()
         } else {
             String::new()
@@ -56,12 +57,26 @@ fn run_in(paths: &Paths, work: &Path) -> Result<usize, Box<dyn Error>> {
         prepare(case, &original, &root)
             .and_then(|()| {
                 fs::copy(paths.repo.join(HELPERS), root.join(HELPERS))?;
-                fs::write(root.join(SCRIPT), [gates, &records, summary].concat())?;
+                fs::write(root.join(SCRIPT), [gates, &fixed_records, summary].concat())?;
                 compare(case, &root)
             })
             .map_err(|err| format!("{} {:?}: {err}", case.name, case.required))?;
     }
     Ok(cases.len())
+}
+
+/// Fails when `file` describes the ELF of the fixture in too few characters to show the cut of D3.
+fn check_smoke_description(work: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(work)?;
+    let elf = work.join("smoke.elf");
+    fs::write(&elf, executable_header(EM_LOONGARCH))?;
+    let output = Command::new("file").arg("-b").arg(&elf).output()?;
+    let description = std::str::from_utf8(&output.stdout)?.trim();
+    if description.chars().count() > FILE_TEXT_LIMIT {
+        Ok(())
+    } else {
+        Err(format!("`file` says too little of a LoongArch ELF: {description:?}").into())
+    }
 }
 
 /// Writes the fixture of a case and fails when its edit changes nothing.
@@ -115,6 +130,12 @@ fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
         .output()?;
     let mut records = verify_core::gates(root);
     let gate_count = records.len();
+    if fs::read_dir(root.join(toolchain::WORK_DIR))?
+        .next()
+        .is_some()
+    {
+        return Err("gate D3 leaves its work folder".into());
+    }
     if let Some((gate, _)) = case
         .expected
         .iter()
@@ -219,14 +240,11 @@ fn check_exit(python: &Output, rust: Result<(), Box<dyn Error>>) -> Result<(), B
 }
 
 /// Checks that the arguments, the output and the exit code pass through the command.
-fn check_command_line(paths: &Paths) -> Result<(), Box<dyn Error>> {
+fn check_command_line(records: &[Record]) -> Result<(), Box<dyn Error>> {
     let required = ["Z8", "Z9"];
     let mut stdout = Vec::new();
-    let Err(message) = verify_core::report(
-        &verify_core::gates(&paths.repo),
-        &required.map(str::to_owned),
-        &mut stdout,
-    ) else {
+    let Err(message) = verify_core::report(records, &required.map(str::to_owned), &mut stdout)
+    else {
         return Err("an unknown gate counts as passing".into());
     };
     let output = Command::new(std::env::current_exe()?)

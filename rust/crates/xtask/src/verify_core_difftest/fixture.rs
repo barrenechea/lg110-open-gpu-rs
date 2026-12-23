@@ -1,14 +1,23 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt::Write;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use crate::Paths;
 use crate::closed_files::{self, CLOSED_DIR, CLOSED_FILES_TSV};
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV};
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, INSTBITS_SIZE, OPNAMES};
+use crate::verify_core::sources::{
+    DRIVER, INTEGRATION_PATCH, KERNEL, KERNEL_MAIN, MESON_OPTIONS, MIN_DRIVER_FILES,
+    MIN_KERNEL_FILES, MIN_VULKAN_FILES, MIN_WINSYS_FILES, VULKAN, WINSYS,
+};
+use crate::verify_core::toolchain::{CROSS_GCC, INCLUDE_FOLDERS, SMOKE_SOURCE, SYSROOT, TBLGEN};
 
+const TBLGEN_TEXT: &str = "LLVM (http://llvm.org/):\n  LLVM version 8.0.1\n  Optimized build.\n  Default target: x86_64-pc-linux-gnu\n  Host CPU: goldmont\n";
+pub(super) const EM_LOONGARCH: u16 = 258;
+const LINKED_FOLDERS: [&str; 3] = ["src", "build/env", "build/trees"];
 const FILES: [&str; 6] = [
     INSTBITS_TSV,
     OPNAMES,
@@ -31,10 +40,27 @@ pub(super) enum ClosedFile {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(super) enum Entry {
+    File(Vec<u8>),
+    Program(Vec<u8>),
+    Folder,
+    Link(&'static str),
+}
+
+pub(super) type Entries = BTreeMap<String, Entry>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Tree {
+    Real,
+    Built(Entries),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Fixture {
+    pub(super) tree: Tree,
+    pub(super) repo: PathBuf,
     pub(super) files: BTreeMap<&'static str, Vec<u8>>,
     pub(super) closed: ClosedFile,
-    pub(super) real_closed: PathBuf,
     closed_name: String,
 }
 
@@ -46,11 +72,16 @@ impl Fixture {
             files.insert(file, fs::read(paths.repo.join(file))?);
         }
         Ok(Self {
+            tree: Tree::Built(build_tree(&paths.repo)?),
+            repo: paths.repo.clone(),
             files,
             closed: ClosedFile::Built(Box::new(Elf::new()?)),
-            real_closed: paths.repo.join(CLOSED_DIR).join(&closed_name),
             closed_name,
         })
+    }
+
+    pub(super) fn real_closed(&self) -> PathBuf {
+        self.repo.join(CLOSED_DIR).join(&self.closed_name)
     }
 
     pub(super) fn write(&self, root: &Path) -> Result<(), Box<dyn Error>> {
@@ -62,10 +93,26 @@ impl Fixture {
             fs::write(root.join(file), contents)?;
         }
         match &self.closed {
-            ClosedFile::Real => symlink(&self.real_closed, closed.join(&self.closed_name))?,
+            ClosedFile::Real => symlink(self.real_closed(), closed.join(&self.closed_name))?,
             ClosedFile::Built(elf) => fs::write(closed.join(&self.closed_name), elf.build()?)?,
         }
-        Ok(())
+        match &self.tree {
+            Tree::Built(entries) => write_entries(root, entries),
+            Tree::Real => link_folders(root, &self.repo),
+        }
+    }
+
+    pub(super) fn entries(
+        &mut self,
+        edit: impl FnOnce(&mut Entries),
+    ) -> Result<(), Box<dyn Error>> {
+        match &mut self.tree {
+            Tree::Built(entries) => {
+                edit(entries);
+                Ok(())
+            }
+            Tree::Real => Err("the tree is not a built one".into()),
+        }
     }
 
     pub(super) fn bytes(&mut self, file: &str) -> Result<&mut Vec<u8>, Box<dyn Error>> {
@@ -246,4 +293,87 @@ fn put(file: &mut [u8], offset: usize, width: usize, value: u64, little: bool) {
     } else {
         field.copy_from_slice(&value.to_be_bytes()[8 - width..]);
     }
+}
+
+/// Makes the source, tool and Mesa build files that gates C1 to D3 pass with, each count at its limit.
+fn build_tree(repo: &Path) -> Result<Entries, Box<dyn Error>> {
+    let mut entries = Entries::new();
+    for (folder, count) in [
+        (DRIVER, MIN_DRIVER_FILES),
+        (WINSYS, MIN_WINSYS_FILES),
+        (VULKAN, MIN_VULKAN_FILES),
+        (KERNEL, MIN_KERNEL_FILES - 1),
+    ] {
+        entries.insert(format!("{folder}/inner/0"), Entry::File(Vec::new()));
+        for index in 1..count {
+            entries.insert(format!("{folder}/{index}"), Entry::File(Vec::new()));
+        }
+    }
+    let patch = fs::read(repo.join(INTEGRATION_PATCH))?;
+    let options = r#"[{"name": "a", "value": 1}, {"name": "vulkan-drivers", "value": []}, {"name": "b", "value": true}]"#;
+    entries.extend([
+        (format!("{KERNEL}/{KERNEL_MAIN}"), Entry::File(Vec::new())),
+        (INTEGRATION_PATCH.to_owned(), Entry::File(patch)),
+        (MESON_OPTIONS.to_owned(), Entry::File(options.into())),
+        (
+            TBLGEN.to_owned(),
+            shell_script(&format!("cat <<'END'\n{TBLGEN_TEXT}END\n")),
+        ),
+        (CROSS_GCC.to_owned(), fake_gcc(EM_LOONGARCH)?),
+    ]);
+    entries.extend(INCLUDE_FOLDERS.map(|folder| (format!("{SYSROOT}/{folder}"), Entry::Folder)));
+    Ok(entries)
+}
+
+pub(super) fn shell_script(code: &str) -> Entry {
+    Entry::Program(format!("#!/bin/sh\n{code}").into_bytes())
+}
+
+/// Makes a compiler that accepts only the smoke program and writes an ELF header for a machine.
+pub(super) fn fake_gcc(machine: u16) -> Result<Entry, Box<dyn Error>> {
+    let mut octal = String::new();
+    for byte in executable_header(machine) {
+        write!(octal, "\\{byte:03o}")?;
+    }
+    Ok(shell_script(&format!(
+        "[ \"$1 $2\" = '-O0 -o' ] || exit 1\n[ \"$(cat \"$4\"; echo end)\" = '{SMOKE_SOURCE}end' ] || exit 1\nprintf '{octal}' > \"$3\"\n"
+    )))
+}
+
+/// Makes an ELF64 executable without segments and sections, one byte longer than its header.
+pub(super) fn executable_header(machine: u16) -> Vec<u8> {
+    let mut file = vec![0; ELF_HEADER_SIZE + 1];
+    file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    put(&mut file, 0x10, 2, 2, true);
+    put(&mut file, 0x12, 2, machine.into(), true);
+    put(&mut file, 0x14, 4, 1, true);
+    put(&mut file, 0x34, 2, 64, true);
+    put(&mut file, 0x36, 2, PROGRAM_HEADER_SIZE.into(), true);
+    put(&mut file, 0x3a, 2, 64, true);
+    file
+}
+
+fn write_entries(root: &Path, entries: &Entries) -> Result<(), Box<dyn Error>> {
+    for (name, entry) in entries {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().ok_or("an entry has no folder")?)?;
+        match entry {
+            Entry::File(contents) => fs::write(path, contents)?,
+            Entry::Program(contents) => {
+                fs::write(&path, contents)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            }
+            Entry::Folder => fs::create_dir_all(path)?,
+            Entry::Link(target) => symlink(target, path)?,
+        }
+    }
+    Ok(())
+}
+
+fn link_folders(root: &Path, repo: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(root.join("build"))?;
+    for folder in LINKED_FOLDERS {
+        symlink(repo.join(folder), root.join(folder))?;
+    }
+    Ok(())
 }

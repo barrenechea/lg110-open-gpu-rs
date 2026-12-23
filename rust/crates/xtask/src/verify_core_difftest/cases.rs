@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use super::fixture::{ClosedFile, Fixture};
+use super::tree_cases;
 use crate::closed_files::CLOSED_FILES_TSV;
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV, OPCODE_COUNT};
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, OPNAMES};
@@ -14,27 +15,27 @@ pub(super) enum Expected {
 }
 
 type Edit = fn(&mut Fixture) -> Result<(), Box<dyn Error>>;
-type Verdicts = &'static [(&'static str, Expected)];
+pub(super) type Verdicts = &'static [(&'static str, Expected)];
 
 #[derive(Debug)]
 pub(super) struct Case {
     pub(super) name: &'static str,
-    pub(super) expected: Verdicts,
+    pub(super) expected: Vec<(&'static str, Expected)>,
     pub(super) edit: Option<Edit>,
     pub(super) required: &'static [&'static str],
     pub(super) has_fixed_records: bool,
 }
 
 const LAST: usize = OPCODE_COUNT - 1;
-const ALL_PASS: Verdicts = &[];
+pub(super) const ALL_PASS: Verdicts = &[];
 const NO_ROWS: Verdicts = &[("A1", Raises), ("A2", Fails), ("A3", Fails), ("B2", Fails)];
 const ONE_ROW_LESS: Verdicts = &[("A1", Fails), ("A2", Fails), ("A3", Fails), ("B2", Fails)];
 const WRONG_BITS: Verdicts = &[("A2", Fails), ("B2", Fails)];
 
-fn case(name: &'static str, expected: Verdicts, edit: Edit) -> Case {
+pub(super) fn case(name: &'static str, expected: Verdicts, edit: Edit) -> Case {
     Case {
         name,
-        expected,
+        expected: expected.to_vec(),
         edit: Some(edit),
         required: &[],
         has_fixed_records: false,
@@ -54,7 +55,7 @@ pub(super) fn all(original: &Fixture) -> Vec<Case> {
         unedited("built ELF"),
         case(
             "real closed file",
-            if original.real_closed.exists() {
+            if original.real_closed().exists() {
                 ALL_PASS
             } else {
                 &[("A2", Raises)]
@@ -74,6 +75,7 @@ pub(super) fn all(original: &Fixture) -> Vec<Case> {
     cases.extend(elf_segments());
     cases.extend(bstrins_proof());
     cases.extend(closed_table());
+    cases.extend(tree_cases::all(original));
     cases.extend(required_gates());
     cases
 }
@@ -395,6 +397,11 @@ fn bstrins_proof() -> Vec<Case> {
         case("proof: opens a file next to it", ALL_PASS, |fixture| {
             append(fixture, "open('instbits.tsv').close()\n")
         }),
+        case(
+            "proof: output that is not UTF-8",
+            &[("B3", Raises)],
+            |fixture| append(fixture, "import sys\nsys.stdout.buffer.write(b'\\xff')\n"),
+        ),
         case("proof: script missing", FAILS, |fixture| {
             fixture.files.remove(BSTRINS_PROOF);
             Ok(())
