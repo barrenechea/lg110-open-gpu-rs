@@ -11,9 +11,8 @@
 //! The two swap knobs `lg1xx_tile_xy_swap` and `lg1xx_tile_macro_swap` use the
 //! `lg1xx_env_truthy` rule (non-empty and not starting with `0`, default off),
 //! and `lg1xx_tile_unify` is a string gate whose unset and unknown values mean
-//! present. The trace helper `lg1xx_tile_perm_trace` has no `no_std` stderr
-//! sink, so it is deferred, the `lg1xx-compiler-core` precedent for a diagnostic
-//! without a sink. It does not affect the return values ported here.
+//! present. The trace helper `lg1xx_tile_perm_trace` stays in the C shim
+//! `state_map_shim_rs.c`.
 //!
 //! The readback detile buffer functions [`detile_rgba8`] and [`detile_rgba8_pitch`]
 //! are the consumers of this tile addressing, so they live here.
@@ -168,31 +167,67 @@ pub fn tile_addr(x: u32, y: u32, band_pitch: u32, linear_order: bool, gates: Til
     u64::from(by) * u64::from(band_pitch) + u64::from(bx) * 64 + u64::from(p) * 4
 }
 
+/// The end of the source bytes that a detile reads, for a nonzero `h` and a
+/// nonzero `w` that is a multiple of four. Every `(x & 3, y & 3)` pair has its
+/// largest address in the last four columns and the last four rows, under every
+/// gate.
+fn detile_src_end(w: u32, h: u32, band_pitch: u32, tile: TileGates) -> u64 {
+    let mut end = 0;
+    for y in h - h.min(4)..h {
+        for x in w - 4..w {
+            end = end.max(tile_addr(x, y, band_pitch, true, tile) + 4);
+        }
+    }
+    end
+}
+
+/// Detile an RGBA8 readback buffer of `src_bytes` bytes, with `copy(dst_at,
+/// src_at)` moving the four bytes of one pixel. C: `lg1xx_state_map.c:337`
+/// `lg1xx_detile_rgba8_pitch`. T-TILED-read-pitchfix: the band pitch is
+/// `16 * pitch_el` and every pixel reads through [`tile_addr`] in the linear
+/// order, so the readback shares the tile layout of the present path. The C
+/// rejects a zero width or height, a width that is not a multiple of four, a zero
+/// pitch and a source shorter than `P * bands` bytes. The C `unsigned` band pitch
+/// and band count wrap like the `u32` arithmetic here.
+///
+/// The C guard misses three cases where a pixel comes from past `src_bytes`: the
+/// macro swap on a wide surface, a `pitch_el` below `w`, and a band pitch or band
+/// count that wraps. The C reads there. This function returns false before the
+/// first `copy`.
+#[must_use]
+pub fn detile_rgba8_pitch_with(
+    src_bytes: u64,
+    w: u32,
+    h: u32,
+    pitch_el: u32,
+    tile: TileGates,
+    mut copy: impl FnMut(u64, u64),
+) -> bool {
+    if w == 0 || h == 0 || (w & 3) != 0 || pitch_el == 0 {
+        return false;
+    }
+    let p: u32 = pitch_el.wrapping_mul(16);
+    let bands: u32 = (h.wrapping_add(3)) >> 2;
+    if u64::from(p) * u64::from(bands) > src_bytes || detile_src_end(w, h, p, tile) > src_bytes {
+        return false;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            // The C computes the offset in uint64_t, which wraps, so the port wraps.
+            let dst_at = u64::from(y)
+                .wrapping_mul(u64::from(w))
+                .wrapping_add(u64::from(x))
+                .wrapping_mul(4);
+            copy(dst_at, tile_addr(x, y, p, true, tile));
+        }
+    }
+    true
+}
+
 /// Detile a tiled RGBA8 readback buffer into a linear buffer with an explicit
-/// pitch. C: `lg1xx_state_map.c:337` `lg1xx_detile_rgba8_pitch`.
-/// T-TILED-read-pitchfix: the band pitch is `16 * pitch_el` and every pixel reads
-/// through [`tile_addr`] in the linear order, so the readback shares the tile
-/// layout of the present path. The C rejects a null src or dst, a zero width or
-/// height, a width that is not a multiple of four and a zero pitch. A slice is
-/// never null, so the two null arms are carried by the slice type, and an empty
-/// src is caught by the read-bounds check. The C takes `src_bytes` as a separate
-/// argument, which the src slice length carries here. The guard only requires
-/// `P * bands` bytes, but a band pitch smaller than the width lets a tile address
-/// inside the last band pass that bound, so the C reads past `src_bytes` there
-/// while the slice read panics. The caller must supply a src that holds the
-/// largest tile address. The guard bounds it when `pitch_el >= w` and the macro
-/// swap is off. With the swap on, [`tile_addr`] takes the band index from the
-/// width, so a wide geometry runs past the bound even when `pitch_el >= w`. The
-/// production derived path takes its pitch from `image_srd_pitch`, which is at
-/// least the width under the unify default for widths up to `0x2000` and masks to
-/// zero above that, where this function rejects the zero pitch, so the production
-/// path is safe either way. The C also trusts the caller to supply `w * h * 4` bytes of
-/// dst and never checks its size, so a smaller dst slice panics where the C writes
-/// past it. The C `unsigned` band
-/// pitch and band count wrap like the `u32` arithmetic here. The one-time trace
-/// helper `lg1xx_tile_perm_trace` is deferred, the `lg1xx-compiler-core`
-/// precedent for a diagnostic without a `no_std` stderr sink, and it does not
-/// change the result.
+/// pitch, the slice form of [`detile_rgba8_pitch_with`]. The C trusts the caller
+/// to supply `w * h * 4` bytes of dst and never checks its size, so a smaller dst
+/// slice panics where the C writes past it.
 #[must_use]
 pub fn detile_rgba8_pitch(
     src: &[u8],
@@ -202,32 +237,15 @@ pub fn detile_rgba8_pitch(
     dst: &mut [u8],
     tile: TileGates,
 ) -> bool {
-    if w == 0 || h == 0 || (w & 3) != 0 || pitch_el == 0 {
-        return false;
-    }
-    let p: u32 = pitch_el.wrapping_mul(16);
-    let bands: u32 = (h.wrapping_add(3)) >> 2;
     // INFALLIBLE: a usize is at most 64 bits wide, so the src length fits a u64.
     let src_bytes = u64::try_from(src.len()).unwrap_or(u64::MAX);
-    if u64::from(p) * u64::from(bands) > src_bytes {
-        return false;
-    }
-    for y in 0..h {
-        for x in 0..w {
-            let a = tile_addr(x, y, p, true, tile);
-            // The C computes the offset in uint64_t, which wraps, so the port wraps.
-            let off = u64::from(y)
-                .wrapping_mul(u64::from(w))
-                .wrapping_add(u64::from(x))
-                .wrapping_mul(4);
-            // INFALLIBLE: every target this crate builds for has a 64-bit usize,
-            // so a u64 tile address and dst offset always convert.
-            let src_at = usize::try_from(a).unwrap_or(usize::MAX);
-            let dst_at = usize::try_from(off).unwrap_or(usize::MAX);
-            dst[dst_at..dst_at + 4].copy_from_slice(&src[src_at..src_at + 4]);
-        }
-    }
-    true
+    detile_rgba8_pitch_with(src_bytes, w, h, pitch_el, tile, |dst_at, src_at| {
+        // INFALLIBLE: every target this crate builds for has a 64-bit usize, so a
+        // u64 tile address and dst offset always convert.
+        let src_at = usize::try_from(src_at).unwrap_or(usize::MAX);
+        let dst_at = usize::try_from(dst_at).unwrap_or(usize::MAX);
+        dst[dst_at..dst_at + 4].copy_from_slice(&src[src_at..src_at + 4]);
+    })
 }
 
 /// Detile a tiled RGBA8 readback buffer into a linear buffer, deriving the pitch
@@ -397,6 +415,61 @@ mod tests {
             16,
             &mut dst,
             TileGates::default()
+        ));
+    }
+
+    /// The true end of the source is exact under every gate: the largest address the
+    /// copy reads plus four, whatever the C guard asks for. Negative control: an end
+    /// taken from the last row alone is short for `h` 5 and `pitch_el` 1.
+    #[test]
+    fn detile_rgba8_pitch_with_bounds_the_largest_address() {
+        let check = |w: u32, h: u32, pitch_el: u32, tile: TileGates| {
+            let detile = |src_bytes, copy: &mut dyn FnMut(u64, u64)| {
+                detile_rgba8_pitch_with(src_bytes, w, h, pitch_el, tile, copy)
+            };
+            let mut end = 0;
+            let mut reads = 0;
+            assert!(detile(u64::MAX, &mut |_, src_at| {
+                end = end.max(src_at + 4);
+                reads += 1;
+            }));
+            assert_eq!(reads, w * h);
+            let guard = u64::from(pitch_el.wrapping_mul(16)) * u64::from(h.div_ceil(4));
+            let need = end.max(guard);
+            assert!(detile(need, &mut |_, _| ()));
+            assert!(!detile(need - 1, &mut |_, _| unreachable!()));
+        };
+        for unify in [TileUnify::Present, TileUnify::Readback, TileUnify::Off] {
+            for (xy_swap, macro_swap) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let tile = TileGates {
+                    xy_swap,
+                    macro_swap,
+                    unify,
+                };
+                for h in 1..=9 {
+                    for w in [4, 8, 20] {
+                        for pitch_el in [1, 4, 16, 1 << 28] {
+                            check(w, h, pitch_el, tile);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A height whose band count wraps to 0 passes the C guard. Negative control: a
+    /// last row taken from the wrapped band count reads past the 64 bytes.
+    #[test]
+    fn detile_rgba8_pitch_with_refuses_a_wrapped_band_count() {
+        assert!(!detile_rgba8_pitch_with(
+            64,
+            4,
+            0xffff_fffd,
+            1,
+            TileGates::default(),
+            |_, _| unreachable!()
         ));
     }
 

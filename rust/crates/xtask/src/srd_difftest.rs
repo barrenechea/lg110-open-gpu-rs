@@ -28,8 +28,7 @@
 //!
 //! The two image SRD mutators, `image_srd_pow2pad` and `image_srd_level`, take an
 //! SRD and flags rather than state, so they sit outside this one-encoder-per-case
-//! harness. They are unit-tested in `lg1xx-hw/src/srd.rs` against the C masks, and
-//! a future C-side edit to either mask would need a differential case here.
+//! harness. `state-map-difftest` compares both.
 
 use std::collections::BTreeMap;
 use std::error::Error;

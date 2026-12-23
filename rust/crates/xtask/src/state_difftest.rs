@@ -93,19 +93,7 @@ fn compare(expected: &str, actual: &str) -> Result<(), String> {
 }
 
 fn check(paths: &Paths, target: Target, dir: &Path) -> Result<(), Box<dyn Error>> {
-    let libs = match target {
-        Target::Host => {
-            let (archive, libs) = winsys_difftest::build_capi(paths, target)?;
-            let libs = libs.into_iter().map(OsString::from);
-            std::iter::once(archive.into()).chain(libs).collect()
-        }
-        Target::LoongArch => vec![
-            winsys_difftest::archive(paths)?.into(),
-            "-lm".into(),
-            "-lpthread".into(),
-            "-ldl".into(),
-        ],
-    };
+    let libs = winsys_difftest::capi_libs(paths, target)?;
     let reference = build(paths, target, dir, "lg1xx_state", &[])?;
     let shim = build(paths, target, dir, STATE_SHIM, &libs)?;
     let expected = run_program(paths, target, &reference)?;

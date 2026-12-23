@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::{
     Paths, apply_difftest, arena_difftest, cargo, cb_surface_difftest, clear_zs_difftest,
     detile_difftest, difftest, gen_isa, gen_knobs, mipgen_difftest, parity, readback_difftest,
-    run_command, srd_difftest, state_difftest, surface_difftest, texture_difftest, tile_difftest,
-    uapi_layout, winsys_difftest,
+    run_command, srd_difftest, state_difftest, state_map_difftest, surface_difftest,
+    texture_difftest, tile_difftest, uapi_layout, winsys_difftest,
 };
 
 const PROFILE_EDITION: &str = "2024";
@@ -137,6 +137,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     arena_difftest::run(paths)?;
     readback_difftest::run(paths)?;
     state_difftest::run(paths)?;
+    state_map_difftest::run(paths, false)?;
     winsys_difftest::run(paths)?;
     parity::run(paths)
 }

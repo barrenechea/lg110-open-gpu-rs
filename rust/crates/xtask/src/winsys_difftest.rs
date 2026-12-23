@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::env;
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -22,6 +22,7 @@ const C_UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
 const SHIM: &str = "winsys_shim_rs";
 pub(super) const ARENA_SHIM: &str = "arena_shim_rs";
 pub(super) const READBACK_SHIM: &str = "readback_shim_rs";
+pub(super) const STATE_MAP_SHIM: &str = "state_map_shim_rs";
 pub(super) const STATE_SHIM: &str = "state_shim_rs";
 pub(super) const SURFACE_SHIM: &str = "surface_shim_rs";
 pub(super) const TEXTURE_SHIM: &str = "texture_shim_rs";
@@ -1115,6 +1116,23 @@ fn run_cargo(mut command: Command) -> Result<Output, Box<dyn Error>> {
         Ok(output)
     } else {
         Err(format!("{command:?} exited with {}", output.status).into())
+    }
+}
+
+/// Returns the capi library of one target and the libraries it links.
+pub(crate) fn capi_libs(paths: &Paths, target: Target) -> Result<Vec<OsString>, Box<dyn Error>> {
+    match target {
+        Target::Host => {
+            let (archive, libs) = build_capi(paths, target)?;
+            let libs = libs.into_iter().map(OsString::from);
+            Ok(std::iter::once(archive.into()).chain(libs).collect())
+        }
+        Target::LoongArch => Ok(vec![
+            archive(paths)?.into(),
+            "-lm".into(),
+            "-lpthread".into(),
+            "-ldl".into(),
+        ]),
     }
 }
 

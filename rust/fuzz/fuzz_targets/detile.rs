@@ -5,12 +5,10 @@
 //! read-bounds contract the C mirrors. The src is filled with a fixed pattern so the
 //! dst bytes are reproducible.
 //!
-//! The C read-bounds check only requires `P * bands` bytes counted from the height.
-//! Two cases let a tile address past that bound: the macro_swap gate takes the band
-//! index from the width, and a band pitch smaller than the width lets a tile address
-//! inside the last band pass it. The target gives the src slack to cover the largest
-//! address. The differential harness covers the short-src rejection arm. This target
-//! explores the validity arm and the gate combinations widely.
+//! `SRC_LEN` covers every tile address of these inputs, so neither size check of
+//! [`lg1xx_hw::tile::detile_rgba8_pitch_with`] refuses the src. The differential
+//! harness covers the short-src rejection arm. This target explores the validity arm
+//! and the gate combinations widely.
 
 #![no_main]
 
@@ -22,13 +20,8 @@ use lg1xx_hw::pitch::{SrdPitchGates, image_srd_pitch};
 use lg1xx_hw::tile::{TileGates, TileUnify, detile_rgba8, detile_rgba8_pitch};
 use libfuzzer_sys::fuzz_target;
 
-/// The src buffer length the target allocates. Every tile address the copy loop
-/// reads stays inside it under any gate combination, so the target exercises the
-/// permutation and gate logic without the src running short. The read-bounds check
-/// only requires `P * bands` bytes counted from the height, but the macro_swap gate
-/// takes the band index from the width, so a wide geometry can pass the check while
-/// its band address runs past a src sized to `P * bands`. SRC_LEN covers the
-/// largest address any gate reaches. The derived align pitch of 256 drives it.
+/// The src buffer length the target allocates. It covers the largest tile address
+/// under any gate combination. The derived align pitch of 256 drives it.
 const SRC_LEN: usize = 1 << 17;
 
 /// One fuzz input: the geometry, the explicit pitch and the eight environment
@@ -95,8 +88,8 @@ fuzz_target!(|data: &[u8]| {
 
     // The return value must match the C contract: false for a zero width or
     // height, a width that is not a multiple of four or a zero pitch, and false
-    // when the src cannot hold `P * bands` bytes. With the generous src the bounds
-    // arm does not fire, so this pins the validity arm.
+    // when the src cannot hold `P * bands` bytes. With the generous src neither that
+    // arm nor the largest address check fires, so this pins the validity arm.
     let p = pitch_el.wrapping_mul(16);
     let bands = (h.wrapping_add(3)) >> 2;
     let need = u64::from(p) * u64::from(bands);

@@ -325,6 +325,7 @@ pub(super) fn for_target(
 
 #[cfg(test)]
 mod tests {
+    use super::super::STATE_MAP_SHIM;
     use super::*;
     use serde_json::json;
 
@@ -387,6 +388,10 @@ mod tests {
             (
                 format!("{DRV_DIR}/{READBACK_SHIM}.c"),
                 driver_shim_object(READBACK_SHIM),
+            ),
+            (
+                format!("{DRV_DIR}/{STATE_MAP_SHIM}.c"),
+                driver_shim_object(STATE_MAP_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{STATE_SHIM}.c"),

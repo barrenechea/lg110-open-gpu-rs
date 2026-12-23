@@ -9,7 +9,7 @@
 use std::ptr;
 
 use lg1xx_hw::apply::{self, CbSurfaceGates};
-use lg1xx_hw::slots::{DRAW_PKG_DWORDS, IB_DWORDS, IB_DWORDS_DUAL, STATE_SLOTS};
+use lg1xx_hw::slots::{IB_DWORDS_DUAL, STATE_SLOTS};
 use lg1xx_hw::types::{Draw1Params, Draw2TexParams, DrawState, PipeFbZbuf};
 
 /// The C ABI form of the C `struct lg1xx_draw1_params` (`lg1xx_state.h:371`), with
@@ -102,7 +102,7 @@ impl Draw1GatesC {
 /// # Safety
 ///
 /// Supply NULL or an aligned `slots` valid for writes of 128 dwords.
-unsafe fn fill_state(slots: *mut u32, build: impl FnOnce(&mut DrawState)) {
+pub(crate) unsafe fn fill_state(slots: *mut u32, build: impl FnOnce(&mut DrawState)) {
     if slots.is_null() {
         return;
     }
@@ -119,7 +119,7 @@ unsafe fn fill_state(slots: *mut u32, build: impl FnOnce(&mut DrawState)) {
 ///
 /// Supply NULL or an aligned `slots` valid for reads and writes of 128 initialized
 /// dwords that nothing else accesses during the call.
-unsafe fn edit_state(slots: *mut u32, edit: impl FnOnce(&mut DrawState)) {
+pub(crate) unsafe fn edit_state(slots: *mut u32, edit: impl FnOnce(&mut DrawState)) {
     // SAFETY: slots is NULL or holds the 128 initialized dwords of a DrawState, which
     // is repr(C) over them, and nothing else accesses them.
     if let Some(state) = unsafe { slots.cast::<DrawState>().as_mut() } {
@@ -136,19 +136,19 @@ unsafe fn edit_state(slots: *mut u32, edit: impl FnOnce(&mut DrawState)) {
 unsafe fn emit_dwords<const N: usize>(
     out: *mut u32,
     max_dw: u32,
-    build: impl FnOnce(&mut [u32; N]) -> usize,
+    build: impl FnOnce(&mut [u32; N]),
 ) -> u32 {
     // INFALLIBLE: usize has 64 bits on every target of this crate.
     if out.is_null() || usize::try_from(max_dw).unwrap_or(0) < N {
         return 0;
     }
     let mut dwords = [0; N];
-    let count = build(&mut dwords);
+    build(&mut dwords);
     // SAFETY: out is non-NULL, aligned and valid for writes of max_dw dwords, which is
     // at least N, and the local does not overlap it.
     unsafe { ptr::copy_nonoverlapping(dwords.as_ptr(), out, N) };
-    // INFALLIBLE: count is at most IB_DWORDS_DUAL.
-    u32::try_from(count).unwrap_or(0)
+    // INFALLIBLE: N is at most IB_DWORDS_DUAL.
+    u32::try_from(N).unwrap_or(0)
 }
 
 /// Fill a state with the captured defaults.
@@ -285,9 +285,8 @@ pub unsafe extern "C" fn lg1xx_rs_draw_state_emit(
     let Some(state) = (unsafe { slots.cast::<DrawState>().as_ref() }) else {
         return 0;
     };
-    let build = |dwords: &mut [u32; DRAW_PKG_DWORDS]| apply::emit(state, dwords, DRAW_PKG_DWORDS);
     // SAFETY: the caller gives an out that fits this contract.
-    unsafe { emit_dwords(out, max_dw, build) }
+    unsafe { emit_dwords(out, max_dw, |dwords| apply::emit(state, dwords)) }
 }
 
 /// Write the 144-dword command buffer of one draw and return its length.
@@ -308,9 +307,8 @@ pub unsafe extern "C" fn lg1xx_rs_draw_state_emit_ib(
     let Some(state) = (unsafe { slots.cast::<DrawState>().as_ref() }) else {
         return 0;
     };
-    let build = |dwords: &mut [u32; IB_DWORDS]| apply::emit_ib(state, dwords, IB_DWORDS);
     // SAFETY: the caller gives an out that fits this contract.
-    unsafe { emit_dwords(out, max_dw, build) }
+    unsafe { emit_dwords(out, max_dw, |dwords| apply::emit_ib(state, dwords)) }
 }
 
 /// Fill a state with the clear draw.
@@ -378,10 +376,9 @@ pub unsafe extern "C" fn lg1xx_rs_draw_state_emit_ib_dual(
             event2_va,
             cb_va,
             dwords,
-            IB_DWORDS_DUAL,
             gates.to_hw(),
             gates.clear_dbctrl,
-        )
+        );
     };
     // SAFETY: the caller gives an out that fits this contract.
     unsafe { emit_dwords(out, max_dw, build) }
@@ -419,10 +416,9 @@ pub unsafe extern "C" fn lg1xx_rs_draw_state_emit_ib_dual_tex(
             draw2,
             &draw1.to_hw(),
             dwords,
-            IB_DWORDS_DUAL,
             gates.to_hw(),
             gates.clear_dbctrl,
-        )
+        );
     };
     // SAFETY: the caller gives an out that fits this contract.
     unsafe { emit_dwords(out, max_dw, build) }
@@ -497,8 +493,9 @@ pub unsafe extern "C" fn lg1xx_rs_draw_state_build_draw2_tex(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{assert_layout_probe, c_type_of, field_probe_lines};
-    use std::mem::{MaybeUninit, align_of, offset_of, size_of};
+    use crate::tests::{assert_layout_probe, layout_probe};
+    use lg1xx_hw::slots::{DRAW_PKG_DWORDS, IB_DWORDS};
+    use std::mem::MaybeUninit;
 
     const PARAMS: Draw1ParamsC = Draw1ParamsC {
         clear_r: 0.25,
@@ -594,20 +591,20 @@ mod tests {
         let slots = state.slots.as_ptr();
 
         let mut want = [0; DRAW_PKG_DWORDS];
-        apply::emit(&state, &mut want, DRAW_PKG_DWORDS);
+        apply::emit(&state, &mut want);
         // SAFETY: slots is a state, and emitted passes max_dw writable dwords.
         let got = emitted(|out, max_dw| unsafe { lg1xx_rs_draw_state_emit(slots, out, max_dw) });
         assert_eq!(got, want);
 
         let mut want = [0; IB_DWORDS];
-        apply::emit_ib(&state, &mut want, IB_DWORDS);
+        apply::emit_ib(&state, &mut want);
         // SAFETY: slots is a state, and emitted passes max_dw writable dwords.
         let got = emitted(|out, max_dw| unsafe { lg1xx_rs_draw_state_emit_ib(slots, out, max_dw) });
         assert_eq!(got, want);
 
         let mut want = [0; IB_DWORDS_DUAL];
         let hw = GATES.to_hw();
-        apply::emit_ib_dual(&state, 1, 2, 3, 4, &mut want, IB_DWORDS_DUAL, hw, true);
+        apply::emit_ib_dual(&state, 1, 2, 3, 4, &mut want, hw, true);
         // SAFETY: slots is a state, the gates are initialized, and emitted passes max_dw
         // writable dwords.
         let got = emitted(|out, max_dw| unsafe {
@@ -616,7 +613,7 @@ mod tests {
         assert_eq!(got, want);
 
         let params = PARAMS.to_hw();
-        apply::emit_ib_dual_tex(&state, &params, &mut want, IB_DWORDS_DUAL, hw, true);
+        apply::emit_ib_dual_tex(&state, &params, &mut want, hw, true);
         // SAFETY: slots is a state, both structs are initialized, and emitted passes max_dw
         // writable dwords.
         let got = emitted(|out, max_dw| unsafe {
@@ -711,38 +708,18 @@ mod tests {
         assert_eq!(state.slots[126..], [1, 2]);
     }
 
-    fn probe_header(name: &str, size: usize, align: usize) -> Vec<String> {
-        vec![
-            String::from("#include \"lg1xx_rs.h\""),
-            String::from("#include <stddef.h>"),
-            format!("_Static_assert(sizeof({name}) == {size}, \"sizeof\");"),
-            format!("_Static_assert(_Alignof({name}) == {align}, \"alignof\");"),
-        ]
-    }
-
     /// Negative control: swapping two header fields fails the `offsetof` asserts.
     #[test]
     #[cfg_attr(miri, ignore = "compiles a C layout probe")]
     fn the_draw1_structs_match_the_header() {
-        macro_rules! probe {
-            ($name:literal, $rust:ty, $value:ident, $($field:ident)*) => {{
-                let mut lines = probe_header($name, size_of::<$rust>(), align_of::<$rust>());
-                $(lines.extend(field_probe_lines(
-                    $name,
-                    stringify!($field),
-                    offset_of!($rust, $field),
-                    c_type_of(&$value.$field),
-                ));)*
-                lines.push(String::new());
-                lines.join("\n")
-            }};
-        }
-        let params = probe!("struct lg1xx_rs_draw1_params", Draw1ParamsC, PARAMS,
+        let params = layout_probe!("lg1xx_rs.h", "struct lg1xx_rs_draw1_params", Draw1ParamsC,
+            PARAMS,
             clear_r clear_g clear_b clear_a cb_va vs_va fs_va arena_va cb_width cb_height
             cb_pitch is_offscreen zbuf_va zbuf_srd_format scissor_min_x scissor_max_x
             scissor_min_y scissor_max_y scissor_enable cb_srd_format);
         assert_layout_probe("lg1xx_capi_draw1_params", &params);
-        let gates = probe!("struct lg1xx_rs_draw1_gates", Draw1GatesC, GATES,
+        let gates = layout_probe!("lg1xx_rs.h", "struct lg1xx_rs_draw1_gates", Draw1GatesC,
+            GATES,
             rb_swap_fix clear_dbctrl pad_256 pack_wh_legacy cb_geom_hw49 pitch_unify
             pitch_min64);
         assert_layout_probe("lg1xx_capi_draw1_gates", &gates);

@@ -124,6 +124,9 @@
  * Unit 40 adds the draw packet builders of lg1xx_state.c. The caller reads the
  * options.
  *
+ * Unit 41a adds the state map of lg1xx_state_map.c. The caller reads the options,
+ * prints and copies the constants.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -888,6 +891,190 @@ uint32_t lg1xx_rs_draw_state_emit_ib_dual_tex(const uint32_t *draw2,
                                               const struct lg1xx_rs_draw1_params *draw1,
                                               uint32_t *out, uint32_t max_dw,
                                               const struct lg1xx_rs_draw1_gates *gates);
+
+/* The structs of lg1xx_state_map.h that the state map entries read or write as they
+ * are. */
+struct lg1xx_map_input;
+struct lg1xx_pipe_blend;
+struct lg1xx_pipe_clear;
+struct lg1xx_pipe_const;
+struct lg1xx_pipe_depth_stencil;
+struct lg1xx_pipe_fb_cbuf;
+struct lg1xx_pipe_fb_zbuf;
+struct lg1xx_pipe_rasterizer;
+struct lg1xx_pipe_vbo;
+struct lg1xx_pipe_viewport;
+
+/* LG1XX_SRD_PITCH_POW2, LG1XX_PITCH_UNIFY, LG1XX_PITCH_MIN64, LG1XX_SRD_PITCH_ALIGN
+ * and LG1XX_PAD_256. */
+struct lg1xx_rs_pitch_gates {
+   bool srd_pitch_pow2;
+   bool pitch_unify;
+   bool pitch_min64;
+   bool srd_pitch_align;
+   bool pad_256;
+};
+
+/* LG1XX_TILE_XY_SWAP, LG1XX_TILE_MACRO_SWAP and LG1XX_TILE_PERM_UNIFY. unify is 2
+ * for "readback", 3 for "off" and 1 for the rest. */
+struct lg1xx_rs_tile_gates {
+   bool xy_swap;
+   bool macro_swap;
+   uint32_t unify;
+};
+
+/* The options of lg1xx_state_map_cb_surface and the result of lg1xx_rb_swap_fix. */
+struct lg1xx_rs_cb_gates {
+   bool pitch_unify;
+   bool pitch_min64;
+   bool size_derive;
+   bool s23_const;
+   bool slot_parity;
+   bool stride_truth;
+   bool pack_wh_legacy;
+   bool cb_geom_hw49;
+   bool pad_256;
+   bool cb_geom_derive;
+   bool viewport_derive;
+   uint32_t rb_swap_fix;
+};
+
+/* The other options of lg1xx_state_map_apply. A test value counts only when its
+ * has_ field is set. cb_display_linear is 0 for no value, 2 for a value that starts
+ * with '2' and 1 for the rest. */
+struct lg1xx_rs_apply_gates {
+   bool slot86_reset;
+   bool test_slot68_bit11;
+   bool spi_input_map;
+   bool fs_head_legacy;
+   bool fs_head_raise_only;
+   bool fs_head_from_carriers;
+   bool slot96_from_attrs;
+   bool slot32_legacy;
+   bool cb_offscreen_surf;
+   bool present_linear_cb;
+   bool slot21_22_legacy;
+   bool test_ia_s45_arena;
+   bool rt_num_bits;
+   bool clear_ia_bit22;
+   bool rt_blend_slots;
+   bool rt_cb_srd_slots;
+   bool attr_table_on;
+   bool attr_table_retired;
+   bool has_test_s10;
+   bool has_test_slot96_val;
+   uint32_t test_s10;
+   uint32_t test_slot96_val;
+   uint32_t cb_display_linear;
+};
+
+/* The state map of lg1xx_state_map.c. The caller reads the options. A NULL output,
+ * input or gate pointer writes nothing and returns 0 or false, unless the entry says
+ * otherwise. slots is the 128 dwords of a struct lg1xx_draw_state. All entries but apply
+ * and apply_clear need them initialized. */
+
+/* base_mask is LG1XX_SRD_BASE_MASK. */
+void lg1xx_rs_map_vbo_srd(const struct lg1xx_pipe_vbo *vbo, bool base_mask,
+                          uint32_t out[4]);
+void lg1xx_rs_map_cb_srd(const struct lg1xx_pipe_fb_cbuf *cb, uint32_t rb_swap_fix,
+                         uint32_t out[2]);
+void lg1xx_rs_map_zbuf_srd(const struct lg1xx_pipe_fb_zbuf *zb, uint32_t out[2]);
+void lg1xx_rs_map_texbuf_srd(uint64_t base_va, uint32_t stride, uint32_t num_records,
+                             uint32_t srd_format, bool base_mask, uint32_t out[4]);
+void lg1xx_rs_map_sampler_srd(uint32_t wrap_s, uint32_t wrap_t, uint32_t wrap_r,
+                              uint32_t filter, uint32_t mip_filter_bits,
+                              uint32_t out[4]);
+void lg1xx_rs_map_image_srd_ex(uint64_t base_va, uint32_t width, uint32_t height,
+                               uint32_t pitch_el, uint32_t data_format,
+                               uint32_t num_format, uint32_t last_level,
+                               uint32_t dst_sel, uint32_t tiled,
+                               const struct lg1xx_rs_pitch_gates *pitch,
+                               uint32_t out[8]);
+void lg1xx_rs_map_image_srd_pow2pad(uint32_t srd[8], uint32_t pad);
+
+/* base_level is LG1XX_SRD_BASE_LEVEL. */
+void lg1xx_rs_map_image_srd_level(uint32_t srd[8], uint32_t first_level,
+                                  uint32_t last_level_abs, bool base_level);
+
+uint32_t lg1xx_rs_map_wrap_closed(uint32_t pipe_wrap);
+uint32_t lg1xx_rs_map_border_closed(float r, float g, float b, float a);
+uint32_t lg1xx_rs_map_dst_sel_closed(uint32_t sel_x, uint32_t sel_y, uint32_t sel_z,
+                                     uint32_t sel_w);
+void lg1xx_rs_map_image_srd_closed(uint64_t base_va, uint32_t width, uint32_t height,
+                                   uint32_t pitch_el, uint32_t dfmt, uint32_t nfmt,
+                                   uint32_t closed_res11, uint32_t closed_res12,
+                                   uint32_t closed_res0xbc, uint32_t base_level_in,
+                                   uint32_t last_level_in, uint32_t sel_x,
+                                   uint32_t sel_y, uint32_t sel_z, uint32_t sel_w,
+                                   uint32_t mtype, uint32_t out[8]);
+void lg1xx_rs_map_sampler_srd_closed(uint32_t wrap_s, uint32_t wrap_t, uint32_t wrap_r,
+                                     uint32_t min_linear, uint32_t mag_linear,
+                                     uint32_t mip_nonzero, uint32_t max_anisotropy,
+                                     uint32_t depth_compare, float min_lod,
+                                     float max_lod, float lod_bias, float border_r,
+                                     float border_g, float border_b, float border_a,
+                                     uint32_t out[4]);
+
+uint32_t lg1xx_rs_map_image_srd_pitch(uint32_t width,
+                                      const struct lg1xx_rs_pitch_gates *pitch);
+
+/* pitch_min64 is LG1XX_PITCH_MIN64. */
+uint32_t lg1xx_rs_map_pitch_uni_el(uint32_t width, uint32_t stride_bytes,
+                                   bool pitch_min64);
+uint32_t lg1xx_rs_map_tile_perm(uint32_t x, uint32_t y,
+                                const struct lg1xx_rs_tile_gates *tile);
+uint32_t lg1xx_rs_map_tile_perm_linear(uint32_t x, uint32_t y,
+                                       const struct lg1xx_rs_tile_gates *tile);
+uint64_t lg1xx_rs_map_tile_addr(uint32_t x, uint32_t y, uint32_t band_pitch,
+                                bool linear_order,
+                                const struct lg1xx_rs_tile_gates *tile);
+
+/* Returns false and leaves dst alone when a pixel would come from past src_bytes. The
+ * C reads there. src may be a live GPU mapping. dst holds w * h * 4 bytes, may be
+ * uninitialized and does not overlap src. */
+bool lg1xx_rs_map_detile_rgba8_pitch(const void *src, uint64_t src_bytes, uint32_t w,
+                                     uint32_t h, uint32_t pitch_el, void *dst,
+                                     const struct lg1xx_rs_tile_gates *tile);
+
+void lg1xx_rs_map_viewport_floats(const struct lg1xx_pipe_viewport *vp,
+                                  uint32_t out[4]);
+
+/* A slot above 126 writes nothing. */
+void lg1xx_rs_map_set_user_data(uint32_t *slots, uint32_t shader, uint32_t i,
+                                uint64_t va);
+
+/* Fills out and returns the number of bytes to copy, buffer_size up to 4096. */
+uint32_t lg1xx_rs_map_const_record(struct lg1xx_pipe_const *out, uint64_t dst_va,
+                                   uint32_t buffer_size, uint32_t shader);
+
+/* Writes all of slots, which may be uninitialized. Every pointer of in but vbo, scissor
+ * and clear, which are not read, is NULL or valid. rt_cbufs holds at least
+ * min(rt_num, 8) elements and fs_inputs at least min(num_fs_inputs, 32). */
+void lg1xx_rs_map_apply(uint32_t *slots, const struct lg1xx_map_input *in,
+                        const struct lg1xx_rs_cb_gates *cb,
+                        const struct lg1xx_rs_apply_gates *ap);
+
+/* Writes all of slots, which may be uninitialized. The cbuf and clear of in are each
+ * NULL or valid. The other pointers are not read. clear_ia_bit22 is
+ * LG1XX_TEST_CLEAR_IA_BIT22. */
+void lg1xx_rs_map_apply_clear(uint32_t *slots, const struct lg1xx_map_input *in,
+                              const struct lg1xx_rs_cb_gates *cb, bool clear_ia_bit22);
+
+/* A NULL dsa still writes the slots of zbuf. */
+void lg1xx_rs_map_apply_dsa(uint32_t *slots, const struct lg1xx_pipe_depth_stencil *dsa,
+                            const struct lg1xx_pipe_fb_zbuf *zbuf);
+void lg1xx_rs_map_apply_rast(uint32_t *slots, const struct lg1xx_pipe_rasterizer *rast);
+void lg1xx_rs_map_apply_blend(uint32_t *slots, const struct lg1xx_pipe_blend *blend);
+void lg1xx_rs_map_set_clear_color(uint32_t *slots, const struct lg1xx_pipe_clear *clear);
+
+/* A NULL blend is an identity. */
+bool lg1xx_rs_map_blend_is_identity(const struct lg1xx_pipe_blend *blend);
+
+/* legacy is LG1XX_PACK_WH_LEGACY and hw49 is LG1XX_CB_GEOM_HW49. */
+uint32_t lg1xx_rs_map_pack_wh(uint32_t width, uint32_t height, bool legacy, bool hw49);
+void lg1xx_rs_map_cb_surface(uint32_t *slots, const struct lg1xx_pipe_fb_cbuf *cbuf,
+                             const struct lg1xx_rs_cb_gates *cb);
+uint32_t lg1xx_rs_map_draw_segment_count(uint32_t num_draws, bool enabled);
 
 #ifdef __cplusplus
 }

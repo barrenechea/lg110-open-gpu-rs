@@ -16,6 +16,7 @@ mod parity;
 mod readback_difftest;
 mod srd_difftest;
 mod state_difftest;
+mod state_map_difftest;
 mod surface_difftest;
 mod texture_difftest;
 mod tile_difftest;
@@ -144,6 +145,9 @@ fn main() -> ExitCode {
         Some("readback-difftest") => readback_difftest::run(&paths),
         Some("readback-source") => readback_difftest::print_source(),
         Some("state-difftest") => state_difftest::run(&paths),
+        Some("state-map-difftest") => {
+            state_map_difftest::run(&paths, env::args().nth(2).as_deref() == Some("host"))
+        }
         Some("winsys-difftest") => winsys_difftest::run(&paths),
         Some("parity-corpus") => parity::run(&paths),
         Some("corpus-capture") => parity::capture(&paths),
@@ -158,8 +162,9 @@ fn main() -> ExitCode {
             "usage: cargo xtask <ci | encoder-difftest | srd-difftest | tile-difftest | \
              detile-difftest | cb-surface-difftest | apply-difftest | texture-difftest | \
              surface-difftest | mipgen-difftest | clear-zs-difftest | arena-difftest | \
-             readback-difftest | state-difftest | winsys-difftest | parity-corpus | \
-             corpus-capture | uapi-layout | gen-isa [--check] | \
+             readback-difftest | state-difftest | state-map-difftest [host] | \
+             winsys-difftest | parity-corpus | corpus-capture | uapi-layout | \
+             gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts and readback-source are internal)"
                 .into(),

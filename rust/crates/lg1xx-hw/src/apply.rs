@@ -12,10 +12,8 @@
 //! follow the C `(uint32_t)` casts through infallible `try_from` helpers,
 //! because the workspace denies `as` casts.
 //!
-//! `cb_surface` and `state_map_apply` land here. The remaining fans land with
-//! 14e and 14f (`RUST_PORT.md` 6.3). The `LG1XX_TRACE` fprintf arm of `cb_surface`
-//! (C `lg1xx_state_map.c:2179`) is deferred: the crate has no stderr sink, so
-//! the trace line has nowhere to go until a sink lands.
+//! The `LG1XX_TRACE` print of `cb_surface` (C `lg1xx_state_map.c:2179`) stays in
+//! the C shim `state_map_shim_rs.c`.
 
 use crate::pitch::{next_pow2_16, pitch_uni_el};
 use crate::slots::{
@@ -354,20 +352,6 @@ pub fn set_vertex_count(s: &mut DrawState, n: u32) {
     s.slots[SLOT_VERTEX_COUNT] = n;
 }
 
-/// Write the CB surface base VA as a low and high dword pair at slot 20/21. C:
-/// `lg1xx_state.c:112` `lg1xx_draw_state_set_cb_base_va`. The C defines this
-/// setter with no call site in the current tree. The port keeps it for parity.
-pub fn set_cb_base_va(s: &mut DrawState, va: u64) {
-    set_va(s, SLOT_CB_BASE_LO, va);
-}
-
-/// Write the CB pitch and format word to slot 23. C: `lg1xx_state.c:118`
-/// `lg1xx_draw_state_set_viewport`. The C defines this setter with no call
-/// site in the current tree. The port keeps it for parity.
-pub fn set_viewport(s: &mut DrawState, v: u32) {
-    s.slots[SLOT_VIEWPORT] = v;
-}
-
 /// Convert a u32 to the usize the crate indexes and sizes with.
 fn u32_to_usize(x: u32) -> usize {
     // INFALLIBLE: every target this crate builds for has a 64-bit usize, so a
@@ -527,38 +511,29 @@ fn draw_header() -> u32 {
 }
 
 /// Emit the DRAW package, the header, the 0x0f mode word and the 128 slots,
-/// 130 dwords, into `out`. C: `lg1xx_state.c:199` `lg1xx_draw_state_emit`.
-/// Returns 130 when `max_dw` reaches the package length, else 0. The C trusts
-/// `out` to hold at least `max_dw` dwords. The port documents the same trust,
-/// and a violation panics on the slice index instead of writing out of bounds.
-pub fn emit(s: &DrawState, out: &mut [u32], max_dw: usize) -> usize {
-    if max_dw < DRAW_PKG_DWORDS {
-        return 0;
-    }
+/// 130 dwords, into `out`. C: `lg1xx_state.c:199` `lg1xx_draw_state_emit`. The C
+/// length check is in the C ABI entry.
+pub fn emit(s: &DrawState, out: &mut [u32; DRAW_PKG_DWORDS]) {
     out[0] = draw_header();
     out[1] = 0x0000_000f;
-    out[2..(STATE_SLOTS + 2)].copy_from_slice(&s.slots[..STATE_SLOTS]);
-    DRAW_PKG_DWORDS
+    out[2..].copy_from_slice(&s.slots);
 }
 
 /// Emit the full 144-dword gfx IB, the preamble, the DRAW package, the trailer
 /// and the NOP padding, into `out`. C: `lg1xx_state.c:216`
-/// `lg1xx_draw_state_emit_ib`. Returns 144 when `max_dw` reaches the IB length,
-/// else 0. The C trusts `out` to hold at least `max_dw` dwords. The port
-/// documents the same trust and a violation panics on the slice index.
-pub fn emit_ib(s: &DrawState, out: &mut [u32], max_dw: usize) -> usize {
-    if max_dw < IB_DWORDS {
-        return 0;
-    }
+/// `lg1xx_draw_state_emit_ib`. The C length check is in the C ABI entry.
+pub fn emit_ib(s: &DrawState, out: &mut [u32; IB_DWORDS]) {
+    let mut package = [0; DRAW_PKG_DWORDS];
+    emit(s, &mut package);
+
     out[0] = gspkt(GSPKT_EVENT, 1);
     out[1] = 0x0000_0003;
-    emit(s, &mut out[2..], DRAW_PKG_DWORDS);
+    out[2..(2 + DRAW_PKG_DWORDS)].copy_from_slice(&package);
     out[2 + DRAW_PKG_DWORDS] = gspkt(GSPKT_EVENT, 1);
     out[2 + DRAW_PKG_DWORDS + 1] = 0x0000_0003;
-    for slot in &mut out[(2 + DRAW_PKG_DWORDS + 2)..IB_DWORDS] {
+    for slot in &mut out[(2 + DRAW_PKG_DWORDS + 2)..] {
         *slot = gspkt(GSPKT_NOP, 0);
     }
-    IB_DWORDS
 }
 
 /// The C `lg1xx_draw1_defaults` static, the DRAW#1 clear colour 0.2, 0.4, 0.6
@@ -761,14 +736,12 @@ pub fn build_draw1(
 
 /// Emit the dual-DRAW IB, the DRAW#1 clear package followed by the DRAW#2
 /// geometry package, the second event preamble and the NOP padding, into `out`.
-/// C: `lg1xx_state.c:443` `lg1xx_draw_state_emit_ib_dual`. Returns 272 when
-/// `max_dw` reaches the dual IB length, else 0. The C trusts `out` to hold at
-/// least `max_dw` dwords. The port documents the same trust and a violation
-/// panics on the slice index. DRAW#1 is state-generated from the defaults plus
-/// the four VAs, not a verbatim blob.
+/// C: `lg1xx_state.c:443` `lg1xx_draw_state_emit_ib_dual`. The C length check is
+/// in the C ABI entry. DRAW#1 is state-generated from the defaults plus the four
+/// VAs, not a verbatim blob.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the C signature carries draw2 plus four VAs plus out and max_dw, and the two gates thread to build_draw1, so the argument list mirrors the C"
+    reason = "the C signature carries draw2 plus four VAs plus out, and the two gates thread to build_draw1, so the argument list mirrors the C"
 )]
 pub fn emit_ib_dual(
     draw2: &DrawState,
@@ -776,15 +749,10 @@ pub fn emit_ib_dual(
     event1_va: u64,
     event2_va: u64,
     cb_va: u64,
-    out: &mut [u32],
-    max_dw: usize,
+    out: &mut [u32; IB_DWORDS_DUAL],
     cb_gates: CbSurfaceGates,
     clear_dbctrl: bool,
-) -> usize {
-    if max_dw < IB_DWORDS_DUAL {
-        return 0;
-    }
-
+) {
     let mut p = draw1_defaults();
     p.cb_va = cb_va;
     p.vs_va = event1_va;
@@ -807,31 +775,22 @@ pub fn emit_ib_dual(
 
     out[262] = gspkt(GSPKT_EVENT, 1);
     out[263] = 0x0000_0003;
-    for slot in &mut out[264..IB_DWORDS_DUAL] {
+    for slot in &mut out[264..] {
         *slot = gspkt(GSPKT_NOP, 0);
     }
-
-    IB_DWORDS_DUAL
 }
 
 /// Emit the dual-DRAW textured IB, the DRAW#1 package built from the supplied
 /// params followed by the DRAW#2 geometry package, the second event preamble
 /// and the NOP padding, into `out`. C: `lg1xx_state.c:485`
-/// `lg1xx_draw_state_emit_ib_dual_tex`. Returns 272 when `max_dw` reaches the
-/// dual IB length, else 0. The C trusts `out` to hold at least `max_dw` dwords.
-/// The port documents the same trust and a violation panics on the slice index.
+/// `lg1xx_draw_state_emit_ib_dual_tex`. The C length check is in the C ABI entry.
 pub fn emit_ib_dual_tex(
     draw2: &DrawState,
     draw1: &Draw1Params,
-    out: &mut [u32],
-    max_dw: usize,
+    out: &mut [u32; IB_DWORDS_DUAL],
     cb_gates: CbSurfaceGates,
     clear_dbctrl: bool,
-) -> usize {
-    if max_dw < IB_DWORDS_DUAL {
-        return 0;
-    }
-
+) {
     let mut d1 = DrawState::default();
     build_draw1(&mut d1, draw1, cb_gates, clear_dbctrl);
 
@@ -851,11 +810,9 @@ pub fn emit_ib_dual_tex(
 
     out[264] = gspkt(GSPKT_EVENT, 1);
     out[265] = 0x0000_0003;
-    for slot in &mut out[266..IB_DWORDS_DUAL] {
+    for slot in &mut out[266..] {
         *slot = gspkt(GSPKT_NOP, 0);
     }
-
-    IB_DWORDS_DUAL
 }
 
 /// Build the DRAW#1 clear-state block from the four resolved VAs over the C
@@ -1060,16 +1017,20 @@ pub fn viewport_floats(vp: &PipeViewport) -> [u32; 4] {
 
 /// Write a constant-buffer VA to the user-data SGPR slot. C:
 /// `lg1xx_state_map.c:779` `lg1xx_state_map_set_user_data`. Shader 0 is the VS
-/// at slot 76+i and shader 1 the FS at slot 100+i. The C `start_slot` is the
-/// user-data SGPR index in 0..15 (C `lg1xx_state_map.h:387`), which keeps both
-/// shader bases inside the 128-slot block.
+/// at slot 76+i and shader 1 the FS at slot 100+i. The addition wraps like the C
+/// `unsigned`. A slot pair that does not fit in the 128 slots is skipped, where
+/// the C writes past the state.
 pub fn set_user_data(s: &mut DrawState, shader: u32, i: u32, va: u64) {
-    let lo = if shader == 0 {
+    let base = if shader == 0 {
         SLOT_DESC_BASE_LO
     } else {
         SLOT_DESC_D_LO
     };
-    set_va(s, lo + slot_idx(i), va);
+    // INFALLIBLE: both bases are below 128.
+    let lo = slot_idx(u32::try_from(base).unwrap_or(u32::MAX).wrapping_add(i));
+    if lo < STATE_SLOTS - 1 {
+        set_va(s, lo, va);
+    }
 }
 
 /// Write the clear colour to the FS user-data slots 100..103. C:
@@ -1115,14 +1076,26 @@ pub fn fill_const(
     fill_const_stage(out, dst, dst_va, src, 0)
 }
 
+/// Build the [`PipeConst`] descriptor of a constant buffer copy, with the size
+/// clamped to 4096 bytes. C: `lg1xx_state_map.c:813` to `:822`.
+#[must_use]
+pub fn const_record(dst_va: u64, buffer_size: u32, shader: u32) -> PipeConst {
+    PipeConst {
+        base_va: dst_va,
+        size: buffer_size.min(4096),
+        shader,
+        start_slot: 4,
+    }
+}
+
 /// Copy a VS or FS constant buffer into the arena const region and build the
 /// [`PipeConst`] descriptor. C: `lg1xx_state_map.c:795`
 /// `lg1xx_state_map_fill_const_stage`. The C zeroes `out`, picks the `buffer`
-/// source and falls back to `user_buffer`, clamps the copy to 4096 bytes and
-/// writes `base_va`, `size`, `shader` and `start_slot = 4`. The C `!dst || !src`
-/// arm is carried by the reference types, a reference is never null. The caller
-/// supplies a `dst` at least `n` bytes and a source slice at least
-/// `buffer_offset + n` bytes, the C trusts the caller for both.
+/// source and falls back to `user_buffer`, and copies the `n` bytes that
+/// [`const_record`] counts. The C `!dst || !src` arm is carried by the reference
+/// types, a reference is never null. The caller supplies a `dst` at least `n`
+/// bytes and a source slice at least `buffer_offset + n` bytes, the C trusts the
+/// caller for both.
 ///
 /// # Errors
 ///
@@ -1143,14 +1116,11 @@ pub fn fill_const_stage(
             None => return Err(FillConstError::NoSource),
         },
     };
-    let n = src.buffer_size.min(4096);
+    let record = const_record(dst_va, src.buffer_size, shader);
     let offset = u32_to_usize(src.buffer_offset);
-    let n_usize = u32_to_usize(n);
-    dst[..n_usize].copy_from_slice(&p[offset..offset + n_usize]);
-    out.base_va = dst_va;
-    out.size = n;
-    out.shader = shader;
-    out.start_slot = 4;
+    let n = u32_to_usize(record.size);
+    dst[..n].copy_from_slice(&p[offset..offset + n]);
+    *out = record;
     Ok(())
 }
 
@@ -1227,10 +1197,8 @@ fn colormask_bits(colormask: u32) -> u32 {
 
 /// The blend is a logical identity when the hardware result equals a direct src
 /// write: rgb and alpha both (ADD, ONE, ZERO) and the logicop is off. C:
-/// `lg1xx_state_map.c:1549` `lg1xx_blend_is_identity`. The C NULL pointer arm
-/// returns true. The only caller `apply_blend` holds a `&PipeBlend`, gated by
-/// the C `apply` caller's `if (in->blend)` check, so a reference is always
-/// present here.
+/// `lg1xx_state_map.c:1549` `lg1xx_blend_is_identity`. The C NULL pointer arm,
+/// which returns true, is in the C ABI entry.
 #[must_use]
 pub fn blend_is_identity(blend: &PipeBlend) -> bool {
     if blend.logicop_enable != 0 {
@@ -1327,8 +1295,8 @@ fn slot40_group_fields(
 /// `lg1xx_state_map_apply_dsa`. The two gates are independent: slot 34 is
 /// written only when `depth_enabled`, and the Z SRD only when `zbuf` is present
 /// with a non-zero `base_va`, regardless of `depth_enabled`. `zbuf` mirrors the
-/// C NULL pointer as `None`. The caller gates `dsa` on `None`, so the reference
-/// is always present.
+/// C NULL pointer as `None`. A C NULL `dsa` equals the default one, whose depth
+/// test is off.
 pub fn apply_dsa(s: &mut DrawState, dsa: &PipeDepthStencil, zbuf: Option<&PipeFbZbuf>) {
     if dsa.depth_enabled != 0 {
         // LG1XX_DB_CTRL_ZFUNC, `lg1xx_state.h:246`, the 3-bit depth func field.
@@ -2550,26 +2518,6 @@ mod tests {
         assert_eq!(s.slots[SLOT_DESC_B_LO + 1], 0x0000_0000);
     }
 
-    /// `set_cb_base_va` writes the CB base VA as a lo/hi pair at slot 20/21, the
-    /// same split `set_va` performs. C anchor: `0x0000_0001_020d_0000` splits to
-    /// slot 20 0x020d0000 and slot 21 0x00000001.
-    #[test]
-    fn set_cb_base_va_writes_slot_twenty_twenty_one() {
-        let mut s = DrawState::default();
-        set_cb_base_va(&mut s, 0x0001_020d_0000);
-        assert_eq!(s.slots[SLOT_CB_BASE_LO], 0x020d_0000);
-        assert_eq!(s.slots[SLOT_CB_BASE_HI], 0x0000_0001);
-    }
-
-    /// `set_viewport` writes the pitch and format word to slot 23. C anchor: the
-    /// captured 0x0400ffff.
-    #[test]
-    fn set_viewport_writes_slot_twenty_three() {
-        let mut s = DrawState::default();
-        set_viewport(&mut s, 0x0400_ffff);
-        assert_eq!(s.slots[SLOT_VIEWPORT], 0x0400_ffff);
-    }
-
     /// `set_desc_table` writes the seven descriptor VAs with the always-X11 B, C
     /// and F offsets 0x2c00/0x2b00/0x3400. C anchor: arena 0x10000000 gives
     /// slot 82 0x10002c00, slot 84 0x10002b00 and slot 106 0x10003400.
@@ -2596,9 +2544,8 @@ mod tests {
     }
 
     /// `emit` writes the DRAW package, the 0x89 header with the 129-dword
-    /// payload, the 0x0f mode word and the 128 slots, and returns 130. C anchor:
-    /// `ib_000001.bin` dw[2] 0x00810089 and dw[3] 0x0000000f. A `max_dw` below
-    /// the package length returns 0 and writes nothing.
+    /// payload, the 0x0f mode word and the 128 slots. C anchor: `ib_000001.bin`
+    /// dw[2] 0x00810089 and dw[3] 0x0000000f.
     #[test]
     fn emit_writes_the_draw_package() {
         let mut s = DrawState::default();
@@ -2606,31 +2553,24 @@ mod tests {
         s.slots[2] = 6;
         s.slots[127] = 0x1234_5678;
         let mut out = [0u32; DRAW_PKG_DWORDS];
-        let n = emit(&s, &mut out, DRAW_PKG_DWORDS);
-        assert_eq!(n, DRAW_PKG_DWORDS);
+        emit(&s, &mut out);
         assert_eq!(out[0], 0x0081_0089);
         assert_eq!(out[1], 0x0000_000f);
         assert_eq!(out[2], 0x4101_0400);
         assert_eq!(out[4], 6);
         assert_eq!(out[129], 0x1234_5678);
-        let mut untouched = [0xdead_beef; DRAW_PKG_DWORDS];
-        let n0 = emit(&s, &mut untouched, DRAW_PKG_DWORDS - 1);
-        assert_eq!(n0, 0);
-        assert_eq!(untouched[0], 0xdead_beef);
     }
 
     /// `emit_ib` writes the 144-dword gfx IB, the 0x88 preamble, the DRAW package
     /// at dw[2..132], the 0x88 trailer at dw[132..134] and the NOP padding to
-    /// dw[144], and returns 144. C anchor: `ib_000001.bin` dw[0] 0x00010088,
-    /// dw[132] 0x00010088 and dw[134..143] 0x00000080. A `max_dw` below the IB
-    /// length returns 0.
+    /// dw[144]. C anchor: `ib_000001.bin` dw[0] 0x00010088, dw[132] 0x00010088 and
+    /// dw[134..143] 0x00000080.
     #[test]
     fn emit_ib_writes_the_full_graphics_ib() {
         let mut s = DrawState::default();
         s.slots[0] = 0x4101_0400;
         let mut out = [0u32; IB_DWORDS];
-        let n = emit_ib(&s, &mut out, IB_DWORDS);
-        assert_eq!(n, IB_DWORDS);
+        emit_ib(&s, &mut out);
         assert_eq!(out[0], 0x0001_0088);
         assert_eq!(out[1], 0x0000_0003);
         assert_eq!(out[2], 0x0081_0089);
@@ -2640,10 +2580,6 @@ mod tests {
         assert_eq!(out[133], 0x0000_0003);
         assert_eq!(out[134], 0x0000_0080);
         assert_eq!(out[143], 0x0000_0080);
-        let mut short = [0xdead_beef; IB_DWORDS];
-        let n0 = emit_ib(&s, &mut short, IB_DWORDS - 1);
-        assert_eq!(n0, 0);
-        assert_eq!(short[0], 0xdead_beef);
     }
 
     /// `attr_table` writes `attr[i] = i` as bytes at 0x28+i and 0x38+(i-8). C
@@ -2803,6 +2739,21 @@ mod tests {
         set_user_data(&mut s, 1, 2, 0xaa);
         assert_eq!(s.slots[SLOT_DESC_D_LO + 2], 0xaa);
         assert_eq!(s.slots[SLOT_DESC_D_LO + 3], 0);
+    }
+
+    /// `set_user_data` skips a slot pair past the state and wraps the index like the
+    /// C `unsigned`. Negative control: a guard at 128 panics for VS i 51.
+    #[test]
+    fn set_user_data_skips_a_slot_pair_past_the_state() {
+        let mut s = DrawState::default();
+        for (shader, i) in [(0, 51), (0, 60), (1, 27)] {
+            set_user_data(&mut s, shader, i, u64::MAX);
+        }
+        assert_eq!(s, DrawState::default());
+        set_user_data(&mut s, 0, 50, 0x2_0000_0001);
+        assert_eq!(s.slots[126..], [1, 2]);
+        set_user_data(&mut s, 0, u32::MAX, 0x4_0000_0003);
+        assert_eq!(s.slots[75..77], [3, 4]);
     }
 
     /// `set_clear_color` writes the clear colour floats to slots 100..103 in
@@ -5283,18 +5234,16 @@ mod tests {
         let mut draw2 = DrawState::default();
         draw2.slots[0] = 0x1234_5678;
         let mut out = [0u32; IB_DWORDS_DUAL];
-        let n = emit_ib_dual(
+        emit_ib_dual(
             &draw2,
             0x1000_0000,
             0x2000_0000,
             0x3000_0000,
             0x4000_0000,
             &mut out,
-            IB_DWORDS_DUAL,
             CbSurfaceGates::default(),
             false,
         );
-        assert_eq!(n, IB_DWORDS_DUAL);
         assert_eq!(out[0], gspkt(GSPKT_EVENT, 1));
         assert_eq!(out[1], 0x0000_0003);
         assert_eq!(out[2], draw_header());
@@ -5312,30 +5261,6 @@ mod tests {
         assert_eq!(out[271], gspkt(GSPKT_NOP, 0));
     }
 
-    /// `emit_ib_dual` returns 0 and leaves the buffer untouched when `max_dw`
-    /// is below the dual length. C: `lg1xx_state.c:452`.
-    #[test]
-    fn emit_ib_dual_short_buffer_returns_zero() {
-        let draw2 = DrawState::default();
-        // A non-zero sentinel so "untouched" is directly verified, not just
-        // consistent with a written zero.
-        let mut out = [0xdead_beef; IB_DWORDS_DUAL];
-        let n = emit_ib_dual(
-            &draw2,
-            0,
-            0,
-            0,
-            0,
-            &mut out,
-            IB_DWORDS_DUAL - 1,
-            CbSurfaceGates::default(),
-            false,
-        );
-        assert_eq!(n, 0);
-        assert_eq!(out[0], 0xdead_beef);
-        assert_eq!(out[264], 0xdead_beef);
-    }
-
     /// `emit_ib_dual_tex` writes the textured dual layout with the second
     /// event preamble at 132/133 and the DRAW#2 header at 134. C:
     /// `lg1xx_state.c:485`.
@@ -5345,15 +5270,7 @@ mod tests {
         draw2.slots[0] = 0x1234_5678;
         let p = draw1_defaults();
         let mut out = [0u32; IB_DWORDS_DUAL];
-        let n = emit_ib_dual_tex(
-            &draw2,
-            &p,
-            &mut out,
-            IB_DWORDS_DUAL,
-            CbSurfaceGates::default(),
-            false,
-        );
-        assert_eq!(n, IB_DWORDS_DUAL);
+        emit_ib_dual_tex(&draw2, &p, &mut out, CbSurfaceGates::default(), false);
         assert_eq!(out[0], gspkt(GSPKT_EVENT, 1));
         assert_eq!(out[2], draw_header());
         assert_eq!(out[4], DRAW1_INITIATOR);
@@ -5369,26 +5286,6 @@ mod tests {
         assert_eq!(out[265], 0x0000_0003);
         assert_eq!(out[266], gspkt(GSPKT_NOP, 0));
         assert_eq!(out[271], gspkt(GSPKT_NOP, 0));
-    }
-
-    /// `emit_ib_dual_tex` returns 0 when `max_dw` is below the dual length. C:
-    /// `lg1xx_state.c:492`.
-    #[test]
-    fn emit_ib_dual_tex_short_buffer_returns_zero() {
-        let draw2 = DrawState::default();
-        let p = draw1_defaults();
-        // A non-zero sentinel so "untouched" is directly verified.
-        let mut out = [0xdead_beef; IB_DWORDS_DUAL];
-        let n = emit_ib_dual_tex(
-            &draw2,
-            &p,
-            &mut out,
-            IB_DWORDS_DUAL - 1,
-            CbSurfaceGates::default(),
-            false,
-        );
-        assert_eq!(n, 0);
-        assert_eq!(out[0], 0xdead_beef);
     }
 
     /// `build_draw2_tex` writes the fixed textured-quad capture slots: the

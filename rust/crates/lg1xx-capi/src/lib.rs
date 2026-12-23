@@ -125,6 +125,8 @@
 //!
 //! Unit 40 adds the draw packet builders of `lg1xx_state.c` in [`state`].
 //!
+//! Unit 41a adds the state map of `lg1xx_state_map.c` in [`state_map`].
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -162,6 +164,7 @@ use lg1xx_winsys::fence::{Fence, lg1xx_fence_reference, lg1xx_read_wait_deadline
 use lg1xx_winsys::submit::{Submit, SubmitSync};
 
 pub mod state;
+pub mod state_map;
 
 /// The C-ABI mirror of the C `struct lg1xx_submit_sync` (`lg1xx_winsys.h:392`):
 /// a pointer and a count per syncobj array, the layout the C frontend passes to
@@ -2479,6 +2482,54 @@ mod tests {
         ]
     }
 
+    /// Build the include and the size and alignment asserts of a layout probe.
+    pub(crate) fn probe_header(header: &str, name: &str, size: usize, align: usize) -> Vec<String> {
+        vec![
+            format!("#include \"{header}\""),
+            String::from("#include <stddef.h>"),
+            format!("_Static_assert(sizeof({name}) == {size}, \"sizeof\");"),
+            format!("_Static_assert(_Alignof({name}) == {align}, \"alignof\");"),
+        ]
+    }
+
+    /// Build a positional initializer with one value per field, so the compiler warns
+    /// about a header field that is not in the list.
+    pub(crate) fn field_count_line(name: &str, c_types: &[&str]) -> String {
+        let values = c_types
+            .iter()
+            .map(|c_type| if c_type.ends_with(']') { "{0}" } else { "0" })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("const {name} every_field = {{ {values} }};")
+    }
+
+    /// Build the C probe source that asserts the layout of a struct of a C header
+    /// against its Rust form. The value gives the field types.
+    macro_rules! layout_probe {
+        ($header:literal, $name:literal, $rust:ty, $value:expr, $($field:ident)*) => {{
+            let value: $rust = $value;
+            let mut lines = $crate::tests::probe_header(
+                $header,
+                $name,
+                size_of::<$rust>(),
+                align_of::<$rust>(),
+            );
+            $(lines.extend($crate::tests::field_probe_lines(
+                $name,
+                stringify!($field),
+                std::mem::offset_of!($rust, $field),
+                $crate::tests::c_type_of(&value.$field),
+            ));)*
+            lines.push($crate::tests::field_count_line(
+                $name,
+                &[$($crate::tests::c_type_of(&value.$field)),*],
+            ));
+            lines.push(String::new());
+            lines.join("\n")
+        }};
+    }
+    pub(crate) use layout_probe;
+
     /// Build the C probe source that asserts the `lg1xx_rs_device_info` layout
     /// against the Rust [`DeviceInfo`]: the struct size and alignment, every
     /// field offset and every field type, as `_Static_assert` lines the host C
@@ -2678,15 +2729,30 @@ mod tests {
         src
     }
 
-    /// Compiles a layout probe against the header with the host C compiler.
+    /// The folders of `lg1xx_rs.h` and of the driver headers.
+    const PROBE_INCLUDES: [&str; 2] = [
+        concat!(env!("CARGO_MANIFEST_DIR"), "/include"),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../src/userspace/mesa-lg1xx/src/gallium/drivers/lg1xx"
+        ),
+    ];
+
+    /// Compiles a layout probe against the headers with the host C compiler.
     pub(crate) fn assert_layout_probe(name: &str, source: &str) {
         let _lock = lock_fds();
         let probe = std::env::temp_dir().join(name).with_extension("c");
         std::fs::write(&probe, source).expect("write the layout probe");
         let status = std::process::Command::new("cc")
-            .args(["-std=gnu11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror"])
-            .arg("-I")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/include"))
+            .args([
+                "-std=gnu11",
+                "-fsyntax-only",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-missing-braces",
+            ])
+            .args(PROBE_INCLUDES.iter().flat_map(|folder| ["-I", *folder]))
             .arg(&probe)
             .status()
             .expect("run the host C compiler on the layout probe");

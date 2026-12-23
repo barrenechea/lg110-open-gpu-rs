@@ -62,8 +62,8 @@ fn va_hi(va: u64) -> u32 {
 /// the field is masked to 8 bits, because the closed SRD keeps `base_hi` in
 /// `word1[7:0]` and a dirty high bit would otherwise pollute `stride[31:16]`
 /// and `base_hi[7:0]` together. Without the mask the raw high bits pass
-/// through. The C warns once on a dirty high bit, which a `no_std` crate cannot
-/// print, so the warning is dropped and only the returned field is mirrored.
+/// through. The one-time C warning on a dirty high bit stays in the C shim
+/// `state_map_shim_rs.c`.
 #[must_use]
 pub fn srd_base_hi(base_va: u64, mask: bool) -> u32 {
     let hi = va_hi(base_va);
