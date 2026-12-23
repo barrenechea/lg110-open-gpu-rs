@@ -111,6 +111,10 @@
 //! that convert one texel, so the format conversion stays Mesa's and Rust never
 //! touches the map.
 //!
+//! Unit 37 adds the texture and sampler format mapping, mirroring the ten C
+//! functions of `lg1xx_texture.c`. The C side reads the Gallium structs and
+//! handles their NULL cases.
+//!
 //! A device handle is the owned pointer `lg1xx_rs_device_new` returned, valid
 //! until its `lg1xx_rs_device_destroy`, or a borrowed pointer an accessor
 //! returns (`lg1xx_rs_bo_winsys`, `lg1xx_rs_ctx_winsys`), valid while the object
@@ -127,7 +131,7 @@
 //! panic on external input, and returns the C error convention, a NULL handle on
 //! a failed create.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
 
@@ -137,6 +141,7 @@ use lg1xx_hw::surface::{
     ResourceLayout, clear_zs_region_strided, mip_generate_layer_in_map,
     resource_level_layer_stride, resource_level_offset,
 };
+use lg1xx_hw::texture;
 use lg1xx_winsys::bo::{Bo, BoInfo, lg1xx_bo_reference};
 use lg1xx_winsys::cs::Cs;
 use lg1xx_winsys::ctx::Ctx;
@@ -2055,9 +2060,92 @@ pub unsafe extern "C" fn lg1xx_rs_mip_generate_layer(
     );
 }
 
+/// Return whether a texture format has a verified mapping.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_format_mapped(format: u32) -> bool {
+    texture::format_mapped(format)
+}
+
+/// Return the static, NUL-terminated evidence note of a texture format.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_format_spec_note(format: u32) -> *const c_char {
+    texture::format_spec_note(format).as_ptr()
+}
+
+/// Write the image SRD data and number format of a texture format.
+///
+/// Mirrors the C `lg1xx_texture_image_format` (`lg1xx_texture.c:125`). A format
+/// without a verified mapping, or a NULL pointer, writes neither value.
+///
+/// # Safety
+///
+/// Each pointer must be NULL or aligned and valid for reads and writes of one
+/// initialized `u32`. The two must not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lg1xx_rs_texture_image_format(
+    format: u32,
+    data_format: *mut u32,
+    num_format: *mut u32,
+) {
+    // SAFETY: The pointer is NULL or valid, and does not overlap the other one.
+    let data_format = unsafe { data_format.as_mut() };
+    // SAFETY: The pointer is NULL or valid, and does not overlap the other one.
+    let num_format = unsafe { num_format.as_mut() };
+    if let (Some(data_format), Some(num_format)) = (data_format, num_format) {
+        texture::image_format(format, data_format, num_format);
+    }
+}
+
+/// Return dword 3 of the buffer SRD of a texture format.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_srd_format(format: u32) -> u32 {
+    texture::srd_format(format)
+}
+
+/// Return the sampler SRD clamp value of an `enum pipe_tex_wrap` value.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_wrap(wrap: u32) -> u32 {
+    texture::wrap(wrap)
+}
+
+/// Return the sampler SRD filter value of an `enum pipe_tex_filter` value.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_filter(min_img_filter: u32) -> u32 {
+    texture::filter(min_img_filter)
+}
+
+/// Return the image SRD `LAST_LEVEL` of a view. Pass 255 as `resource_last` for a
+/// view without a texture.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_last_level(first: u8, last: u8, resource_last: u8) -> u32 {
+    texture::last_level(first, last, resource_last)
+}
+
+/// Return the sampler SRD mip filter bits of an `enum pipe_tex_mipfilter` value.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_mip_filter_word2(mip_filter: u32) -> u32 {
+    texture::mip_filter_word2(mip_filter)
+}
+
+/// Return the sampler SRD filter bits of two `enum pipe_tex_filter` values.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_xy_filter_word2(mag: u32, min: u32) -> u32 {
+    texture::xy_filter_word2(mag, min)
+}
+
+/// Return the image SRD `POW2_PAD` bit of a resource with this last level.
+#[unsafe(no_mangle)]
+pub extern "C" fn lg1xx_rs_texture_pow2_pad(resource_last: u8) -> u32 {
+    texture::pow2_pad(resource_last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lg1xx_hw::surface::{
+        PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R32G32_FLOAT,
+    };
+    use std::ffi::CStr;
     use std::mem::{align_of, offset_of, size_of, size_of_val};
     use std::os::fd::AsRawFd;
 
@@ -2373,6 +2461,59 @@ mod tests {
         // SAFETY: The entry accepts NULL.
         let stride = unsafe { lg1xx_rs_resource_level_layer_stride(ptr::null(), 0) };
         assert_eq!((offset, stride), (0, 0));
+    }
+
+    #[test]
+    fn the_capi_texture_calls_return_the_mapping_values() {
+        const MAPPED: u32 = PIPE_FORMAT_R8G8B8A8_UNORM;
+        const UNMAPPED: u32 = PIPE_FORMAT_R8_UNORM;
+        assert!(lg1xx_rs_texture_format_mapped(MAPPED));
+        assert!(!lg1xx_rs_texture_format_mapped(UNMAPPED));
+        for (format, start) in [(MAPPED, "capture: 8_8_8_8"), (UNMAPPED, "NO SAMPLE: ")] {
+            // SAFETY: The entry returns a static NUL-terminated string.
+            let note = unsafe { CStr::from_ptr(lg1xx_rs_texture_format_spec_note(format)) };
+            assert_eq!(note, texture::format_spec_note(format));
+            assert!(note.to_str().unwrap().starts_with(start));
+        }
+        assert_eq!(lg1xx_rs_texture_srd_format(MAPPED), 0x0005_0fac);
+        assert_eq!(lg1xx_rs_texture_srd_format(UNMAPPED), 0x0005_f22c);
+        assert_eq!(lg1xx_rs_texture_wrap(4), 4);
+        assert_eq!(lg1xx_rs_texture_wrap(7), 0);
+        assert_eq!(lg1xx_rs_texture_filter(1), 1);
+        assert_eq!(lg1xx_rs_texture_filter(2), 0);
+        assert_eq!(lg1xx_rs_texture_last_level(2, 9, 5), 3);
+        assert_eq!(lg1xx_rs_texture_mip_filter_word2(1), 2 << 26);
+        assert_eq!(lg1xx_rs_texture_mip_filter_word2(2), 0);
+        assert_eq!(lg1xx_rs_texture_xy_filter_word2(1, 0), 1 << 20);
+        assert_eq!(lg1xx_rs_texture_pow2_pad(0), 0);
+        assert_eq!(lg1xx_rs_texture_pow2_pad(8), 1);
+    }
+
+    #[test]
+    fn the_capi_image_format_writes_both_values_or_none() {
+        let (mut data, mut number) = (1, 2);
+        // SAFETY: Both pointers are valid and do not overlap.
+        unsafe {
+            lg1xx_rs_texture_image_format(PIPE_FORMAT_R8_UNORM, &raw mut data, &raw mut number);
+        }
+        // SAFETY: The entry accepts NULL.
+        unsafe {
+            lg1xx_rs_texture_image_format(
+                PIPE_FORMAT_R32G32_FLOAT,
+                ptr::null_mut(),
+                &raw mut number,
+            );
+        }
+        // SAFETY: The entry accepts NULL.
+        unsafe {
+            lg1xx_rs_texture_image_format(PIPE_FORMAT_R32G32_FLOAT, &raw mut data, ptr::null_mut());
+        }
+        assert_eq!((data, number), (1, 2));
+        // SAFETY: Both pointers are valid and do not overlap.
+        unsafe {
+            lg1xx_rs_texture_image_format(PIPE_FORMAT_R32G32_FLOAT, &raw mut data, &raw mut number);
+        }
+        assert_eq!((data, number), (0x0b, 7));
     }
 
     const ZS_LAYOUT: ResourceLayout = ResourceLayout {

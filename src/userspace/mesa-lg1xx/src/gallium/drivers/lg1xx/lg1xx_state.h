@@ -513,12 +513,12 @@ void lg1xx_draw_state_build_draw2_tex(struct lg1xx_draw_state *s,
                                       const struct lg1xx_draw2_tex_params *p);
 
 /* ------------------------------------------------------------------ *
- * G-TexFmt: 纹理格式映射规格查询（定义在 lg1xx_texture.c）             *
+ * G-TexFmt: 纹理格式映射规格查询（定义在 texture_shim_rs.c）           *
  *                                                                     *
- * 覆盖范围与「是否有捕获证据」由 lg1xx_texture.c 的 lg1xx_tex_format_  *
- * specs[] 单一来源给出。当前语料（tools/drm/capture 全 78 个目录）中      *
- * 出现的**全部** image SRD 都是 dfmt=0x0A (8_8_8_8) / nfmt=0 (UNORM)， *
- * 故只有 8888 与 32_32/FLOAT 两条是 verified；R8G8B8_UNORM 等**无样本**， *
+ * 覆盖范围与「是否有捕获证据」由 lg1xx-hw 的 texture.rs 规格表给出，  *
+ * lg1xx_texture.c 仅作 C 参照。tools/drm/capture 全 78 个目录中的     *
+ * image SRD 都是 dfmt=0x0A / nfmt=0，另有深度纹理捕获 Z16 (0x15)，    *
+ * 故 verified 只有 8888、32_32/FLOAT 与 Z16；R8G8B8 等**无样本**，    *
  * 其 dfmt/nfmt 保持 UNKNOWN（调用方默认值），**不臆造位域**。            *
  *                                                                     *
  * lg1xx_texture_format_mapped(fmt): 该 pipe_format 是否有 verified 映射 *

@@ -173,7 +173,7 @@ int main(void)
 "#;
 
 fn word(bytes: &mut &[u8]) -> Result<u32, Box<dyn Error>> {
-    let (value, rest) = bytes.split_first_chunk().ok_or("truncated C word")?;
+    let (value, rest) = bytes.split_first_chunk().ok_or("truncated output")?;
     *bytes = rest;
     Ok(u32::from_ne_bytes(*value))
 }
@@ -181,7 +181,7 @@ fn word(bytes: &mut &[u8]) -> Result<u32, Box<dyn Error>> {
 fn check(bytes: &mut &[u8], case: &str, rust: u32) -> Result<(), Box<dyn Error>> {
     let c = word(bytes).map_err(|err| format!("{case}: {err}"))?;
     if c != rust {
-        return Err(format!("{case}: C {c:#x}, Rust {rust:#x}").into());
+        return Err(format!("{case}: got {c:#x}, Rust core {rust:#x}").into());
     }
     Ok(())
 }
@@ -206,8 +206,10 @@ fn compare_formats(bytes: &mut &[u8]) -> Result<u32, Box<dyn Error>> {
         let note = CStr::from_bytes_until_nul(bytes)
             .map_err(|err| format!("format_spec_note({fmt}): {err}"))?;
         let rust = texture::format_spec_note(fmt);
-        if note.to_bytes() != rust.as_bytes() {
-            return Err(format!("format_spec_note({fmt}): C {note:?}, Rust {rust:?}").into());
+        if note != rust {
+            return Err(
+                format!("format_spec_note({fmt}): got {note:?}, Rust core {rust:?}").into(),
+            );
         }
         *bytes = &bytes[note.to_bytes_with_nul().len()..];
     }
@@ -215,20 +217,10 @@ fn compare_formats(bytes: &mut &[u8]) -> Result<u32, Box<dyn Error>> {
 }
 
 fn compare_levels(bytes: &mut &[u8], cap: Option<u8>) -> Result<(), Box<dyn Error>> {
-    let resource = cap.map(|last_level| surface::PipeResource {
-        width0: 0,
-        height0: 0,
-        depth0: 0,
-        array_size: 0,
-        format: 0,
-        target: 0,
-        last_level,
-    });
-    let texture = resource.as_ref();
     check(
         bytes,
         &format!("pow2_pad({cap:?})"),
-        texture::pow2_pad(texture),
+        texture::pow2_pad(cap.unwrap_or(0)),
     )?;
     for first_level in 0..=u8::MAX {
         let (row, remaining) = bytes.split_first_chunk::<256>().ok_or_else(|| {
@@ -236,14 +228,10 @@ fn compare_levels(bytes: &mut &[u8], cap: Option<u8>) -> Result<(), Box<dyn Erro
         })?;
         *bytes = remaining;
         for (last_level, &value) in (0..=u8::MAX).zip(row) {
-            let rust = texture::last_level(Some(texture::PipeSamplerView {
-                first_level,
-                last_level,
-                texture,
-            }));
+            let rust = texture::last_level(first_level, last_level, cap.unwrap_or(u8::MAX));
             if rust != u32::from(value) {
                 return Err(format!(
-                    "last_level({first_level}, {last_level}, cap={cap:?}): C {value}, Rust {rust}"
+                    "last_level({first_level}, {last_level}, cap={cap:?}): got {value}, Rust core {rust}"
                 )
                 .into());
             }
@@ -252,7 +240,7 @@ fn compare_levels(bytes: &mut &[u8], cap: Option<u8>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn compare(mut bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+fn compare(mut bytes: &[u8]) -> Result<u32, Box<dyn Error>> {
     let count = compare_formats(&mut bytes)?;
     for raw in (0..=8).chain([u32::MAX]) {
         check(&mut bytes, &format!("wrap({raw})"), texture::wrap(raw))?;
@@ -276,38 +264,39 @@ fn compare(mut bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             )?;
         }
     }
-    check(&mut bytes, "filter(NULL)", texture::filter(None))?;
+    check(&mut bytes, "filter(NULL)", 0)?;
     for min_img_filter in 0..=1 {
-        let sampler = texture::PipeSamplerState { min_img_filter };
         check(
             &mut bytes,
             &format!("filter({min_img_filter})"),
-            texture::filter(Some(sampler)),
+            texture::filter(min_img_filter),
         )?;
     }
-    check(&mut bytes, "last_level(NULL)", texture::last_level(None))?;
+    check(&mut bytes, "last_level(NULL)", 0)?;
     compare_levels(&mut bytes, None)?;
     for cap in 0..=u8::MAX {
         compare_levels(&mut bytes, Some(cap))?;
     }
     if !bytes.is_empty() {
-        return Err(format!("{} trailing C bytes", bytes.len()).into());
+        return Err(format!("{} trailing output bytes", bytes.len()).into());
     }
-    eprintln!("texture-difftest: {count} Mesa formats, all texture cases match");
-    Ok(())
+    Ok(count)
 }
 
-fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(dir)?;
-    fs::write(main, generate_main()?)?;
-    let bin = dir.join("driver");
+/// Compiles the generated `main` with one definition of the ten functions.
+fn build(
+    paths: &crate::Paths,
+    mut cc: Command,
+    main: &Path,
+    definitions: &str,
+    bin: &Path,
+) -> Result<(), Box<dyn Error>> {
     let driver = paths
         .repo
         .join(winsys_difftest::OVERLAY_DIR)
         .join(parity::DRV_DIR);
     let src = paths.repo.join(parity::MESA_SRC);
     let build = paths.repo.join(parity::MESA_BUILD);
-    let mut cc = Command::new(crate::HOST_CC);
     cc.args(["-std=gnu11", "-O2", "-Wall", "-Werror"])
         .args(parity::MESA_C_DEFINES);
     for include in [
@@ -317,15 +306,48 @@ fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<(), Bo
         &src.join("src"),
         &build.join("src"),
         &build.join("include"),
+        &paths.workspace.join(winsys_difftest::CAPI_INCLUDE_DIR),
     ] {
         cc.arg("-I").arg(include);
     }
     cc.arg(main)
-        .arg(driver.join("lg1xx_texture.c"))
+        .arg(driver.join(format!("{definitions}.c")))
         .arg("-o")
-        .arg(&bin);
+        .arg(bin);
+    if definitions == winsys_difftest::TEXTURE_SHIM {
+        cc.arg(winsys_difftest::archive(paths)?)
+            .args(["-lm", "-lpthread", "-ldl"]);
+    }
     capture_stdout(cc)?;
-    compare(&capture_stdout(Command::new(bin))?)
+    Ok(())
+}
+
+fn build_and_run(paths: &crate::Paths, dir: &Path, main: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(dir)?;
+    fs::write(main, generate_main()?)?;
+    let reference = dir.join("reference");
+    build(
+        paths,
+        Command::new(crate::HOST_CC),
+        main,
+        "lg1xx_texture",
+        &reference,
+    )?;
+    compare(&capture_stdout(Command::new(reference))?).map_err(|err| format!("C: {err}"))?;
+    let shim = dir.join("shim");
+    build(
+        paths,
+        Command::new(paths.cross_gcc()),
+        main,
+        winsys_difftest::TEXTURE_SHIM,
+        &shim,
+    )?;
+    let count = compare(&capture_stdout(paths.qemu_command(&shim))?)
+        .map_err(|err| format!("shim: {err}"))?;
+    eprintln!(
+        "texture-difftest: {count} Mesa formats, all texture cases match on the host, and through the shim on loongarch64 under QEMU"
+    );
+    Ok(())
 }
 
 pub(crate) fn run(paths: &crate::Paths) -> Result<(), Box<dyn Error>> {

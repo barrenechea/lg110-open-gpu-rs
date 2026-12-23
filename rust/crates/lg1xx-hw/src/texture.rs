@@ -12,26 +12,12 @@
 //! (`:2524`, `:2608`), the sampler-SRD wrap and mip filter (`:2675`, `:2681`)
 //! and the buffer-SRD format (`:3019`).
 //!
-//! # Mirror design
+//! # Inputs
 //!
-//! The mappings read a `pipe_format`, a `pipe_sampler_state`, a
-//! `pipe_sampler_view` and a `pipe_resource`. `lg1xx-hw` is a pure logic crate,
-//! `no_std` with `forbid(unsafe_code)` and depends only on the workspace parse
-//! crate `lg1xx-knobs`, so by design it does not link Gallium. The types are
-//! carried as subset mirrors:
-//!
-//! - [`crate::surface::PipeResource`], the resource mirror, with `last_level` for
-//!   [`last_level`] and [`pow2_pad`].
-//! - [`PipeSamplerState`], reduced to the one field [`filter`] reads,
-//!   `min_img_filter`. C: `pipe/p_state.h:470` `struct pipe_sampler_state`, the
-//!   `unsigned min_img_filter:1` bitfield at `:475`. The C `unsigned` bitfields
-//!   are carried here as `u32` enum values, matching [`crate::surface`].
-//! - [`PipeSamplerView`], reduced to the fields [`last_level`] reads,
-//!   `u.tex.first_level`, `u.tex.last_level` and the `texture` pointer. C:
-//!   `pipe/p_state.h:503` `struct pipe_sampler_view`, the `texture` pointer at
-//!   `:516` and the `unsigned first_level:8` and `last_level:8` bitfields at
-//!   `:522` and `:523`. The `texture` pointer is nullable, so it mirrors as
-//!   `Option`, `None` being the C NULL the [`last_level`] clamp skips.
+//! `lg1xx-hw` is a pure logic crate, `no_std` with `forbid(unsafe_code)`, and does
+//! not link Gallium. The functions take plain values. The driver's
+//! `texture_shim_rs.c` reads them from the `pipe_sampler_state`,
+//! `pipe_sampler_view` and `pipe_resource`, and handles their NULL cases.
 //!
 //! The `pipe_tex_wrap`, `pipe_tex_mipfilter` and `pipe_tex_filter` enums are
 //! carried as `u32` constants, the same way [`crate::surface`] carries
@@ -49,7 +35,8 @@
 //! ported. The wrapper is a context-side allocation type, the context slice
 //! ports it, and the macro is a C preprocessor gate with no Rust counterpart.
 
-use crate::surface::PipeResource;
+use core::ffi::CStr;
+
 use crate::surface::{
     PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM,
     PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R8G8_UNORM, PIPE_FORMAT_R8G8B8_UNORM,
@@ -117,7 +104,7 @@ struct TexFormatSpec {
     /// `lg1xx_texture.c:39`.
     verified: bool,
     /// The evidence or gap note. C: `lg1xx_texture.c:40`.
-    note: &'static str,
+    note: &'static CStr,
 }
 
 /// The format spec table, the single source of the texture format mapping. C:
@@ -131,28 +118,28 @@ static TEX_FORMAT_SPECS: [TexFormatSpec; 20] = [
         dfmt: LG1XX_TEX_DFMT_8_8_8_8,
         nfmt: LG1XX_TEX_NFMT_UNORM,
         verified: true,
-        note: "capture: 8_8_8_8 UNORM (arena+0x3400 golden)",
+        note: c"capture: 8_8_8_8 UNORM (arena+0x3400 golden)",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_B8G8R8A8_UNORM,
         dfmt: LG1XX_TEX_DFMT_8_8_8_8,
         nfmt: LG1XX_TEX_NFMT_UNORM,
         verified: true,
-        note: "dfmt 同 8_8_8_8；通道序靠 dst_sel，BGRA 恒等 swizzle 未定谳",
+        note: c"dfmt 同 8_8_8_8；通道序靠 dst_sel，BGRA 恒等 swizzle 未定谳",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R8G8B8X8_UNORM,
         dfmt: LG1XX_TEX_DFMT_8_8_8_8,
         nfmt: LG1XX_TEX_NFMT_UNORM,
         verified: true,
-        note: "X8 按 8_8_8_8 采样（alpha 未定义，与闭源 RGBA8 同编码）",
+        note: c"X8 按 8_8_8_8 采样（alpha 未定义，与闭源 RGBA8 同编码）",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_B8G8R8X8_UNORM,
         dfmt: LG1XX_TEX_DFMT_8_8_8_8,
         nfmt: LG1XX_TEX_NFMT_UNORM,
         verified: true,
-        note: "dfmt 同 8_8_8_8；BGRA/X8 swizzle 未定谳",
+        note: c"dfmt 同 8_8_8_8；BGRA/X8 swizzle 未定谳",
     },
     // verified: R32G32_FLOAT, VBO buffer-SRD on real hardware plus the same
     // image encoding.
@@ -161,7 +148,7 @@ static TEX_FORMAT_SPECS: [TexFormatSpec; 20] = [
         dfmt: LG1XX_TEX_DFMT_32_32,
         nfmt: LG1XX_TEX_NFMT_FLOAT,
         verified: true,
-        note: "32_32 FLOAT（§15.3 VBO-validated 0x0005f22c 同 dfmt/nfmt）",
+        note: c"32_32 FLOAT（§15.3 VBO-validated 0x0005f22c 同 dfmt/nfmt）",
     },
     // verified: samplable depth texture Z16, the phase9 closed_depthtex_dt_z16
     // closure. The closed pass-B sample image SRD word1 0x81500001 gives
@@ -174,7 +161,7 @@ static TEX_FORMAT_SPECS: [TexFormatSpec; 20] = [
         dfmt: LG1XX_TEX_DFMT_Z16,
         nfmt: LG1XX_TEX_NFMT_UNORM,
         verified: true,
-        note: "capture: 深度纹理 dfmt=0x15/nfmt=0（closed_depthtex_dt_z16）",
+        note: c"capture: 深度纹理 dfmt=0x15/nfmt=0（closed_depthtex_dt_z16）",
     },
     // spec-only: no sample, dfmt and nfmt unknown, no invention allowed.
     TexFormatSpec {
@@ -182,98 +169,98 @@ static TEX_FORMAT_SPECS: [TexFormatSpec; 20] = [
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: crate-base.png RGB8；GCN 图像枚举无 8_8_8 → 需定向捕获（见上方设计）",
+        note: c"NO SAMPLE: crate-base.png RGB8；GCN 图像枚举无 8_8_8 → 需定向捕获（见上方设计）",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R8_UNORM,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: 单通道纹理未出现在语料",
+        note: c"NO SAMPLE: 单通道纹理未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R8G8_UNORM,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: 双通道纹理未出现在语料",
+        note: c"NO SAMPLE: 双通道纹理未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R16_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: half 格式未出现在语料",
+        note: c"NO SAMPLE: half 格式未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R16G16_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: half 格式未出现在语料",
+        note: c"NO SAMPLE: half 格式未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R16G16B16A16_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: half4 格式未出现在语料",
+        note: c"NO SAMPLE: half4 格式未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R32_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: 单通道 float 纹理未出现在语料",
+        note: c"NO SAMPLE: 单通道 float 纹理未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R32G32B32_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: float3 纹理未出现在语料（32_32_32 仅 VBO SRD 见过）",
+        note: c"NO SAMPLE: float3 纹理未出现在语料（32_32_32 仅 VBO SRD 见过）",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R32G32B32A32_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: float4 纹理未出现在语料",
+        note: c"NO SAMPLE: float4 纹理未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R8G8B8A8_SRGB,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: SRGB nfmt 未出现在语料（nfmt 值待捕获）",
+        note: c"NO SAMPLE: SRGB nfmt 未出现在语料（nfmt 值待捕获）",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_B8G8R8A8_SRGB,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: SRGB nfmt 未出现在语料",
+        note: c"NO SAMPLE: SRGB nfmt 未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_R8G8B8A8_SNORM,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: SNORM nfmt 未出现在语料",
+        note: c"NO SAMPLE: SNORM nfmt 未出现在语料",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_S8_UINT_Z24_UNORM,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: shadow 用 depth texture 采样格式未捕获",
+        note: c"NO SAMPLE: shadow 用 depth texture 采样格式未捕获",
     },
     TexFormatSpec {
         pipe_fmt: PIPE_FORMAT_Z32_FLOAT,
         dfmt: TEX_FMT_DFMT_UNKNOWN,
         nfmt: TEX_FMT_DFMT_UNKNOWN,
         verified: false,
-        note: "NO SAMPLE: depth float 采样格式未捕获",
+        note: c"NO SAMPLE: depth float 采样格式未捕获",
     },
 ];
 
@@ -299,10 +286,10 @@ pub fn format_mapped(pipe_fmt: u32) -> bool {
 /// `lg1xx_state.h:531`. A format outside the table gets the fixed "UNKNOWN
 /// FORMAT" note.
 #[must_use]
-pub fn format_spec_note(pipe_fmt: u32) -> &'static str {
+pub fn format_spec_note(pipe_fmt: u32) -> &'static CStr {
     match tex_format_lookup(pipe_fmt) {
         Some(spec) => spec.note,
-        None => "UNKNOWN FORMAT: not in spec table; caller default kept",
+        None => c"UNKNOWN FORMAT: not in spec table; caller default kept",
     }
 }
 
@@ -347,11 +334,11 @@ pub fn srd_format(fmt: u32) -> u32 {
     }
 }
 
-/// Map a `pipe_tex_wrap` value to the GCN 3-bit clamp enum. C: `lg1xx_texture.c:162`
-/// `lg1xx_texture_wrap`, declared `lg1xx_texture.h:48`. `REPEAT` is 0 through
-/// `CLAMP_TO_EDGE` is 2, the mirror modes continue to 6, and the default arm
-/// catches `MIRROR_CLAMP_TO_BORDER` and any other value as 0. The LG110 encoding
-/// is pending real hardware.
+/// Map a `pipe_tex_wrap` value to the sampler SRD clamp field. C:
+/// `lg1xx_texture.c:162` `lg1xx_texture_wrap`, declared `lg1xx_texture.h:48`. As in
+/// C, 0 to 6 map to themselves and any other value to 0. Only 0, 2 and 5 agree with
+/// the closed driver's table ([`crate::srd::wrap_closed`]). The LG110 encoding is
+/// pending real hardware.
 #[must_use]
 #[expect(
     clippy::match_same_arms,
@@ -370,81 +357,24 @@ pub fn wrap(w: u32) -> u32 {
     }
 }
 
-/// Mirror of the gallium `pipe_sampler_state` subset, reduced to the field
-/// [`filter`] reads. C: `pipe/p_state.h:470` `struct pipe_sampler_state`. The
-/// `unsigned min_img_filter:1` bitfield (C: `:475`) is carried as a `u32` enum
-/// value, matching [`crate::surface`].
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PipeSamplerState {
-    /// The `unsigned min_img_filter:1` bitfield, carried as a `u32` value.
-    /// C: `pipe/p_state.h:475`.
-    pub min_img_filter: u32,
-}
-
-/// Map a sampler state's minification filter to the GCN filter enum. C:
+/// Map the minification filter to the GCN filter enum. C:
 /// `lg1xx_texture.c:178` `lg1xx_texture_filter`, declared `lg1xx_texture.h:51`.
-/// A null sampler state is 0. Otherwise point is 0 and linear is 1. The LG110
-/// encoding is pending.
+/// Point is 0 and linear is 1. The LG110 encoding is pending.
 #[must_use]
-pub fn filter(sampler: Option<PipeSamplerState>) -> u32 {
-    match sampler {
-        None => 0,
-        Some(sampler) => u32::from(sampler.min_img_filter == PIPE_TEX_FILTER_LINEAR),
-    }
-}
-
-/// Mirror of the gallium `pipe_sampler_view` subset, reduced to the fields
-/// [`last_level`] reads. C: `pipe/p_state.h:503` `struct pipe_sampler_view`. The
-/// `texture` pointer (C: `:516`) mirrors as `Option`, `None` being the C NULL,
-/// and the `unsigned first_level:8` and `last_level:8` bitfields (C: `:522` and
-/// `:523`) mirror as `u8`.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PipeSamplerView<'a> {
-    /// The `unsigned u.tex.first_level:8` bitfield. C: `pipe/p_state.h:522`.
-    pub first_level: u8,
-    /// The `unsigned u.tex.last_level:8` bitfield. C: `pipe/p_state.h:523`.
-    pub last_level: u8,
-    /// The `struct pipe_resource *texture`, `None` for the C NULL. C:
-    /// `pipe/p_state.h:516`.
-    pub texture: Option<&'a PipeResource>,
+pub fn filter(min_img_filter: u32) -> u32 {
+    u32::from(min_img_filter == PIPE_TEX_FILTER_LINEAR)
 }
 
 /// Derive the `LAST_LEVEL` field, image-SRD `word3[19:16]`. C: `lg1xx_texture.c:188`
-/// `lg1xx_texture_last_level`, declared `lg1xx_texture.h:58`. A null view is 0.
-/// The view may not claim more mip levels than the resource allocated, so `last`
-/// is clamped to the resource `last_level` when a texture is present. When
+/// `lg1xx_texture_last_level`, declared `lg1xx_texture.h:58`. `first` and `last`
+/// are the view's levels, and `resource_last` is the resource's `last_level`, or
+/// `u8::MAX` for a view without a texture. The view may not claim more mip levels
+/// than the resource allocated, so `last` is clamped to `resource_last`. When
 /// `last` is below `first` the result is 0, otherwise it is `last - first`
 /// capped to the 4-bit field maximum of 15.
 #[must_use]
-pub fn last_level(view: Option<PipeSamplerView<'_>>) -> u32 {
-    let Some(view) = view else {
-        return 0;
-    };
-
-    let first = u32::from(view.first_level);
-    let mut last = u32::from(view.last_level);
-
-    // The view must not claim levels past the resource, or hardware may read an
-    // unallocated level.
-    if let Some(texture) = view.texture {
-        let resource_last = u32::from(texture.last_level);
-        if last > resource_last {
-            last = resource_last;
-        }
-    }
-
-    if last < first {
-        return 0;
-    }
-
-    last -= first;
-    // word3[19:16] is only 4 bits.
-    if last > 15 {
-        last = 15;
-    }
-    last
+pub fn last_level(first: u8, last: u8, resource_last: u8) -> u32 {
+    u32::from(last.min(resource_last).saturating_sub(first).min(15))
 }
 
 /// Encode the `MIP_FILTER` field, sampler `word2[27:26]`. C: `lg1xx_texture.c:213`
@@ -476,34 +406,16 @@ pub fn xy_filter_word2(mag: u32, min: u32) -> u32 {
 
 /// Encode the image-SRD `word3[25]` `POW2_PAD` bit, set when the resource has a
 /// mip chain. C: `lg1xx_texture.c:243` `lg1xx_texture_pow2_pad`, declared
-/// `lg1xx_texture.h:88`. A null resource or a `last_level` of 0 is 0, otherwise
-/// 1. The same formula as the GCN SI and modern AMD descriptors.
+/// `lg1xx_texture.h:88`. A `last_level` of 0 is 0, otherwise 1. The same formula
+/// as the GCN SI and modern AMD descriptors.
 #[must_use]
-pub fn pow2_pad(tex: Option<&PipeResource>) -> u32 {
-    match tex {
-        Some(tex) if tex.last_level > 0 => 1,
-        _ => 0,
-    }
+pub fn pow2_pad(resource_last: u8) -> u32 {
+    u32::from(resource_last > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Build a resource mirror for the texture functions, which read only
-    /// `last_level`. The other fields are zero, the surface helpers do not run
-    /// here.
-    fn resource(last_level: u8) -> PipeResource {
-        PipeResource {
-            width0: 0,
-            height0: 0,
-            depth0: 0,
-            array_size: 0,
-            format: 0,
-            target: 0,
-            last_level,
-        }
-    }
 
     /// The tex enums and the image format constants pin the C values. Negative
     /// control: a wrong constant value fails.
@@ -680,9 +592,10 @@ mod tests {
             // The C stores each note as a quoted string, so the byte before the
             // note and the byte after it are both quotes. This pins the note to
             // the C text exactly, so a truncated or extended note fails.
-            let note_start = row.find(spec.note).expect("note is on the C row");
+            let note = spec.note.to_str().expect("the note is UTF-8");
+            let note_start = row.find(note).expect("note is on the C row");
             assert_eq!(row.as_bytes()[note_start - 1], b'"');
-            assert_eq!(row.as_bytes()[note_start + spec.note.len()], b'"');
+            assert_eq!(row.as_bytes()[note_start + note.len()], b'"');
             // The verified literal sits right before the note's opening quote,
             // so a flipped verified flag fails.
             assert!(
@@ -696,7 +609,7 @@ mod tests {
         assert_eq!(C_SOURCE.matches("{ PIPE_FORMAT_").count(), 20);
         assert_eq!(
             format_spec_note(999),
-            "UNKNOWN FORMAT: not in spec table; caller default kept"
+            c"UNKNOWN FORMAT: not in spec table; caller default kept"
         );
         assert!(C_SOURCE.contains("UNKNOWN FORMAT: not in spec table; caller default kept"));
     }
@@ -775,94 +688,26 @@ mod tests {
         assert_eq!(wrap(99), 0);
     }
 
-    /// `filter` is 0 for a null sampler, 1 for linear, 0 otherwise. Negative
-    /// control: an inverted comparison fails.
+    /// `filter` is 1 for linear, 0 otherwise. Negative control: an inverted
+    /// comparison fails.
     #[test]
-    fn filter_null_and_linear() {
-        assert_eq!(filter(None), 0);
-        assert_eq!(
-            filter(Some(PipeSamplerState {
-                min_img_filter: PIPE_TEX_FILTER_LINEAR,
-            })),
-            1
-        );
-        assert_eq!(
-            filter(Some(PipeSamplerState {
-                min_img_filter: PIPE_TEX_FILTER_NEAREST,
-            })),
-            0
-        );
-        // Any other value is not linear, so 0.
-        assert_eq!(filter(Some(PipeSamplerState { min_img_filter: 7 })), 0);
+    fn filter_only_linear() {
+        assert_eq!(filter(PIPE_TEX_FILTER_LINEAR), 1);
+        assert_eq!(filter(PIPE_TEX_FILTER_NEAREST), 0);
+        assert_eq!(filter(7), 0);
     }
 
     /// `last_level` derives the mip count with the resource clamp and the 4-bit
     /// cap. Negative control: a missing clamp or a missing cap fails.
     #[test]
     fn last_level_clamp_and_cap() {
-        // Null view.
-        assert_eq!(last_level(None), 0);
-
-        // Basic last - first, no texture so no clamp.
-        let view = PipeSamplerView {
-            first_level: 2,
-            last_level: 8,
-            texture: None,
-        };
-        assert_eq!(last_level(Some(view)), 6);
-
-        // Clamp to the resource last_level.
-        let res = resource(3);
-        let view = PipeSamplerView {
-            first_level: 0,
-            last_level: 8,
-            texture: Some(&res),
-        };
-        assert_eq!(last_level(Some(view)), 3);
-
-        // No clamp when last is already within the resource.
-        let res = resource(8);
-        let view = PipeSamplerView {
-            first_level: 0,
-            last_level: 3,
-            texture: Some(&res),
-        };
-        assert_eq!(last_level(Some(view)), 3);
-
-        // last below first is 0.
-        let view = PipeSamplerView {
-            first_level: 5,
-            last_level: 2,
-            texture: None,
-        };
-        assert_eq!(last_level(Some(view)), 0);
-
-        // 4-bit cap at 15, no texture so no clamp.
-        let view = PipeSamplerView {
-            first_level: 0,
-            last_level: 20,
-            texture: None,
-        };
-        assert_eq!(last_level(Some(view)), 15);
-
-        // Clamp before compare: a resource below first clamps last under first,
-        // so the result is 0, not last - first.
-        let res = resource(2);
-        let view = PipeSamplerView {
-            first_level: 5,
-            last_level: 8,
-            texture: Some(&res),
-        };
-        assert_eq!(last_level(Some(view)), 0);
-
-        // Subtract before cap: last - first is 10, under the cap, so the cap
-        // does not run.
-        let view = PipeSamplerView {
-            first_level: 10,
-            last_level: 20,
-            texture: None,
-        };
-        assert_eq!(last_level(Some(view)), 10);
+        assert_eq!(last_level(2, 8, u8::MAX), 6);
+        assert_eq!(last_level(0, 8, 3), 3);
+        assert_eq!(last_level(0, 3, 8), 3);
+        assert_eq!(last_level(5, 2, u8::MAX), 0);
+        assert_eq!(last_level(0, 20, u8::MAX), 15);
+        assert_eq!(last_level(5, 8, 2), 0);
+        assert_eq!(last_level(10, 20, u8::MAX), 10);
     }
 
     /// `mip_filter_word2` shifts the filter bit to word2[27:26]. Negative
@@ -903,10 +748,7 @@ mod tests {
     /// an inverted condition fails.
     #[test]
     fn pow2_pad_mip_chain() {
-        assert_eq!(pow2_pad(None), 0);
-        let single = resource(0);
-        assert_eq!(pow2_pad(Some(&single)), 0);
-        let chained = resource(8);
-        assert_eq!(pow2_pad(Some(&chained)), 1);
+        assert_eq!(pow2_pad(0), 0);
+        assert_eq!(pow2_pad(8), 1);
     }
 }

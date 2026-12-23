@@ -397,7 +397,6 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
                 array_size: geom.array_size,
                 format: *format,
                 target: geom.target,
-                last_level: 0,
             }
             .layout();
             for &level in LEVELS {

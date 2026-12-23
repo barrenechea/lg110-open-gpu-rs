@@ -21,9 +21,9 @@ files_lg1xx = files(
   'lg1xx_state.h',
   'lg1xx_state_map.c',
   'lg1xx_state_map.h',
-  'lg1xx_texture.c',
   'lg1xx_texture.h',
   'surface_shim_rs.c',
+  'texture_shim_rs.c',
   'lg1xx_public.h',
 )
 

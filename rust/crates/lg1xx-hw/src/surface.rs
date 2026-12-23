@@ -22,14 +22,12 @@
 //! too. Two mirrors carry the rest of the data:
 //!
 //! - [`PipeResource`], a subset of the gallium `pipe_resource` reduced to the
-//!   fields the texture functions and [`ResourceLayout`] need: `width0`,
-//!   `height0`, `depth0`, `target`, `array_size`, `format` and `last_level`. C:
-//!   `pipe/p_state.h:569` `struct pipe_resource`. The field types follow the C:
-//!   `width0`/`height0` are `uint32_t` (`u32`), `depth0`/`array_size` are
-//!   `uint16_t` (`u16`), `format`/`target` are bitfields (`format:16`,
-//!   `target:8`) carried here as `u32` enum values, and `last_level` is the
-//!   `uint8_t` the texture functions read. It never crosses the C ABI, and
-//!   [`PipeResource::layout`] turns it into a [`ResourceLayout`].
+//!   fields [`ResourceLayout`] needs: `width0`, `height0`, `depth0`, `target`,
+//!   `array_size` and `format`. C: `pipe/p_state.h:569` `struct pipe_resource`.
+//!   The field types follow the C: `width0`/`height0` are `uint32_t` (`u32`),
+//!   `depth0`/`array_size` are `uint16_t` (`u16`), `format`/`target` are bitfields
+//!   (`format:16`, `target:8`) carried here as `u32` enum values. It never crosses
+//!   the C ABI, and [`PipeResource::layout`] turns it into a [`ResourceLayout`].
 //! - A format description mirror, `FormatDesc`, reduced to the fields the
 //!   helpers and their format conversions read: `block.width`, `block.height`,
 //!   `block.bits`, `colorspace`, `swizzle[0..3]` and the per-channel `type`,
@@ -130,14 +128,12 @@ const SWIZZLE_ZERO: u8 = 4;
 const SWIZZLE_ONE: u8 = 5;
 const SWIZZLE_NONE: u8 = 6;
 
-/// Mirror of the gallium `pipe_resource` subset, reduced to the fields the
-/// texture functions and [`ResourceLayout`] need. C: `pipe/p_state.h:569`
-/// `struct pipe_resource`. The field types follow the C: `width0`/`height0`
-/// `uint32_t`, `depth0`/`array_size` `uint16_t`, and the `format:16` and
-/// `target:8` bitfields carried as `u32` enum values. The helpers widen
-/// `depth0` and `array_size` to `u32` exactly as the C assigns them to
-/// `unsigned`. `last_level` is the `uint8_t` the texture functions read.
-#[repr(C)]
+/// Mirror of the gallium `pipe_resource` subset, reduced to the fields
+/// [`ResourceLayout`] needs. C: `pipe/p_state.h:569` `struct pipe_resource`.
+/// The field types follow the C: `width0`/`height0` `uint32_t`,
+/// `depth0`/`array_size` `uint16_t`, and the `format:16` and `target:8`
+/// bitfields carried as `u32` enum values. The helpers widen `depth0` and
+/// `array_size` to `u32` exactly as the C assigns them to `unsigned`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PipeResource {
     /// `uint32_t width0`. C: `pipe/p_state.h:574`.
@@ -154,9 +150,6 @@ pub struct PipeResource {
     /// The `enum pipe_texture_target target:8` bitfield, carried as a `u32`
     /// value. C: `pipe/p_state.h:580`.
     pub target: u32,
-    /// `uint8_t last_level`. C: `pipe/p_state.h:581`. The texture functions read
-    /// it, [`ResourceLayout`] leaves it out.
-    pub last_level: u8,
 }
 
 impl PipeResource {
@@ -2394,7 +2387,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_R8G8B8A8_UNORM,
             target: 2, // TEXTURE_2D
-            last_level: 0,
         };
         assert_eq!(resource_level_offset(&res2d.layout(), 0), 0);
         assert_eq!(resource_level_offset(&res2d.layout(), 1), 64);
@@ -2411,7 +2403,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_R8G8B8A8_UNORM,
             target: PIPE_TEXTURE_CUBE,
-            last_level: 0,
         };
         assert_eq!(resource_level_offset(&cube.layout(), 0), 0);
         assert_eq!(resource_level_offset(&cube.layout(), 1), 64 * 6);
@@ -2426,7 +2417,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_R8G8B8A8_UNORM,
             target: PIPE_TEXTURE_3D,
-            last_level: 0,
         };
         assert_eq!(resource_level_offset(&res3d.layout(), 0), 0);
         assert_eq!(resource_level_offset(&res3d.layout(), 1), 64 * 2);
@@ -2441,7 +2431,6 @@ mod tests {
             array_size: 0,
             format: PIPE_FORMAT_R8G8B8A8_UNORM,
             target: 2, // TEXTURE_2D
-            last_level: 0,
         };
         assert_eq!(resource_level_offset(&arr0.layout(), 1), 64);
     }
@@ -2961,7 +2950,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_Z32_FLOAT,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0u8; 4];
         clear_zs_region(
@@ -2995,7 +2983,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_Z24_UNORM_S8_UINT,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0x44, 0x33, 0x22, 0x11]; // old = 0x11223344
         clear_zs_region_strided(
@@ -3032,7 +3019,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_Z24_UNORM_S8_UINT,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0x11, 0x22, 0x33, 0x44]; // old = 0x44332211
         clear_zs_region_strided(
@@ -3067,7 +3053,6 @@ mod tests {
             array_size: 2,
             format: PIPE_FORMAT_Z16_UNORM,
             target: 2,
-            last_level: 0,
         };
         let mut a = [0u8; 16];
         let mut b = [0u8; 16];
@@ -3119,7 +3104,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_R8G8B8A8_UNORM,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0xaa, 0xbb, 0xcc, 0xdd];
         clear_zs_region(
@@ -3153,7 +3137,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_S8_UINT,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0u8; 4];
         clear_zs_region(
@@ -3188,7 +3171,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0u8; 8];
         clear_zs_region(
@@ -3222,7 +3204,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_Z32_FLOAT_S8X24_UINT,
             target: 2,
-            last_level: 0,
         };
         let mut map = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         clear_zs_region(
@@ -3270,7 +3251,6 @@ mod tests {
             array_size: 1,
             format: PIPE_FORMAT_Z16_UNORM,
             target: 2, // TEXTURE_2D
-            last_level: 0,
         }
         .layout();
         for (index, case) in [

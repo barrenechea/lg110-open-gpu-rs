@@ -13,8 +13,8 @@
  *
  * The descriptor byte layouts live in lg1xx_state_map.c (lg1xx_state_map_image_srd /
  * _sampler_srd / _texbuf_srd) so they stay stdint-only and standalone-testable.
- * This file only maps gallium pipe_format / pipe_sampler_state onto those pure
- * encoders and writes the results into the arena.
+ * The functions below only map gallium formats and sampler state onto those pure
+ * encoders. texture_shim_rs.c defines them (Rust). lg1xx_texture.c is the C reference.
  */
 
 #ifndef LG1XX_TEXTURE_H
@@ -43,8 +43,8 @@ void lg1xx_texture_image_format(enum pipe_format fmt,
  * VBO-validated 0x0005f22c; RGBA8/BGRA8 return a best-effort value [待验证]. */
 uint32_t lg1xx_texture_srd_format(enum pipe_format fmt);
 
-/* Map a pipe_sampler_state's wrap modes to the GCN 3-bit clamp enum values
- * (REPEAT=0 .. CLAMP_TO_EDGE=4 ..; [待验证] the LG110 encoding). */
+/* Map a wrap mode to the sampler SRD clamp field ([待验证] on the LG110). Only 0, 2
+ * and 5 agree with the closed driver's table, lg1xx_state_map_wrap_closed(). */
 uint32_t lg1xx_texture_wrap(enum pipe_tex_wrap w);
 
 /* Filter -> GCN filter enum (0=point, 1=linear).  [待验证]. */

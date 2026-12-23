@@ -107,7 +107,7 @@ pub(super) fn run(
         &sources.join("winsys_corner.c"),
         &gl,
     )?;
-    let (layout, layout_c) = layout::compile_objects(paths, &flags, sources, &obj)?;
+    let (layout, c_side) = layout::compile_objects(paths, &flags, sources, &obj)?;
 
     let c = target.join("bin/clear-c");
     let rust = target.join("bin/clear-mesa");
@@ -117,14 +117,8 @@ pub(super) fn run(
         mesa::archive(paths)?,
     ];
     for (binary, winsys, stand_in, defines, lacks) in [
-        (
-            &c,
-            reference,
-            Some(&layout_c),
-            C_SIDE_SYMBOL,
-            RUST_SIDE_SYMBOL,
-        ),
-        (&rust, candidate, None, RUST_SIDE_SYMBOL, C_SIDE_SYMBOL),
+        (&c, reference, &c_side[..], C_SIDE_SYMBOL, RUST_SIDE_SYMBOL),
+        (&rust, candidate, &[], RUST_SIDE_SYMBOL, C_SIDE_SYMBOL),
     ] {
         let mut link = Command::new(paths.cross_tool(Paths::CROSS_GXX));
         link.current_dir(paths.repo.join(MESA_BUILD))

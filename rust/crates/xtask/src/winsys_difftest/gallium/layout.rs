@@ -3,18 +3,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::super::{OVERLAY_DIR, SURFACE_SHIM, TEXTURE_SHIM};
 use super::{NO_EXTRA_FLAGS, RUST_SIDE_SYMBOL, TARGET, check_side, compile, mesa, record_command};
-use crate::parity::MESA_BUILD;
+use crate::parity::{DRV_DIR, MESA_BUILD};
 use crate::{Paths, capture_stdout};
 
 pub(super) const WRAP_FLAG: &str = "-Wl,--wrap=lg1xx_surface_level_offset,--wrap=lg1xx_surface_level_layer_stride,\
-     --wrap=lg1xx_surface_clear_zs_region_strided,--wrap=lg1xx_surface_mip_generate_layer,--wrap=usleep";
-const LAYOUT_C_SYMBOL: &str = "lg1xx_surface_c_side";
-const RUST_CALLS: [&str; 4] = [
+     --wrap=lg1xx_surface_clear_zs_region_strided,--wrap=lg1xx_surface_mip_generate_layer,--wrap=usleep,\
+     --wrap=lg1xx_texture_format_mapped,--wrap=lg1xx_texture_format_spec_note,\
+     --wrap=lg1xx_texture_image_format,--wrap=lg1xx_texture_srd_format,--wrap=lg1xx_texture_wrap,\
+     --wrap=lg1xx_texture_filter,--wrap=lg1xx_texture_last_level,\
+     --wrap=lg1xx_texture_mip_filter_word2,--wrap=lg1xx_texture_xy_filter_word2,\
+     --wrap=lg1xx_texture_pow2_pad";
+const C_SYMBOLS: [&str; 2] = ["lg1xx_surface_c_side", "lg1xx_tex_format_specs"];
+const SURFACE_CALLS: &[&str] = &[
     "lg1xx_rs_clear_zs_region_strided",
     "lg1xx_rs_mip_generate_layer",
     "lg1xx_rs_resource_level_layer_stride",
     "lg1xx_rs_resource_level_offset",
+];
+const TEXTURE_CALLS: &[&str] = &[
+    "lg1xx_rs_texture_filter",
+    "lg1xx_rs_texture_format_mapped",
+    "lg1xx_rs_texture_format_spec_note",
+    "lg1xx_rs_texture_image_format",
+    "lg1xx_rs_texture_last_level",
+    "lg1xx_rs_texture_mip_filter_word2",
+    "lg1xx_rs_texture_pow2_pad",
+    "lg1xx_rs_texture_srd_format",
+    "lg1xx_rs_texture_wrap",
+    "lg1xx_rs_texture_xy_filter_word2",
 ];
 
 struct Run {
@@ -33,11 +51,30 @@ impl Run {
     }
 }
 
-const RUNS: [Run; 18] = [
+const RUNS: [Run; 22] = [
     Run {
         mode: "layout-texture",
         env: &[],
-        calls: &["layout_offset_1 0x4000", "layout_offset_1 0x4000"],
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
     },
     Run {
         mode: "layout-texture",
@@ -46,12 +83,122 @@ const RUNS: [Run; 18] = [
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
             "layout_offset_1 0x4000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
         ],
     },
     Run {
         mode: "layout-texture",
-        env: &[("LG1XX_DRAW1_TEX", "1")],
-        calls: &["layout_offset_1 0x4000", "layout_offset_1 0x4000"],
+        env: &[("LG1XX_SAMP_FILTER", "0")],
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_tex_filter_1 0x1",
+            "layout_tex_filter_1 0x1",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+        ],
+    },
+    Run {
+        mode: "layout-texture",
+        env: &[("LG1XX_DRAW1_TEX", "1"), ("LG1XX_TRACE", "1")],
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_image_84 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mapped_84 0x1",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
+    },
+    Run {
+        mode: "layout-texture",
+        env: &[("LG1XX_DRAW1_TEX_MUBUF", "1")],
+        calls: &["layout_tex_srd_84 0x50fac"],
+    },
+    Run {
+        mode: "layout-texture-z16",
+        env: &[],
+        calls: &[
+            "layout_offset_1 0x2000",
+            "layout_offset_1 0x2000",
+            "layout_tex_image_269 0x1500000000",
+            "layout_tex_image_269 0x1500000000",
+            "layout_tex_image_269 0x1500000000",
+            "layout_tex_image_269 0x1500000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_mip_filter_1 0x8000000",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_3 0x3",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_wrap_4 0x4",
+            "layout_tex_xy_filter_1 0x400000",
+            "layout_tex_xy_filter_1 0x400000",
+        ],
+    },
+    Run {
+        mode: "layout-texture-depth",
+        env: &[("LG1XX_TRACE", "1"), ("LG1XX_SAMP_FILTER", "0")],
+        calls: &[
+            "layout_offset_1 0x4000",
+            "layout_offset_1 0x4000",
+            "layout_tex_filter_2 0x0",
+            "layout_tex_filter_2 0x0",
+            "layout_tex_image_277 0xa00000000",
+            "layout_tex_image_277 0xa00000000",
+            "layout_tex_image_277 0xa00000000",
+            "layout_tex_image_277 0xa00000000",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_last_level_66307 0x2",
+            "layout_tex_mapped_277 0x0",
+            "layout_tex_mip_filter_2 0x0",
+            "layout_tex_mip_filter_2 0x0",
+            "layout_tex_note_277 0x38221e8f76c6c268",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_pow2_pad_3 0x1",
+            "layout_tex_wrap_0 0x0",
+            "layout_tex_wrap_0 0x0",
+            "layout_tex_wrap_0 0x0",
+            "layout_tex_wrap_0 0x0",
+            "layout_tex_wrap_0 0x0",
+            "layout_tex_wrap_0 0x0",
+        ],
     },
     Run {
         mode: "layout-clear-level",
@@ -329,13 +476,13 @@ const RUNS: [Run; 18] = [
     },
 ];
 
-/// Compiles the route driver and the C definitions of the four shim functions.
+/// Compiles the route driver and the C definitions of the shim functions.
 pub(super) fn compile_objects(
     paths: &Paths,
     flags: &[String],
     sources: &Path,
     objects: &Path,
-) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+) -> Result<(PathBuf, [PathBuf; 2]), Box<dyn Error>> {
     let build = |name: &str, body: &str| -> Result<PathBuf, Box<dyn Error>> {
         let source = sources.join(name);
         let object = objects.join(name).with_extension("o");
@@ -343,14 +490,25 @@ pub(super) fn compile_objects(
         compile(paths, TARGET, flags, NO_EXTRA_FLAGS, &source, &object)?;
         Ok(object)
     };
+    let texture = objects.join("lg1xx_texture.o");
+    let source = paths
+        .repo
+        .join(OVERLAY_DIR)
+        .join(DRV_DIR)
+        .join("lg1xx_texture.c");
+    compile(paths, TARGET, flags, NO_EXTRA_FLAGS, &source, &texture)?;
     Ok((
         build("winsys_layout.c", include_str!("../../winsys_layout.c"))?,
-        build("winsys_layout_c.c", include_str!("../../winsys_layout_c.c"))?,
+        [
+            build("winsys_layout_c.c", include_str!("../../winsys_layout_c.c"))?,
+            texture,
+        ],
     ))
 }
 
-/// Compares the calls of each helper in call order. C leaves the order between the
-/// offset and stride helpers open in the depth clear.
+/// Compares the calls of each surface helper in call order, and the texture calls
+/// sorted. C leaves the order between the offset and stride helpers open in the
+/// depth clear, and between the texture calls in one argument list.
 fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
     let mut calls: Vec<&str> = record
         .lines()
@@ -359,6 +517,11 @@ fn check_calls(record: &str, expected: &[&str]) -> Result<(), String> {
         .collect();
     calls.sort_by_key(|call| {
         (
+            if call.starts_with("layout_tex_") {
+                *call
+            } else {
+                ""
+            },
             call.starts_with("layout_clear_") || call.starts_with("layout_mip_"),
             call.starts_with("layout_stride_"),
         )
@@ -380,16 +543,16 @@ fn check_run(paths: &Paths, work: &Path, binary: &Path, run: &Run) -> Result<(),
     Ok(check_calls(&text, run.calls)?)
 }
 
-/// Fails unless Mesa's shim object calls the four Rust helpers.
-fn check_shim(paths: &Paths) -> Result<(), Box<dyn Error>> {
+/// Fails unless Mesa's shim object calls each Rust helper.
+fn check_shim(paths: &Paths, shim: &str, calls: &[&str]) -> Result<(), Box<dyn Error>> {
     let object = paths
         .repo
         .join(MESA_BUILD)
-        .join(mesa::surface_shim_object());
+        .join(mesa::driver_shim_object(shim));
     let mut nm = Command::new(TARGET.nm(paths));
     nm.arg("--undefined-only").arg(&object);
     let listing = String::from_utf8(capture_stdout(nm)?)?;
-    for call in RUST_CALLS {
+    for &call in calls {
         if !listing
             .lines()
             .any(|line| line.split_whitespace().last() == Some(call))
@@ -401,9 +564,12 @@ fn check_shim(paths: &Paths) -> Result<(), Box<dyn Error>> {
 }
 
 pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(), Box<dyn Error>> {
-    check_side(paths, TARGET, c, LAYOUT_C_SYMBOL, RUST_SIDE_SYMBOL)?;
-    check_side(paths, TARGET, rust, RUST_SIDE_SYMBOL, LAYOUT_C_SYMBOL)?;
-    check_shim(paths)?;
+    for symbol in C_SYMBOLS {
+        check_side(paths, TARGET, c, symbol, RUST_SIDE_SYMBOL)?;
+        check_side(paths, TARGET, rust, RUST_SIDE_SYMBOL, symbol)?;
+    }
+    check_shim(paths, SURFACE_SHIM, SURFACE_CALLS)?;
+    check_shim(paths, TEXTURE_SHIM, TEXTURE_CALLS)?;
     let mut errors = Vec::new();
     for binary in [c, rust] {
         for run in &RUNS {
@@ -421,7 +587,7 @@ pub(super) fn run(paths: &Paths, work: &Path, c: &Path, rust: &Path) -> Result<(
         return Err(errors.join("\n").into());
     }
     eprintln!(
-        "winsys-difftest: Gallium mip layout, mip downscale, depth clear and texture access calls match on LoongArch ({} routes)",
+        "winsys-difftest: Gallium mip layout, mip downscale, depth clear, texture access and texture mapping calls match on LoongArch ({} routes)",
         RUNS.len()
     );
     Ok(())
@@ -433,7 +599,8 @@ mod tests {
 
     #[test]
     fn check_calls_keeps_the_order_within_a_helper() {
-        let record = "ioctl CREATE x\nobs layout_clear_size 0x8\nobs layout_stride_0 0x2\n\
+        let record = "ioctl CREATE x\nobs layout_tex_wrap_4 0x4\nobs layout_clear_size 0x8\n\
+                      obs layout_tex_wrap_2 0x2\nobs layout_stride_0 0x2\n\
                       obs layout_offset_1 0x4\n\
                       obs other 0x9\nobs layout_offset_0 0x0\n";
         let calls = [
@@ -441,10 +608,19 @@ mod tests {
             "layout_offset_0 0x0",
             "layout_stride_0 0x2",
             "layout_clear_size 0x8",
+            "layout_tex_wrap_2 0x2",
+            "layout_tex_wrap_4 0x4",
         ];
         check_calls(record, &calls).unwrap();
-        assert!(check_calls(record, &[calls[1], calls[0], calls[2], calls[3]]).is_err());
-        assert!(check_calls(record, &calls[..3]).is_err());
+        for (at, other) in [(0, calls[1]), (5, "layout_tex_wrap_4 0x2")] {
+            let mut wrong = calls;
+            wrong[at] = other;
+            assert!(check_calls(record, &wrong).is_err());
+        }
+        let mut swapped = calls;
+        swapped.swap(0, 1);
+        assert!(check_calls(record, &swapped).is_err());
+        assert!(check_calls(record, &calls[..5]).is_err());
         assert!(check_calls("", &calls).is_err());
     }
 }

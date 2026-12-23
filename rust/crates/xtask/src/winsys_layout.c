@@ -7,7 +7,9 @@
 #include "pipe/p_state.h"
 #include "util/u_inlines.h"
 #include "lg1xx_screen.h"
+#include "lg1xx_state.h"
 #include "lg1xx_surface.h"
+#include "lg1xx_texture.h"
 #include "winsys_fake_kernel.h"
 
 int run_layout(struct pipe_context *ctx, const char *mode);
@@ -20,12 +22,40 @@ __typeof__(lg1xx_surface_clear_zs_region_strided) __real_lg1xx_surface_clear_zs_
 __typeof__(lg1xx_surface_mip_generate_layer) __real_lg1xx_surface_mip_generate_layer,
    __wrap_lg1xx_surface_mip_generate_layer;
 
+__typeof__(lg1xx_texture_format_mapped) __real_lg1xx_texture_format_mapped,
+   __wrap_lg1xx_texture_format_mapped;
+__typeof__(lg1xx_texture_format_spec_note) __real_lg1xx_texture_format_spec_note,
+   __wrap_lg1xx_texture_format_spec_note;
+__typeof__(lg1xx_texture_image_format) __real_lg1xx_texture_image_format,
+   __wrap_lg1xx_texture_image_format;
+__typeof__(lg1xx_texture_srd_format) __real_lg1xx_texture_srd_format,
+   __wrap_lg1xx_texture_srd_format;
+__typeof__(lg1xx_texture_wrap) __real_lg1xx_texture_wrap, __wrap_lg1xx_texture_wrap;
+__typeof__(lg1xx_texture_filter) __real_lg1xx_texture_filter, __wrap_lg1xx_texture_filter;
+__typeof__(lg1xx_texture_last_level) __real_lg1xx_texture_last_level,
+   __wrap_lg1xx_texture_last_level;
+__typeof__(lg1xx_texture_mip_filter_word2) __real_lg1xx_texture_mip_filter_word2,
+   __wrap_lg1xx_texture_mip_filter_word2;
+__typeof__(lg1xx_texture_xy_filter_word2) __real_lg1xx_texture_xy_filter_word2,
+   __wrap_lg1xx_texture_xy_filter_word2;
+__typeof__(lg1xx_texture_pow2_pad) __real_lg1xx_texture_pow2_pad, __wrap_lg1xx_texture_pow2_pad;
+
 static uint64_t
-observe(const char *kind, unsigned level, uint64_t value)
+hash_bytes(const uint8_t *bytes, uint64_t size)
+{
+   uint64_t hash = 0xcbf29ce484222325ull;
+
+   for (uint64_t j = 0; j < size; j++)
+      hash = (hash ^ bytes[j]) * 0x100000001b3ull;
+   return hash;
+}
+
+static uint64_t
+observe(const char *kind, unsigned argument, uint64_t value)
 {
    char name[32];
 
-   snprintf(name, sizeof(name), "layout_%s_%u", kind, level);
+   snprintf(name, sizeof(name), "layout_%s_%u", kind, argument);
    fake_kernel_observe(name, value);
    return value;
 }
@@ -84,6 +114,74 @@ __wrap_lg1xx_surface_mip_generate_layer(uint8_t *map, uint64_t map_size,
                                            dst_offset, dst_stride, dw, dh, format);
 }
 
+bool
+__wrap_lg1xx_texture_format_mapped(unsigned pipe_fmt)
+{
+   return observe("tex_mapped", pipe_fmt, __real_lg1xx_texture_format_mapped(pipe_fmt));
+}
+
+const char *
+__wrap_lg1xx_texture_format_spec_note(unsigned pipe_fmt)
+{
+   const char *note = __real_lg1xx_texture_format_spec_note(pipe_fmt);
+
+   observe("tex_note", pipe_fmt, hash_bytes((const uint8_t *)note, strlen(note) + 1));
+   return note;
+}
+
+void
+__wrap_lg1xx_texture_image_format(enum pipe_format fmt, uint32_t *out_dfmt, uint32_t *out_nfmt)
+{
+   __real_lg1xx_texture_image_format(fmt, out_dfmt, out_nfmt);
+   observe("tex_image", fmt, (uint64_t)*out_dfmt << 32 | *out_nfmt);
+}
+
+uint32_t
+__wrap_lg1xx_texture_srd_format(enum pipe_format fmt)
+{
+   return observe("tex_srd", fmt, __real_lg1xx_texture_srd_format(fmt));
+}
+
+uint32_t
+__wrap_lg1xx_texture_wrap(enum pipe_tex_wrap w)
+{
+   return observe("tex_wrap", w, __real_lg1xx_texture_wrap(w));
+}
+
+uint32_t
+__wrap_lg1xx_texture_filter(const struct pipe_sampler_state *s)
+{
+   return observe("tex_filter", s ? s->min_img_filter : 2, __real_lg1xx_texture_filter(s));
+}
+
+unsigned
+__wrap_lg1xx_texture_last_level(const struct pipe_sampler_view *view)
+{
+   return observe("tex_last_level",
+                  view->u.tex.first_level << 16 | view->u.tex.last_level << 8 |
+                     view->texture->last_level,
+                  __real_lg1xx_texture_last_level(view));
+}
+
+uint32_t
+__wrap_lg1xx_texture_mip_filter_word2(enum pipe_tex_mipfilter mf)
+{
+   return observe("tex_mip_filter", mf, __real_lg1xx_texture_mip_filter_word2(mf));
+}
+
+uint32_t
+__wrap_lg1xx_texture_xy_filter_word2(enum pipe_tex_filter mag, enum pipe_tex_filter min)
+{
+   return observe("tex_xy_filter", mag << 1 | min,
+                  __real_lg1xx_texture_xy_filter_word2(mag, min));
+}
+
+uint32_t
+__wrap_lg1xx_texture_pow2_pad(const struct pipe_resource *tex)
+{
+   return observe("tex_pow2_pad", tex->last_level, __real_lg1xx_texture_pow2_pad(tex));
+}
+
 static bool counts_sleeps;
 static unsigned sleeps;
 int __real_usleep(useconds_t usec);
@@ -121,16 +219,6 @@ static const struct depth_route depth_routes[] = {
    { "layout-clear-narrow", PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 0, 0, PIPE_CLEAR_DEPTHSTENCIL,
      0, 0, 48, 64, 160, 0 },
 };
-
-static uint64_t
-hash_bytes(const uint8_t *bytes, uint64_t size)
-{
-   uint64_t hash = 0xcbf29ce484222325ull;
-
-   for (uint64_t j = 0; j < size; j++)
-      hash = (hash ^ bytes[j]) * 0x100000001b3ull;
-   return hash;
-}
 
 static int
 clear_depth(struct pipe_context *ctx, const struct depth_route *route)
@@ -414,11 +502,11 @@ generate_mipmap(struct pipe_context *ctx, enum pipe_format view_format)
 }
 
 static struct pipe_resource *
-create_color(struct pipe_context *ctx)
+create_texture(struct pipe_context *ctx, enum pipe_format format)
 {
    const struct pipe_resource templ = {
       .target = PIPE_TEXTURE_2D,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .format = format,
       .width0 = 64,
       .height0 = 64,
       .depth0 = 1,
@@ -431,7 +519,7 @@ create_color(struct pipe_context *ctx)
 }
 
 static int
-draw_textured(struct pipe_context *ctx, struct pipe_resource *res)
+draw_textured(struct pipe_context *ctx, struct pipe_resource *res, bool with_sampler)
 {
    const struct pipe_sampler_view templ = {
       .format = res->format,
@@ -443,22 +531,40 @@ draw_textured(struct pipe_context *ctx, struct pipe_resource *res)
       .u.tex.first_level = 1,
       .u.tex.last_level = res->last_level,
    };
+   const struct pipe_sampler_state sampler_templ = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_MIRROR_REPEAT,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_BORDER,
+      .min_img_filter = PIPE_TEX_FILTER_LINEAR,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_LINEAR,
+   };
    const struct pipe_draw_info info = { .mode = MESA_PRIM_TRIANGLES, .instance_count = 1 };
    const struct pipe_draw_start_count_bias draw = { .count = 3 };
    struct pipe_sampler_view *view = ctx->create_sampler_view(ctx, res, &templ);
+   void *sampler = NULL;
 
    if (!view)
       return 22;
+   if (with_sampler) {
+      sampler = ctx->create_sampler_state(ctx, &sampler_templ);
+      ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 1, &sampler);
+   }
    ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
    ctx->draw_vbo(ctx, &info, 0, NULL, &draw, 1);
    ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 1, 0, NULL);
    pipe_sampler_view_reference(&view, NULL);
+   if (with_sampler) {
+      ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 1, (void *[]){ NULL });
+      ctx->delete_sampler_state(ctx, sampler);
+   }
    return 0;
 }
 
 int
 run_layout(struct pipe_context *ctx, const char *mode)
 {
+   enum pipe_format format = PIPE_FORMAT_R8G8B8A8_UNORM;
    struct pipe_resource *res;
    int result;
 
@@ -474,13 +580,17 @@ run_layout(struct pipe_context *ctx, const char *mode)
       return generate_mipmap(ctx, PIPE_FORMAT_R8G8B8A8_UINT);
    if (strcmp(mode, "layout-mipmap-2x1") == 0)
       return generate_mipmap(ctx, PIPE_FORMAT_R8G8_B8G8_422_UNORM);
-   if (strcmp(mode, "layout-texture") != 0)
+   if (strcmp(mode, "layout-texture-z16") == 0)
+      format = PIPE_FORMAT_Z16_UNORM;
+   else if (strcmp(mode, "layout-texture-depth") == 0)
+      format = PIPE_FORMAT_Z24X8_UNORM;
+   else if (strcmp(mode, "layout-texture") != 0)
       return 23;
-   res = create_color(ctx);
+   res = create_texture(ctx, format);
    if (!res)
       return 21;
 
-   result = draw_textured(ctx, res);
+   result = draw_textured(ctx, res, format != PIPE_FORMAT_Z24X8_UNORM);
    pipe_resource_reference(&res, NULL);
    return result;
 }

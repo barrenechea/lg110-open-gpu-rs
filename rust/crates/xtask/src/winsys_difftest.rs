@@ -21,6 +21,7 @@ const WINSYS_DIR: &str = "src/gallium/winsys/lg1xx/drm";
 const C_UNITS: [&str; 2] = ["lg1xx_winsys", "lg1xx_vamgr"];
 const SHIM: &str = "winsys_shim_rs";
 pub(super) const SURFACE_SHIM: &str = "surface_shim_rs";
+pub(super) const TEXTURE_SHIM: &str = "texture_shim_rs";
 pub(super) const CAPI_INCLUDE_DIR: &str = "crates/lg1xx-capi/include";
 const DIFFTEST_DIR: &str = "target/winsys-difftest";
 const CROSS_CARGO_SUBDIR: &str = "cargo";

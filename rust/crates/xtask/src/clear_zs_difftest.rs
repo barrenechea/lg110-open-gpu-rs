@@ -488,7 +488,6 @@ fn compare(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
             array_size: case.array_size,
             format: case.res_format,
             target: TARGET_2D,
-            last_level: 0,
         }
         .layout();
         let mut map = (0..MAP_BYTES).map(pattern).collect::<Vec<u8>>();

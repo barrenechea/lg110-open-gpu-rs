@@ -7,7 +7,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, SHIM, SURFACE_SHIM, Target, WINSYS_DIR, device_info,
+    CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, SHIM, SURFACE_SHIM, TEXTURE_SHIM, Target,
+    WINSYS_DIR, device_info,
 };
 use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
@@ -110,6 +111,7 @@ fn check_files(current: &str, stamp: &str) -> Result<(), Box<dyn Error>> {
 pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
     let shim = format!("{SHIM}.c");
     let surface_shim = format!("{SURFACE_SHIM}.c");
+    let texture_shim = format!("{TEXTURE_SHIM}.c");
     for (dir, name) in HEADERS.into_iter().chain([
         (WINSYS_DIR, "meson.build"),
         (WINSYS_DIR, shim.as_str()),
@@ -124,7 +126,10 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
         (DRV_DIR, "lg1xx_state_map.c"),
         (DRV_DIR, "lg1xx_state_map.h"),
         (DRV_DIR, "lg1xx_surface.h"),
+        (DRV_DIR, "lg1xx_texture.c"),
+        (DRV_DIR, "lg1xx_texture.h"),
         (DRV_DIR, surface_shim.as_str()),
+        (DRV_DIR, texture_shim.as_str()),
     ]) {
         let read = |root: &str| {
             let path = paths.repo.join(root).join(dir).join(name);
@@ -141,8 +146,8 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
         .map_err(|e| format!("{}: {e}", db.display()).into())
 }
 
-pub(super) fn surface_shim_object() -> String {
-    format!("{DRV_DIR}/liblg1xx.a.p/{SURFACE_SHIM}.c.o")
+pub(super) fn driver_shim_object(shim: &str) -> String {
+    format!("{DRV_DIR}/liblg1xx.a.p/{shim}.c.o")
 }
 
 fn extract(paths: &Paths, entries: &[Value]) -> Result<Vec<String>, Box<dyn Error>> {
@@ -364,7 +369,14 @@ mod tests {
         let paths = Paths::locate().unwrap();
         let winsys_shim = fixture(&paths, SHIM);
         let objects = [
-            (format!("{DRV_DIR}/{SURFACE_SHIM}.c"), surface_shim_object()),
+            (
+                format!("{DRV_DIR}/{SURFACE_SHIM}.c"),
+                driver_shim_object(SURFACE_SHIM),
+            ),
+            (
+                format!("{DRV_DIR}/{TEXTURE_SHIM}.c"),
+                driver_shim_object(TEXTURE_SHIM),
+            ),
             (
                 format!("{WINSYS_DIR}/{SHIM}.c"),
                 winsys_shim["output"].as_str().unwrap().to_owned(),

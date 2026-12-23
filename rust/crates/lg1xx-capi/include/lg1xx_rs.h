@@ -109,6 +109,10 @@
  * convert one texel, so the format conversion stays Mesa's and Rust never touches
  * the map.
  *
+ * Unit 37 adds the texture and sampler format mapping, mirroring the ten C
+ * functions of lg1xx_texture.c. The caller reads the Gallium structs and handles
+ * their NULL cases.
+ *
  * A device handle is the owned pointer lg1xx_rs_device_new returned, valid
  * until its lg1xx_rs_device_destroy, or a borrowed pointer an accessor returns
  * (lg1xx_rs_bo_winsys, lg1xx_rs_ctx_winsys), valid while the object it came
@@ -715,6 +719,29 @@ lg1xx_rs_mip_generate_layer(uint64_t map_size, uint32_t block_size,
                             uint32_t dw, uint32_t dh,
                             lg1xx_rs_texel_read read, lg1xx_rs_texel_write write,
                             void *data);
+
+/* format is an enum pipe_format value. */
+bool lg1xx_rs_texture_format_mapped(uint32_t format);
+
+/* Return a static string, never NULL. */
+const char *lg1xx_rs_texture_format_spec_note(uint32_t format);
+
+/* A format without a verified mapping, or a NULL pointer, writes neither value.
+ * Each pointer is NULL or points to an initialized uint32_t. The two must not
+ * overlap. */
+void lg1xx_rs_texture_image_format(uint32_t format, uint32_t *data_format,
+                                   uint32_t *num_format);
+uint32_t lg1xx_rs_texture_srd_format(uint32_t format);
+uint32_t lg1xx_rs_texture_wrap(uint32_t wrap);
+uint32_t lg1xx_rs_texture_filter(uint32_t min_img_filter);
+
+/* first and last are the levels of the view. resource_last is the last level of
+ * its texture, or UINT8_MAX for a view without one. */
+uint32_t lg1xx_rs_texture_last_level(uint8_t first, uint8_t last,
+                                     uint8_t resource_last);
+uint32_t lg1xx_rs_texture_mip_filter_word2(uint32_t mip_filter);
+uint32_t lg1xx_rs_texture_xy_filter_word2(uint32_t mag, uint32_t min);
+uint32_t lg1xx_rs_texture_pow2_pad(uint8_t resource_last);
 
 #ifdef __cplusplus
 }
