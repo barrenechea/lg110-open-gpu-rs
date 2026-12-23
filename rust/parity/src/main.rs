@@ -27,12 +27,6 @@
 //! words <count> <w0> <w1> ...
 //! regs <num_sgprs> <num_vgprs>
 //! ```
-//!
-//! Deserialization runs `nir_validate_shader` inside `nir_deserialize`
-//! (`nir_serialize.c:2391`), which aborts on a shape that fails validation.
-//! The seed corpus shapes are minimal hand-built shaders that do not pass it,
-//! so the xtask sets `NIR_DEBUG=novalidate` for both halves. Validation is
-//! read-only, so the deserialized graph and the dwords are unchanged.
 
 use std::ffi::c_void;
 

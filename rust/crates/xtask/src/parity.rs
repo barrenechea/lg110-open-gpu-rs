@@ -9,19 +9,10 @@
 //! agree on 100% of the corpus. `cargo xtask corpus-capture` regenerates the
 //! blobs and the manifest from the seed fixtures.
 //!
-//! The corpus starts from the p4 test fixture shapes and the serialized-NIR
-//! replay path over the ACO path (`RUST_PORT.md` 6.2, unit 13z-ii). The
-//! driver-produced half (glmark2-es2, CORNER, SHOW captured through the driver
-//! under `LG1XX_DUMP_NIR`) lands with the meson wiring unit, because the crate is
-//! not yet wired into the Mesa build and the driver capture needs that wiring.
-//! That gap is recorded in `RUST_PORT.md`, a gap and not a defect.
-//!
 //! Both halves deserialize the same checked-in blob with the zeroed-options form
 //! the driver replay uses (`lg1xx_nir_load`, `lg1xx_compiler.c:1020` to `:1069`),
 //! so the two sides are driven from one value and a divergence is a real compiler
-//! difference, not a harness artifact. The seed shapes are minimal hand-built
-//! shaders that do not pass `nir_validate_shader`, so `NIR_DEBUG=novalidate` is
-//! set for both halves. Validation is read-only and the dwords are unchanged.
+//! difference, not a harness artifact.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -29,6 +20,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::mesa_flags::{DRIVER_C, DRIVER_CXX, driver_flags};
 use crate::{Paths, capture_stdout, cargo, gen_isa, run_command};
 
 /// The corpus directory under the workspace, `rust/corpus`.
@@ -44,28 +36,56 @@ const PARITY_TOOL_DIR: &str = "target/parity";
 /// The C++ tool source, shared by the capture and replay modes.
 const PARITY_TOOL_SRC: &str = include_str!("parity_tool.cpp");
 
-/// One seed fixture: the name of its blob, the `attr_src_formats` both
-/// compilers receive and the env knobs to set for the run. The C++ tool source
-/// builds the same names, and a test pins the two lists agree. One owner for
-/// the manifest metadata.
+/// One seed fixture. The C++ tool source builds the same names, and a test pins
+/// the two lists agree.
 struct Fixture {
     name: &'static str,
     attr_src_formats: &'static [u32],
     knobs: &'static [(&'static str, &'static str)],
+    passes_nir_validation: bool,
 }
 
-/// The seed corpus. The p4 trivial shapes, both stages, one empty block each.
-/// The driver-produced corpus lands with the meson wiring unit.
+impl Fixture {
+    fn blob(&self) -> String {
+        format!("{}{BLOB_EXT}", self.name)
+    }
+
+    fn formats(&self) -> String {
+        self.attr_src_formats
+            .iter()
+            .map(|format| format!("{format:x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+const PIPE_FORMAT_R32G32B32_FLOAT: u32 = 23;
+const PIPE_FORMAT_R32G32_FLOAT: u32 = 22;
+
 const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "p4-trivial-vs",
         attr_src_formats: &[],
         knobs: &[],
+        passes_nir_validation: false,
     },
     Fixture {
         name: "p4-trivial-fs",
         attr_src_formats: &[],
         knobs: &[],
+        passes_nir_validation: false,
+    },
+    Fixture {
+        name: "alu-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
+        knobs: &[],
+        passes_nir_validation: true,
+    },
+    Fixture {
+        name: "alu-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        passes_nir_validation: true,
     },
 ];
 
@@ -74,6 +94,7 @@ pub(crate) const MESA_SRC: &str = "build/trees/mesa-lg1xx-src";
 pub(crate) const MESA_BUILD: &str = "build/trees/mesa-lg1xx-build";
 pub(crate) const MESA_C_DEFINES: &[&str] = &[
     "-DHAVE_ENDIAN_H",
+    "-DHAVE_FUNC_ATTRIBUTE_PACKED",
     "-DHAVE_PTHREAD",
     "-DHAVE_STRUCT_TIMESPEC",
 ];
@@ -116,91 +137,42 @@ fn build_parity_tool(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
     std::fs::write(&src, PARITY_TOOL_SRC)?;
 
     let drv = paths.repo.join(MESA_SRC).join(DRV_DIR);
-    let cxx = paths.cross_tool(Paths::CROSS_GXX);
-    let cc = paths.cross_gcc();
-    let incs = include_args(&paths.repo);
-    let mut defs = vec!["-DLG1XX_HAVE_NIR"];
-    defs.extend(MESA_C_DEFINES);
+    let c = (paths.cross_gcc(), driver_flags(paths, DRIVER_C)?);
+    let cxx = (
+        paths.cross_tool(Paths::CROSS_GXX),
+        driver_flags(paths, DRIVER_CXX)?,
+    );
 
-    let mut objects: Vec<PathBuf> = Vec::new();
-    for unit in ACO_UNITS {
-        let obj = dir.join(format!("{unit}.o"));
-        compile(
-            &cxx,
-            true,
-            &defs,
-            &incs,
-            &drv.join("lg1xx_aco").join(format!("{unit}.cpp")),
-            &obj,
-        )?;
-        objects.push(obj);
+    let mut sources: Vec<PathBuf> = ACO_UNITS
+        .iter()
+        .map(|unit| drv.join("lg1xx_aco").join(format!("{unit}.cpp")))
+        .collect();
+    sources.extend([drv.join(ACO_ISEL), drv.join(ENCODER_C), src]);
+    let mut objects = Vec::new();
+    for source in sources {
+        let object = dir
+            .join(source.file_name().ok_or("source without a name")?)
+            .with_extension("o");
+        let (compiler, flags) = if source.extension().is_some_and(|ext| ext == "c") {
+            &c
+        } else {
+            &cxx
+        };
+        let mut command = Command::new(compiler);
+        command
+            .current_dir(paths.repo.join(MESA_BUILD))
+            .args(flags)
+            .arg("-c")
+            .arg(source)
+            .arg("-o")
+            .arg(&object);
+        run_command(command)?;
+        objects.push(object);
     }
-    let isel_obj = dir.join("isel.o");
-    compile(&cxx, true, &defs, &incs, &drv.join(ACO_ISEL), &isel_obj)?;
-    objects.push(isel_obj);
-    let encoder_obj = dir.join("encoder.o");
-    compile(&cc, false, &defs, &incs, &drv.join(ENCODER_C), &encoder_obj)?;
-    objects.push(encoder_obj);
-    let tool_obj = dir.join("parity_tool.o");
-    compile(&cxx, true, &defs, &incs, &src, &tool_obj)?;
-    objects.push(tool_obj);
 
     let bin = dir.join("parity-tool");
-    link(&cxx, &objects, &paths.repo.join(MESA_BUILD), &bin)?;
+    link(&cxx.0, &objects, &paths.repo.join(MESA_BUILD), &bin)?;
     Ok(bin)
-}
-
-/// The `-I` flags for the Mesa source and build trees and the driver dir, the
-/// include set the slice 13z-ii probe used.
-fn include_args(repo: &Path) -> Vec<String> {
-    let mesa_src = repo.join(MESA_SRC);
-    let mesa_build = repo.join(MESA_BUILD);
-    let incs = [
-        mesa_src.join("src"),
-        mesa_src.join("src/compiler"),
-        mesa_src.join("src/compiler/nir"),
-        mesa_src.join("src/util"),
-        mesa_src.join("include"),
-        mesa_build.join("src"),
-        mesa_build.join("src/compiler"),
-        mesa_build.join("src/compiler/nir"),
-        mesa_build.join("src/compiler/glsl"),
-        mesa_build.join("src/util"),
-        mesa_build.join("src/util/format"),
-        mesa_build.join("src/c11"),
-        mesa_build.join("include"),
-        mesa_src.join(DRV_DIR),
-    ];
-    let mut args = Vec::new();
-    for inc in incs {
-        args.push("-I".to_string());
-        args.push(inc.to_string_lossy().into_owned());
-    }
-    args
-}
-
-/// Compiles one source file with the cross tool, C++ or C.
-fn compile(
-    tool: &Path,
-    cxx: bool,
-    defs: &[&str],
-    incs: &[String],
-    src: &Path,
-    obj: &Path,
-) -> Result<(), Box<dyn Error>> {
-    let mut command = Command::new(tool);
-    if cxx {
-        command.arg("-std=c++17");
-    }
-    command
-        .args(defs)
-        .args(incs)
-        .arg("-c")
-        .arg(src)
-        .arg("-o")
-        .arg(obj);
-    run_command(command)?;
-    Ok(())
 }
 
 /// Links the objects against the dev env cross libnir and its dependencies,
@@ -257,7 +229,7 @@ fn capture_fresh(paths: &Paths, tool: &Path) -> Result<Vec<Captured>, Box<dyn Er
 
     let mut captures = Vec::new();
     for fixture in FIXTURES {
-        let blob = format!("{}{}", fixture.name, BLOB_EXT);
+        let blob = fixture.blob();
         let path = scratch.join(&blob);
         let bytes =
             std::fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
@@ -351,16 +323,10 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let rust_replay = build_rust_replay(paths)?;
 
     let mut mismatches = 0;
-    for entry in entries {
-        let name = entry["name"].as_str().ok_or("entry without a name")?;
-        let blob = entry["blob"]
-            .as_str()
-            .ok_or_else(|| format!("{name}: entry without a blob"))?;
-        let formats = format_formats(&entry["attr_src_formats"])?;
-        let knobs = read_knobs(entry)?;
-
-        let cxx_out = run_replay(&tool, paths, &corpus.join(blob), &formats, &knobs)?;
-        let rs_out = run_replay(&rust_replay, paths, &corpus.join(blob), &formats, &knobs)?;
+    for fixture in FIXTURES {
+        let name = fixture.name;
+        let cxx_out = run_replay(&tool, paths, &corpus, fixture)?;
+        let rs_out = run_replay(&rust_replay, paths, &corpus, fixture)?;
 
         if replays_agree(&cxx_out, &rs_out) {
             eprintln!("  {name}: parity");
@@ -405,14 +371,14 @@ fn check_corpus_fresh(paths: &Paths, tool: &Path) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// Both halves run with validation off, since the seed shapes fail
-/// `nir_validate_shader` and `nir_deserialize` aborts on failure
-/// (`nir_serialize.c:2391`). Validation is read-only, so the dwords are
-/// unchanged.
-fn replay_env(command: &mut Command, knobs: &[(&str, &str)]) {
+/// `nir_deserialize` validates and aborts on failure (`nir_serialize.c:2391`),
+/// and the empty p4 shapes fail. Validation is read-only.
+fn replay_env(command: &mut Command, fixture: &Fixture) {
     clean_env(command);
-    command.env("NIR_DEBUG", "novalidate");
-    for (name, value) in knobs {
+    if !fixture.passes_nir_validation {
+        command.env("NIR_DEBUG", "novalidate");
+    }
+    for (name, value) in fixture.knobs {
         command.env(name, value);
     }
 }
@@ -420,13 +386,13 @@ fn replay_env(command: &mut Command, knobs: &[(&str, &str)]) {
 fn run_replay(
     bin: &Path,
     paths: &Paths,
-    blob: &Path,
-    formats: &str,
-    knobs: &[(&str, &str)],
+    corpus: &Path,
+    fixture: &Fixture,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut command = paths.qemu_command(bin);
-    replay_env(&mut command, knobs);
-    command.arg(blob);
+    replay_env(&mut command, fixture);
+    command.arg(corpus.join(fixture.blob()));
+    let formats = fixture.formats();
     if !formats.is_empty() {
         command.arg(formats);
     }
@@ -473,42 +439,6 @@ fn rust_link_flags(paths: &Paths) -> String {
         flags.push(format!("-l{lib}"));
     }
     flags.join(" ")
-}
-
-/// Renders the `attr_src_formats` array as the comma-separated lowercase hex
-/// the C++ tool parses. An absent field is no formats. A present-but-non-array
-/// field or a non-numeric element is an error, matching `read_knobs`.
-fn format_formats(value: &Value) -> Result<String, String> {
-    if value.is_null() {
-        return Ok(String::new());
-    }
-    let formats = value.as_array().ok_or("attr_src_formats is not an array")?;
-    let mut parts = Vec::new();
-    for item in formats {
-        let number = item
-            .as_u64()
-            .ok_or("attr_src_formats entry is not a number")?;
-        parts.push(format!("{number:x}"));
-    }
-    Ok(parts.join(","))
-}
-
-/// Reads the `knobs` manifest array into (name, value) pairs, treating an
-/// absent field as no knobs and a present-but-non-array field or a malformed
-/// pair as an error, the same strictness `format_formats` applies.
-fn read_knobs(entry: &Value) -> Result<Vec<(&str, &str)>, Box<dyn Error>> {
-    let knobs = &entry["knobs"];
-    if knobs.is_null() {
-        return Ok(Vec::new());
-    }
-    let knobs = knobs.as_array().ok_or("knobs is not an array")?;
-    let mut out = Vec::new();
-    for knob in knobs {
-        let name = knob[0].as_str().ok_or("knob without a name")?;
-        let value = knob[1].as_str().ok_or("knob without a value")?;
-        out.push((name, value));
-    }
-    Ok(out)
 }
 
 fn decimal(field: &str) -> Option<u32> {
@@ -567,25 +497,18 @@ fn check_entry_metadata(entry: &Value, fixture: &Fixture) -> Result<(), Box<dyn 
     let blob = entry["blob"]
         .as_str()
         .ok_or_else(|| format!("{name}: entry without a blob"))?;
-    let want_blob = format!("{}{}", fixture.name, BLOB_EXT);
+    let want_blob = fixture.blob();
     if blob != want_blob {
         return Err(format!("{name}: manifest blob {blob}, fixtures {want_blob}").into());
     }
-    let manifest_formats = format_formats(&entry["attr_src_formats"])?;
-    let fixture_formats = format_formats(&serde_json::to_value(fixture.attr_src_formats)?)?;
-    if manifest_formats != fixture_formats {
-        return Err(format!(
-            "{name}: manifest attr_src_formats {manifest_formats}, fixtures {fixture_formats}"
-        )
-        .into());
-    }
-    let manifest_knobs = read_knobs(entry)?;
-    let fixture_knobs = fixture.knobs;
-    if manifest_knobs != fixture_knobs {
-        return Err(format!(
-            "{name}: manifest knobs {manifest_knobs:?}, fixtures {fixture_knobs:?}"
-        )
-        .into());
+    for (field, want) in [
+        ("attr_src_formats", json!(fixture.attr_src_formats)),
+        ("knobs", json!(fixture.knobs)),
+    ] {
+        let got = &entry[field];
+        if *got != want {
+            return Err(format!("{name}: manifest {field} {got}, fixtures {want}").into());
+        }
     }
     Ok(())
 }
@@ -624,7 +547,7 @@ mod tests {
             };
             let stage_field = &after_name[comma + 1..];
             let stage = stage_field
-                .find('}')
+                .find([',', '}'])
                 .map_or(stage_field, |end| &stage_field[..end])
                 .trim();
             fixtures.push((name, stage));
@@ -643,8 +566,20 @@ mod tests {
             vec![
                 ("p4-trivial-vs", "MESA_SHADER_VERTEX"),
                 ("p4-trivial-fs", "MESA_SHADER_FRAGMENT"),
+                ("alu-vs", "MESA_SHADER_VERTEX"),
+                ("alu-fs", "MESA_SHADER_FRAGMENT"),
             ]
         );
+    }
+
+    #[test]
+    fn pipe_formats_match_the_cpp_tool_source() {
+        for assertion in [
+            format!("PIPE_FORMAT_R32G32B32_FLOAT == {PIPE_FORMAT_R32G32B32_FLOAT});"),
+            format!("PIPE_FORMAT_R32G32_FLOAT == {PIPE_FORMAT_R32G32_FLOAT});"),
+        ] {
+            assert!(PARITY_TOOL_SRC.contains(&assertion), "{assertion}");
+        }
     }
 
     #[test]
@@ -663,43 +598,28 @@ mod tests {
     }
 
     #[test]
-    fn format_formats_renders_a_hex_list() {
-        let entry = json!({ "attr_src_formats": [16, 32] });
-        assert_eq!(format_formats(&entry["attr_src_formats"]).unwrap(), "10,20");
-        let absent = json!({});
-        assert_eq!(format_formats(&absent["attr_src_formats"]).unwrap(), "");
-        let non_numeric = json!({ "attr_src_formats": [16, "zz"] });
-        assert!(format_formats(&non_numeric["attr_src_formats"]).is_err());
-        let not_an_array = json!({ "attr_src_formats": 16 });
-        assert!(format_formats(&not_an_array["attr_src_formats"]).is_err());
-    }
-
-    #[test]
-    fn read_knobs_errors_on_a_non_array() {
-        let non_array = json!({ "knobs": 5 });
-        assert!(read_knobs(&non_array).is_err());
-    }
-
-    #[test]
-    fn read_knobs_reads_a_pair_list() {
-        let entry = json!({ "knobs": [["LG1XX_VTF", "1"]] });
-        assert_eq!(read_knobs(&entry).unwrap(), vec![("LG1XX_VTF", "1")]);
-        let empty = json!({});
-        assert_eq!(read_knobs(&empty).unwrap(), Vec::<(&str, &str)>::new());
-    }
-
-    #[test]
     fn replay_uses_only_explicit_knobs() {
-        let mut command = Command::new("env");
-        command.arg("-0").env("LG1XX_FS_UBO_FIX", "0");
-        replay_env(&mut command, &[("LG1XX_VTF", "1")]);
-        let output = capture_stdout(command).unwrap();
-        let mut vars: Vec<_> = output
-            .split(|b| *b == 0)
-            .filter(|line| !line.is_empty() && !line.starts_with(b"PATH="))
-            .collect();
-        vars.sort_unstable();
-        assert_eq!(vars, [b"LG1XX_VTF=1".as_slice(), b"NIR_DEBUG=novalidate"]);
+        for (passes_nir_validation, expected) in [
+            (true, vec![b"LG1XX_VTF=1".as_slice()]),
+            (false, vec![b"LG1XX_VTF=1", b"NIR_DEBUG=novalidate"]),
+        ] {
+            let fixture = Fixture {
+                name: "x",
+                attr_src_formats: &[],
+                knobs: &[("LG1XX_VTF", "1")],
+                passes_nir_validation,
+            };
+            let mut command = Command::new("env");
+            command.arg("-0").env("LG1XX_FS_UBO_FIX", "0");
+            replay_env(&mut command, &fixture);
+            let output = capture_stdout(command).unwrap();
+            let mut vars: Vec<_> = output
+                .split(|b| *b == 0)
+                .filter(|line| !line.is_empty() && !line.starts_with(b"PATH="))
+                .collect();
+            vars.sort_unstable();
+            assert_eq!(vars, expected);
+        }
     }
 
     #[test]
@@ -748,6 +668,7 @@ mod tests {
             name: "x",
             attr_src_formats: FORMATS,
             knobs: KNOBS,
+            passes_nir_validation: true,
         };
         let good = json!({
             "name": "x",
@@ -756,6 +677,7 @@ mod tests {
             "knobs": [["A", "1"]]
         });
         assert!(check_entry_metadata(&good, &fixture).is_ok());
+        assert_eq!(fixture.formats(), "10,20");
         let bad_blob = json!({
             "name": "x",
             "blob": "y.nirbin",

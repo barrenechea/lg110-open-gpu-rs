@@ -28,11 +28,11 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 - `rustup`. It installs the toolchain pinned in `rust-toolchain.toml`, with clippy, rustfmt and the `loongarch64-unknown-linux-gnu` target.
 - The `mesa` profile toolchain (see Rules), with the `loongarch64-unknown-linux-gnu` target. `ci` tests the profile crates on the host and type-checks them for LoongArch on that toolchain. `build/recipes/dev-env/setup.sh` builds the capi chain for LoongArch on it under meson. `build/recipes/mesa-rust-probe/probe.sh` is run once on that toolchain and once on the one `rust-toolchain.toml` pins. Today the `mesa` toolchain is 1.85.0: `rustup toolchain install 1.85.0 --target loongarch64-unknown-linux-gnu`.
 - The dated nightly with Miri and `rust-src` for host CI. See [Miri](#miri) for setup.
-- `bindgen` on `PATH` (`cargo install bindgen-cli`), which Mesa needs whenever Rust is on.
+- `bindgen` on `PATH` (`cargo install bindgen-cli --version 0.73.2 --locked`) with `libclang-dev`. Mesa needs it whenever Rust is on, and `gen-nir` needs this release.
 - `qemu-user`, for `qemu-loongarch64`.
 - A host C compiler named `cc` with pthreads and support for ThreadSanitizer and the UndefinedBehaviorSanitizer null check. Both sanitizers must report source file names.
 - A host `nm` (binutils), which `winsys-difftest` uses, and `readelf` (binutils), which `libdrm-abi` and `demo-difftest` use.
-- Python 3 on `PATH` for splitting the quoted compiler commands in `winsys-difftest` and for the format table of the C libdrm in `libdrm-difftest`.
+- Python 3 on `PATH` for splitting the quoted compiler commands in `winsys-difftest`, `gen-nir` and `parity-corpus`, and for the format table of the C libdrm in `libdrm-difftest`.
 - `git` and `sha256sum` to check the files used to build the Mesa archive.
 - `build/recipes/dev-env/setup.sh`, run once. It provides the LoongArch cross compiler and `nm` wrappers in `build/env/bin`, the sysroot in `build/env/sysroot`, libdrm's `drm.h` in that sysroot, and the Mesa source and build trees in `build/trees`.
 
@@ -41,7 +41,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 Run them on the build host from this directory:
 
 ```bash
-cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa regeneration check, uapi-layout, libdrm-abi, libdrm differential test (host and LoongArch), encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, texture differential test, surface differential test, mip generation differential test, depth-stencil clear differential test, arena differential test, readback, draw packet, state map, winsys and demo differential tests (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
+cargo xtask ci                  # fmt, clippy, tests, Miri, docs, profile toolchain tests and LoongArch checks, LoongArch clippy and tests under QEMU, gen-isa, gen-knobs and gen-nir regeneration checks, uapi-layout, libdrm-abi, libdrm differential test (host and LoongArch), encoder differential test, SRD differential test, tile differential test, detile differential test, CB surface differential test, apply differential test, texture differential test, surface differential test, mip generation differential test, depth-stencil clear differential test, arena differential test, readback, draw packet, state map, winsys and demo differential tests (host and LoongArch), fuzz crate fmt clippy and build, parity corpus
 cargo xtask uapi-layout         # check the Rust uAPI against both C copies of gsgpu_drm.h
 cargo xtask libdrm-abi          # check the structs, constants, functions and soname of the Rust libdrm_gsgpu against the C one
 cargo xtask libdrm-difftest     # compare the Rust libdrm_gsgpu against the C one over a fake kernel, on the host and LoongArch
@@ -64,10 +64,14 @@ cargo xtask demo-difftest       # compare the demo ports against demos/ over stu
 cargo xtask parity-corpus       # compile the Rust and C++ compilers over the same serialized NIR blobs and compare the dwords and register counts
 cargo xtask corpus-capture      # regenerate rust/corpus/ blobs and manifest.json from the seed fixtures
 cargo xtask gen-isa             # regenerate the lg1xx-isa tables from truth/isa/instbits.tsv. Add --check to verify without writing
-cargo xtask gen-nir             # regenerate the checked-in NIR intrinsic metadata from the Mesa build tree. Add --check to verify without writing
+cargo xtask gen-nir             # regenerate the checked-in NIR bindings and intrinsic metadata from the Mesa trees, after comparing their layout with the driver build. Add --check to verify without writing
 ```
 
 `ci` reads `cargo metadata`. Every crate must set `rust-version`. A crate whose `rust-version` differs from the workspace one is in a profile: `ci` tests it on that toolchain on the host and type-checks it on that toolchain for LoongArch, both with rustc warnings denied (`RUSTFLAGS=-D warnings`, which does not cover cargo's own warnings). It fails if it breaks a `mesa` profile rule (see Rules).
+
+The layout check of `gen-nir` does not cover functions, statics, function
+pointer types, bitfield positions, or the offsets and sizes of unnamed
+members and types.
 
 `texture-difftest` compiles the overlay's `lg1xx_texture.c` with the Mesa source
 and generated headers from `setup.sh`. It checks the mirrored format and sampler
@@ -418,9 +422,8 @@ to determine whether it passed.
 
 `parity-corpus` checks fresh captures against the committed blobs. It runs
 both compilers with the fixture's knobs and compares complete, well-formed
-word and register records. The two seed shaders cover only trivial vertex
-and fragment programs. The winsys gate uses a fake kernel. Neither result
-establishes parity for a full application on the GPU.
+word and register records. The winsys gate uses a fake kernel. Neither
+result establishes parity for a full application on the GPU.
 
 ## Miri
 

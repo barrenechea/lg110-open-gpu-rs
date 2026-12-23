@@ -4,7 +4,8 @@ use std::process::Command;
 use super::super::{
     ARENA_SHIM, READBACK_SHIM, STATE_MAP_SHIM, STATE_SHIM, SURFACE_SHIM, TEXTURE_SHIM,
 };
-use super::{TARGET, mesa};
+use super::TARGET;
+use crate::mesa_flags::driver_object;
 use crate::parity::MESA_BUILD;
 use crate::{Paths, capture_stdout};
 
@@ -95,10 +96,7 @@ const TEXTURE_CALLS: &[&str] = &[
 
 /// Fails unless Mesa's shim object calls each Rust helper.
 fn check_shim(paths: &Paths, shim: &str, calls: &[&str]) -> Result<(), Box<dyn Error>> {
-    let object = paths
-        .repo
-        .join(MESA_BUILD)
-        .join(mesa::driver_shim_object(shim));
+    let object = paths.repo.join(MESA_BUILD).join(driver_object(shim));
     let mut nm = Command::new(TARGET.nm(paths));
     nm.arg("--undefined-only").arg(&object);
     let listing = String::from_utf8(capture_stdout(nm)?)?;
@@ -116,10 +114,7 @@ fn check_shim(paths: &Paths, shim: &str, calls: &[&str]) -> Result<(), Box<dyn E
 /// Checks that Mesa builds the driver shims in place of their C files.
 pub(super) fn check(paths: &Paths) -> Result<(), Box<dyn Error>> {
     for unit in C_ONLY_UNITS {
-        let object = paths
-            .repo
-            .join(MESA_BUILD)
-            .join(mesa::driver_shim_object(unit));
+        let object = paths.repo.join(MESA_BUILD).join(driver_object(unit));
         if object.exists() {
             return Err(format!("Mesa also builds the C file: {}", object.display()).into());
         }

@@ -1,8 +1,6 @@
 //! Generated NIR intrinsic metadata. `cargo xtask gen-nir` writes
 //! this file from the dev env Mesa build tree's `nir_intrinsics.c` and
-//! `nir_intrinsics.h`. Do not edit it by hand. The run skips when the
-//! build tree is absent, and the full drift gate is a deferred `gen-nir`
-//! watch item, see RUST_PORT.md.
+//! `nir_intrinsics.h`. Do not edit it by hand.
 
 /// The `index_map` of each NIR intrinsic, indexed by intrinsic enum value
 /// `0..964`, each row the `NIR_INTRINSIC_NUM_INDEX_FLAGS` index-flag slots.

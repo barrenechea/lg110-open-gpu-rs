@@ -13,6 +13,23 @@
       "knobs": [],
       "name": "p4-trivial-fs",
       "sha256": "afb9c49e509b0330d56bbe73a02dc04e442e8a884764ee781a10d1820fd42302"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "alu-vs.nirbin",
+      "knobs": [],
+      "name": "alu-vs",
+      "sha256": "8baf6efa34edd21633fdc1db318e8ecd687eef1b0debdfe22522914d999e6480"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "alu-fs.nirbin",
+      "knobs": [],
+      "name": "alu-fs",
+      "sha256": "646779d2c2a196d523cdef73145c560b1964a316ca771d9e6f40786d59085f93"
     }
   ],
   "version": 1

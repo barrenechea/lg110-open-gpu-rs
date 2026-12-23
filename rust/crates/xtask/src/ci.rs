@@ -6,10 +6,10 @@ use serde_json::Value;
 
 use crate::{
     Paths, apply_difftest, arena_difftest, cargo, cb_surface_difftest, clear_zs_difftest,
-    demo_difftest, detile_difftest, difftest, gen_isa, gen_knobs, libdrm_abi, libdrm_difftest,
-    mipgen_difftest, parity, readback_difftest, run_command, srd_difftest, state_difftest,
-    state_map_difftest, surface_difftest, texture_difftest, tile_difftest, uapi_layout,
-    winsys_difftest,
+    demo_difftest, detile_difftest, difftest, gen_isa, gen_knobs, gen_nir, libdrm_abi,
+    libdrm_difftest, mipgen_difftest, parity, readback_difftest, run_command, srd_difftest,
+    state_difftest, state_map_difftest, surface_difftest, texture_difftest, tile_difftest,
+    uapi_layout, winsys_difftest,
 };
 
 const PROFILE_EDITION: &str = "2024";
@@ -124,6 +124,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     ]))?;
     gen_isa::check(paths)?;
     gen_knobs::check(paths)?;
+    gen_nir::run(paths, true)?;
     uapi_layout::run(paths)?;
     libdrm_abi::run(paths)?;
     libdrm_difftest::run(paths)?;

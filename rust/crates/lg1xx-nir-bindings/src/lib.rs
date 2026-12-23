@@ -1,12 +1,11 @@
 //! Generated Rust bindings for the Mesa NIR C surface.
 //!
-//! These bindings are generated from the Mesa NIR headers with bindgen 0.73.2:
-//! Mesa's upstream `src/compiler/rust/bindings.h` umbrella header (which pulls
-//! in `nir.h`) plus the generated headers in the build output. Do not edit them
-//! by hand. They declare the `nir_*`, `exec_*`, `util_*` and `glsl_*` types and
-//! functions the LG110 isel will consume, as `extern "C"` declarations and
-//! `#[repr(C)]` mirrors. The `cargo xtask gen-nir` tooling that regenerates
-//! them and checks them against drift is planned. See RUST_PORT.md.
+//! `cargo xtask gen-nir` generates these bindings with bindgen from Mesa's
+//! upstream `src/compiler/rust/bindings.h` umbrella header (which pulls in
+//! `nir.h`) plus the generated headers in the build output, and `ci` checks them
+//! against drift. Do not edit them by hand. They declare the `nir_*`, `exec_*`,
+//! `util_*` and `glsl_*` types and functions the LG110 isel will consume, as
+//! `extern "C"` declarations and `#[repr(C)]` mirrors.
 //!
 //! The workspace lint set targets hand-written code and is not meaningful over
 //! bindgen output, which carries C naming, C prose doc comments and its own
@@ -39,6 +38,5 @@
 pub mod generated;
 
 /// The generated NIR intrinsic `index_map` table, written by `cargo xtask
-/// gen-nir` from the dev env Mesa build tree, not bindgen output. See
-/// RUST_PORT.md for the deferred drift gate.
+/// gen-nir` from the dev env Mesa build tree, not bindgen output.
 pub mod nir_intrinsics_meta;

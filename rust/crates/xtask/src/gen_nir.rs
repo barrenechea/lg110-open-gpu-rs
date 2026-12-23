@@ -1,30 +1,36 @@
-//! `cargo xtask gen-nir` generates the checked-in NIR intrinsic metadata table
-//! under `lg1xx-nir-bindings` from the dev env's generated Mesa NIR sources, and
-//! checks that the checked-in table matches a fresh regeneration.
+//! `cargo xtask gen-nir` generates the two checked-in files of
+//! `lg1xx-nir-bindings` from the dev env Mesa trees, and checks that they match a
+//! fresh regeneration.
 //!
-//! The isel constant pass reads the `store_output` `write_mask` and `component`
-//! through the generated accessors, whose body is
+//! The bindings come from bindgen over Mesa's `src/compiler/rust/bindings.h` with
+//! the C standard, defines and include paths of the driver build, for `LoongArch`.
+//! A missing define can change a struct layout without an error: `ENUM_PACKED` in
+//! `src/util/macros.h` is empty without `HAVE_FUNC_ATTRIBUTE_PACKED`. So
+//! `nir_layout` also compiles the generated layout as C++17 with the cross `g++`
+//! and the driver's flags.
+//!
+//! The `index_map` table holds what the generated C accessors read from
+//! `nir_intrinsic_infos`. The body of each accessor is
 //! `instr->const_index[nir_intrinsic_infos[instr->intrinsic].index_map[FLAG] - 1]`.
-//! `nir_intrinsic_infos` is declared `extern "C"` in the bindings with no
-//! definition and the cargo tests link no C library, so this tool generates the
-//! static `index_map` data the accessors read into the bindings crate, following
-//! the `gen-isa` checked-in-plus-check pattern.
-//!
-//! The source is the dev env Mesa build tree, which `setup.sh` generates and
-//! git-ignores, so the run skips when the tree is absent the way the G2 and G5
-//! gates skip. The full drift gate wiring, the `MaybeUninit::zeroed()`
-//! `Default` regeneration and the `LoongArch` `va_list` check stay the deferred
-//! `gen-nir` watch items in `RUST_PORT.md`.
+//! The bindings only declare that array and the cargo tests link no C library.
 
 use std::error::Error;
 use std::fmt::Write;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use crate::Paths;
+use crate::mesa_flags::{DRIVER_C, driver_flags};
+use crate::parity::{MESA_BUILD, MESA_SRC};
+use crate::{Paths, capture_stdout, nir_layout, run_command};
 
-/// The dev env Mesa build tree, relative to the repo root. `setup.sh` generates
-/// it, and it is git-ignored, so the run skips when it is absent.
-const MESA_BUILD_TREE: &str = "build/trees/mesa-lg1xx-build";
+const BINDINGS_H: &str = "src/compiler/rust/bindings.h";
+
+const BINDINGS_MODULE: &str = "crates/lg1xx-nir-bindings/src/generated/mod.rs";
+
+const BINDGEN_VERSION: &str = "0.73.2";
+
+const BINDINGS_NAMES: &str = "nir_.*|exec_.*|util_.*|glsl_.*";
 
 /// The generated NIR intrinsics source and header, relative to the build tree.
 const NIR_INTRINSICS_C: &str = "src/compiler/nir/nir_intrinsics.c";
@@ -50,46 +56,100 @@ const MAX_CONST_INDEX: u8 = 9;
 /// a flag itself. The parser skips it.
 const NUM_INDEX_FLAGS_SENTINEL: &str = "NIR_INTRINSIC_NUM_INDEX_FLAGS";
 
-/// Generates the table, or with `check` compares a fresh regeneration against
-/// the checked-in file and fails on any difference. Skips when the dev env Mesa
-/// build tree is absent.
+/// Regenerates both files, or with `check` compares them with the checked-in ones.
 pub(crate) fn run(paths: &Paths, check: bool) -> Result<(), Box<dyn Error>> {
-    let tree = paths.repo.join(MESA_BUILD_TREE);
-    let c_path = tree.join(NIR_INTRINSICS_C);
-    let h_path = tree.join(NIR_INTRINSICS_H);
-    if !c_path.exists() || !h_path.exists() {
-        eprintln!(
-            "gen-nir: skipping, {MESA_BUILD_TREE} is absent, run build/recipes/dev-env/setup.sh"
-        );
+    let dir = paths
+        .workspace
+        .join(format!("target/gen-nir/{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let bindings = generate_bindings(paths, &dir)?;
+    nir_layout::check(paths, &bindings_header(paths), &bindings, &dir)?;
+    let index_map = generate_index_map(paths)?;
+    publish(paths, BINDINGS_MODULE, &bindings, check)?;
+    publish(paths, GENERATED_MODULE, &index_map, check)?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn bindings_header(paths: &Paths) -> PathBuf {
+    paths.repo.join(MESA_SRC).join(BINDINGS_H)
+}
+
+fn publish(paths: &Paths, module: &str, content: &str, check: bool) -> Result<(), Box<dyn Error>> {
+    let path = paths.workspace.join(module);
+    if !check {
+        fs::write(&path, content)?;
+        eprintln!("gen-nir: wrote {}", path.display());
         return Ok(());
     }
-
-    let c_source = fs::read_to_string(&c_path)?;
-    let h_source = fs::read_to_string(&h_path)?;
-    let flags = parse_index_flags(&h_source)?;
-    let table = parse_infos(&c_source, &flags, INTRINSIC_COUNT)?;
-    let content = generate(&table);
-
-    let generated_path = paths.workspace.join(GENERATED_MODULE);
-    if check {
-        let on_disk = fs::read_to_string(&generated_path)
-            .map_err(|err| format!("cannot read {GENERATED_MODULE}: {err}"))?;
-        if on_disk != content {
-            return Err(format!(
-                "{GENERATED_MODULE} is stale, run `cargo xtask gen-nir` after regenerating the Mesa tree"
-            )
-            .into());
-        }
-        eprintln!("gen-nir: {GENERATED_MODULE} matches {MESA_BUILD_TREE}");
-        Ok(())
-    } else {
-        if let Some(parent) = generated_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&generated_path, content)?;
-        eprintln!("gen-nir: wrote {}", generated_path.display());
-        Ok(())
+    let on_disk =
+        fs::read_to_string(&path).map_err(|err| format!("cannot read {module}: {err}"))?;
+    if on_disk != content {
+        return Err(format!(
+            "{module} is stale, run `cargo xtask gen-nir` after regenerating the Mesa tree"
+        )
+        .into());
     }
+    eprintln!("gen-nir: {module} matches {MESA_BUILD}");
+    Ok(())
+}
+
+fn bindgen_install() -> String {
+    format!("cargo install bindgen-cli --version {BINDGEN_VERSION} --locked")
+}
+
+fn generate_bindings(paths: &Paths, dir: &Path) -> Result<String, Box<dyn Error>> {
+    let mut version = Command::new("bindgen");
+    version.arg("--version");
+    let install = format!("Run {}", bindgen_install());
+    let found = capture_stdout(version).map_err(|err| format!("bindgen: {err}. {install}"))?;
+    let found = String::from_utf8(found)?;
+    if found.trim() != format!("bindgen {BINDGEN_VERSION}") {
+        return Err(format!("found {:?}, not {BINDGEN_VERSION}. {install}", found.trim()).into());
+    }
+
+    let output = dir.join("bindings.rs");
+    let mut bindgen = Command::new("bindgen");
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .starts_with("BINDGEN_EXTRA_CLANG_ARGS")
+        {
+            bindgen.env_remove(name);
+        }
+    }
+    bindgen
+        .current_dir(paths.repo.join(MESA_BUILD))
+        .arg(bindings_header(paths));
+    for kind in ["function", "type", "var"] {
+        bindgen.args([&format!("--allowlist-{kind}"), BINDINGS_NAMES]);
+    }
+    bindgen
+        .args(["--with-derive-default", "--formatter", "none", "-o"])
+        .arg(&output)
+        .arg("--")
+        .args(driver_flags(paths, DRIVER_C)?)
+        .arg(format!("--target={}", Paths::LOONGARCH))
+        .arg(format!("--sysroot={}", paths.sysroot().display()));
+    run_command(bindgen)?;
+
+    let mut rustfmt = Command::new("rustfmt");
+    rustfmt
+        .current_dir(&paths.workspace)
+        .args(["--edition", "2024"])
+        .arg(&output);
+    run_command(rustfmt)?;
+    Ok(fs::read_to_string(output)?)
+}
+
+fn generate_index_map(paths: &Paths) -> Result<String, Box<dyn Error>> {
+    let read = |file: &str| {
+        let path = paths.repo.join(MESA_BUILD).join(file);
+        fs::read_to_string(&path).map_err(|err| format!("{}: {err}. Run setup.sh", path.display()))
+    };
+    let flags = parse_index_flags(&read(NIR_INTRINSICS_H)?)?;
+    let table = parse_infos(&read(NIR_INTRINSICS_C)?, &flags, INTRINSIC_COUNT)?;
+    Ok(generate(&table))
 }
 
 /// The `nir_intrinsic_index_flag` names in enum order, `NIR_INTRINSIC_BASE`
@@ -249,9 +309,7 @@ fn generate(table: &[InfoRow]) -> String {
     let mut out = String::with_capacity(table.len() * 200 + 512);
     out.push_str("//! Generated NIR intrinsic metadata. `cargo xtask gen-nir` writes\n");
     out.push_str("//! this file from the dev env Mesa build tree's `nir_intrinsics.c` and\n");
-    out.push_str("//! `nir_intrinsics.h`. Do not edit it by hand. The run skips when the\n");
-    out.push_str("//! build tree is absent, and the full drift gate is a deferred `gen-nir`\n");
-    out.push_str("//! watch item, see RUST_PORT.md.\n");
+    out.push_str("//! `nir_intrinsics.h`. Do not edit it by hand.\n");
     out.push('\n');
     out.push_str("/// The `index_map` of each NIR intrinsic, indexed by intrinsic enum value\n");
     let _ = writeln!(
@@ -284,8 +342,22 @@ mod tests {
     use std::fmt::Write;
 
     use super::{
-        INDEX_FLAG_COUNT, generate, parse_index_flags, parse_index_map_entry, parse_infos,
+        INDEX_FLAG_COUNT, bindgen_install, generate, parse_index_flags, parse_index_map_entry,
+        parse_infos,
     };
+
+    #[test]
+    fn readme_and_workflow_install_the_checked_bindgen() {
+        for (file, text) in [
+            ("rust/README.md", include_str!("../../../README.md")),
+            (
+                "ci.yml",
+                include_str!("../../../../.github/workflows/ci.yml"),
+            ),
+        ] {
+            assert!(text.contains(&bindgen_install()), "{file}");
+        }
+    }
 
     fn synthetic_header() -> String {
         let mut body = String::from("typedef enum {\n");

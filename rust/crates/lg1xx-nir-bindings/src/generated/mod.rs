@@ -691,6 +691,24 @@ impl _IO_FILE {
         __bindgen_bitfield_unit
     }
 }
+unsafe extern "C" {
+    #[doc = " Initialize math module.  This should be called before using any\n other functions in this module."]
+    pub fn util_init_math();
+}
+unsafe extern "C" {
+    pub fn util_fpstate_get() -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn util_fpstate_set_denorms_to_zero(
+        current_fpstate: ::std::os::raw::c_uint,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn util_fpstate_set(fpstate: ::std::os::raw::c_uint);
+}
+unsafe extern "C" {
+    pub fn util_invert_mat4x4(out: *mut f32, m: *const f32) -> bool;
+}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union __atomic_wide_counter {
@@ -767,8 +785,7 @@ pub struct __pthread_mutex_s {
     pub __owner: ::std::os::raw::c_int,
     pub __nusers: ::std::os::raw::c_uint,
     pub __kind: ::std::os::raw::c_int,
-    pub __spins: ::std::os::raw::c_short,
-    pub __unused: ::std::os::raw::c_short,
+    pub __spins: ::std::os::raw::c_int,
     pub __list: __pthread_list_t,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -787,8 +804,6 @@ const _: () = {
         [::std::mem::offset_of!(__pthread_mutex_s, __kind) - 16usize];
     ["Offset of field: __pthread_mutex_s::__spins"]
         [::std::mem::offset_of!(__pthread_mutex_s, __spins) - 20usize];
-    ["Offset of field: __pthread_mutex_s::__unused"]
-        [::std::mem::offset_of!(__pthread_mutex_s, __unused) - 22usize];
     ["Offset of field: __pthread_mutex_s::__list"]
         [::std::mem::offset_of!(__pthread_mutex_s, __list) - 24usize];
 };
@@ -843,7 +858,18 @@ impl Default for __pthread_cond_s {
         }
     }
 }
-pub type pthread_once_t = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct __once_flag {
+    pub __data: ::std::os::raw::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of __once_flag"][::std::mem::size_of::<__once_flag>() - 4usize];
+    ["Alignment of __once_flag"][::std::mem::align_of::<__once_flag>() - 4usize];
+    ["Offset of field: __once_flag::__data"][::std::mem::offset_of!(__once_flag, __data) - 0usize];
+};
+pub type pthread_t = ::std::os::raw::c_ulong;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union pthread_mutex_t {
@@ -922,10 +948,35 @@ impl Default for pthread_barrier_t {
         }
     }
 }
+pub type once_flag = __once_flag;
 pub type cnd_t = pthread_cond_t;
+pub type thrd_t = pthread_t;
 pub type mtx_t = pthread_mutex_t;
-pub type once_flag = pthread_once_t;
+unsafe extern "C" {
+    pub fn util_get_current_cpu() -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    #[doc = " Set thread affinity.\n\n \\param thread         Thread\n \\param mask           Set this affinity mask\n \\param old_mask       Previous affinity mask returned if not NULL\n \\param num_mask_bits  Number of bits in both masks\n \\return  true on success"]
+    pub fn util_set_thread_affinity(
+        thread: thrd_t,
+        mask: *const u32,
+        old_mask: *mut u32,
+        num_mask_bits: ::std::os::raw::c_uint,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_thread_get_time_nano(thread: thrd_t) -> i64;
+}
 pub type util_barrier = pthread_barrier_t;
+unsafe extern "C" {
+    pub fn util_barrier_init(barrier: *mut util_barrier, count: ::std::os::raw::c_uint);
+}
+unsafe extern "C" {
+    pub fn util_barrier_destroy(barrier: *mut util_barrier);
+}
+unsafe extern "C" {
+    pub fn util_barrier_wait(barrier: *mut util_barrier) -> bool;
+}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct util_semaphore {
@@ -2441,7 +2492,7 @@ pub struct util_debug_callback {
             id: *mut ::std::os::raw::c_uint,
             type_: util_debug_type,
             fmt: *const ::std::os::raw::c_char,
-            args: *mut __va_list_tag,
+            args: va_list,
         ),
     >,
     pub data: *mut ::std::os::raw::c_void,
@@ -2788,6 +2839,9 @@ pub const glsl_interface_packing_GLSL_INTERFACE_PACKING_SHARED: glsl_interface_p
 pub const glsl_interface_packing_GLSL_INTERFACE_PACKING_PACKED: glsl_interface_packing = 2;
 pub const glsl_interface_packing_GLSL_INTERFACE_PACKING_STD430: glsl_interface_packing = 3;
 pub type glsl_interface_packing = ::std::os::raw::c_uint;
+unsafe extern "C" {
+    pub fn glsl_interp_mode_name(qual: glsl_interp_mode) -> *const ::std::os::raw::c_char;
+}
 #[doc = "< No layout is specified."]
 pub const gl_frag_depth_layout_FRAG_DEPTH_LAYOUT_NONE: gl_frag_depth_layout = 0;
 pub const gl_frag_depth_layout_FRAG_DEPTH_LAYOUT_ANY: gl_frag_depth_layout = 1;
@@ -2876,7 +2930,7 @@ pub const mesa_prim_MESA_PRIM_MAX: mesa_prim = 14;
 pub const mesa_prim_MESA_PRIM_COUNT: mesa_prim = 15;
 pub const mesa_prim_MESA_PRIM_UNKNOWN: mesa_prim = 28;
 #[doc = " Mesa primitive types for both GL and Vulkan:"]
-pub type mesa_prim = ::std::os::raw::c_uint;
+pub type mesa_prim = ::std::os::raw::c_uchar;
 pub const compare_func_COMPARE_FUNC_NEVER: compare_func = 0;
 pub const compare_func_COMPARE_FUNC_LESS: compare_func = 1;
 pub const compare_func_COMPARE_FUNC_EQUAL: compare_func = 2;
@@ -3436,6 +3490,31 @@ pub const pipe_format_PIPE_FORMAT_X8B8G8R8_SINT: pipe_format = 479;
 pub const pipe_format_PIPE_FORMAT_COUNT: pipe_format = 480;
 #[doc = " Formats for textures, surfaces and vertex data"]
 pub type pipe_format = ::std::os::raw::c_uint;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union pipe_color_union {
+    pub f: [f32; 4usize],
+    pub i: [::std::os::raw::c_int; 4usize],
+    pub ui: [::std::os::raw::c_uint; 4usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of pipe_color_union"][::std::mem::size_of::<pipe_color_union>() - 16usize];
+    ["Alignment of pipe_color_union"][::std::mem::align_of::<pipe_color_union>() - 4usize];
+    ["Offset of field: pipe_color_union::f"][::std::mem::offset_of!(pipe_color_union, f) - 0usize];
+    ["Offset of field: pipe_color_union::i"][::std::mem::offset_of!(pipe_color_union, i) - 0usize];
+    ["Offset of field: pipe_color_union::ui"]
+        [::std::mem::offset_of!(pipe_color_union, ui) - 0usize];
+};
+impl Default for pipe_color_union {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
 #[doc = " Formats with util_format_block::width == util_format_block::height == 1\n that can be described as an ordinary data structure."]
 pub const util_format_layout_UTIL_FORMAT_LAYOUT_PLAIN: util_format_layout = 0;
 #[doc = " Formats with sub-sampled channels.\n\n This is for formats like YVYU where there is less than one sample per\n pixel."]
@@ -4268,6 +4347,287 @@ pub type util_format_fetch_rgba_func_ptr = ::std::option::Option<
         j: ::std::os::raw::c_uint,
     ),
 >;
+unsafe extern "C" {
+    pub fn util_format_description(format: pipe_format) -> *const util_format_description;
+}
+unsafe extern "C" {
+    pub fn util_format_pack_description(format: pipe_format)
+    -> *const util_format_pack_description;
+}
+unsafe extern "C" {
+    pub fn util_format_unpack_description(
+        format: pipe_format,
+    ) -> *const util_format_unpack_description;
+}
+unsafe extern "C" {
+    pub fn util_format_unpack_description_generic(
+        format: pipe_format,
+    ) -> *const util_format_unpack_description;
+}
+unsafe extern "C" {
+    pub fn util_format_unpack_description_neon(
+        format: pipe_format,
+    ) -> *const util_format_unpack_description;
+}
+unsafe extern "C" {
+    #[doc = " Returns a function to fetch a single pixel (i, j) from a block.\n\n Only defined for non-depth-stencil and non-integer formats."]
+    pub fn util_format_fetch_rgba_func(format: pipe_format) -> util_format_fetch_rgba_func_ptr;
+}
+unsafe extern "C" {
+    #[doc = " Calculates the MRD for the depth format. MRD is used in depth bias\n for UNORM and unbound depth buffers. When the depth buffer is floating\n point, the depth bias calculation does not use the MRD. However, the\n default MRD will be 1.0 / ((1 << 24) - 1)."]
+    pub fn util_get_depth_format_mrd(desc: *const util_format_description) -> f64;
+}
+unsafe extern "C" {
+    pub fn util_format_is_float(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_has_alpha(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_has_alpha1(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_luminance(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_alpha(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_luminance_alpha(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_red_alpha(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_red_green(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_intensity(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_subsampled_422(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_pure_integer(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_pure_sint(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_pure_uint(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_snorm(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_unorm(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_snorm8(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_scaled(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_is_float16(format: pipe_format) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " Check if the src format can be blitted to the destination format with\n a simple memcpy.  For example, blitting from RGBA to RGBx is OK, but not\n the reverse."]
+    pub fn util_is_format_compatible(
+        src_desc: *const util_format_description,
+        dst_desc: *const util_format_description,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_read_4(
+        format: pipe_format,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        x: ::std::os::raw::c_uint,
+        y: ::std::os::raw::c_uint,
+        w: ::std::os::raw::c_uint,
+        h: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_write_4(
+        format: pipe_format,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        x: ::std::os::raw::c_uint,
+        y: ::std::os::raw::c_uint,
+        w: ::std::os::raw::c_uint,
+        h: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_read_4ub(
+        format: pipe_format,
+        dst: *mut u8,
+        dst_stride: ::std::os::raw::c_uint,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        x: ::std::os::raw::c_uint,
+        y: ::std::os::raw::c_uint,
+        w: ::std::os::raw::c_uint,
+        h: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_write_4ub(
+        format: pipe_format,
+        src: *const u8,
+        src_stride: ::std::os::raw::c_uint,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        x: ::std::os::raw::c_uint,
+        y: ::std::os::raw::c_uint,
+        w: ::std::os::raw::c_uint,
+        h: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_unpack_rgba_rect(
+        format: pipe_format,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        w: ::std::os::raw::c_uint,
+        h: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_unpack_rgba_8unorm_rect(
+        format: pipe_format,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        w: ::std::os::raw::c_uint,
+        h: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_fits_8unorm(format_desc: *const util_format_description) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_translate(
+        dst_format: pipe_format,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        dst_x: ::std::os::raw::c_uint,
+        dst_y: ::std::os::raw::c_uint,
+        src_format: pipe_format,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        src_x: ::std::os::raw::c_uint,
+        src_y: ::std::os::raw::c_uint,
+        width: ::std::os::raw::c_uint,
+        height: ::std::os::raw::c_uint,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_translate_3d(
+        dst_format: pipe_format,
+        dst: *mut ::std::os::raw::c_void,
+        dst_stride: ::std::os::raw::c_uint,
+        dst_slice_stride: u64,
+        dst_x: ::std::os::raw::c_uint,
+        dst_y: ::std::os::raw::c_uint,
+        dst_z: ::std::os::raw::c_uint,
+        src_format: pipe_format,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_uint,
+        src_slice_stride: u64,
+        src_x: ::std::os::raw::c_uint,
+        src_y: ::std::os::raw::c_uint,
+        src_z: ::std::os::raw::c_uint,
+        width: ::std::os::raw::c_uint,
+        height: ::std::os::raw::c_uint,
+        depth: ::std::os::raw::c_uint,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn util_format_compose_swizzles(
+        swz1: *const ::std::os::raw::c_uchar,
+        swz2: *const ::std::os::raw::c_uchar,
+        dst: *mut ::std::os::raw::c_uchar,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_apply_color_swizzle(
+        dst: *mut pipe_color_union,
+        src: *const pipe_color_union,
+        swz: *const ::std::os::raw::c_uchar,
+        is_integer: bool,
+    );
+}
+unsafe extern "C" {
+    pub fn util_format_unswizzle_4f(
+        dst: *mut f32,
+        src: *const f32,
+        swz: *const ::std::os::raw::c_uchar,
+    );
+}
+unsafe extern "C" {
+    pub fn util_copy_rect(
+        dst: *mut ::std::os::raw::c_void,
+        format: pipe_format,
+        dst_stride: ::std::os::raw::c_uint,
+        dst_x: ::std::os::raw::c_uint,
+        dst_y: ::std::os::raw::c_uint,
+        width: ::std::os::raw::c_uint,
+        height: ::std::os::raw::c_uint,
+        src: *const ::std::os::raw::c_void,
+        src_stride: ::std::os::raw::c_int,
+        src_x: ::std::os::raw::c_uint,
+        src_y: ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    #[doc = " If the format is RGB, return BGR. If the format is BGR, return RGB.\n This may fail by returning PIPE_FORMAT_NONE."]
+    pub fn util_format_rgb_to_bgr(format: pipe_format) -> pipe_format;
+}
+unsafe extern "C" {
+    pub fn util_format_rgbx_to_rgba(format: pipe_format) -> pipe_format;
+}
+unsafe extern "C" {
+    pub fn util_format_get_array(
+        type_: util_format_type,
+        bits: ::std::os::raw::c_uint,
+        nr_components: ::std::os::raw::c_uint,
+        normalized: bool,
+        pure_integer: bool,
+    ) -> pipe_format;
+}
+unsafe extern "C" {
+    pub fn util_format_get_last_component(format: pipe_format) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn util_format_get_largest_non_void_channel(format: pipe_format) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn util_format_get_max_channel_size(format: pipe_format) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn util_format_get_tilesize(
+        format: pipe_format,
+        dimensions: u32,
+        samples: u32,
+        axis: u32,
+    ) -> u32;
+}
+unsafe extern "C" {
+    pub fn glsl_type_singleton_init_or_ref();
+}
+unsafe extern "C" {
+    pub fn glsl_type_singleton_decref();
+}
 pub type glsl_type_size_align_func = ::std::option::Option<
     unsafe extern "C" fn(
         type_: *const glsl_type,
@@ -4303,6 +4663,17 @@ pub const glsl_base_type_GLSL_TYPE_VOID: glsl_base_type = 24;
 pub const glsl_base_type_GLSL_TYPE_SUBROUTINE: glsl_base_type = 25;
 pub const glsl_base_type_GLSL_TYPE_ERROR: glsl_base_type = 26;
 pub type glsl_base_type = ::std::os::raw::c_uint;
+unsafe extern "C" {
+    pub fn glsl_apply_signedness_to_base_type(
+        type_: glsl_base_type,
+        signedness: bool,
+    ) -> glsl_base_type;
+}
+unsafe extern "C" {
+    pub fn glsl_get_sampler_dim_coordinate_components(
+        dim: glsl_sampler_dim,
+    ) -> ::std::os::raw::c_int;
+}
 #[doc = " The layout of the matrix is inherited from the object containing the\n matrix (the top level structure or the uniform block)."]
 pub const glsl_matrix_layout_GLSL_MATRIX_LAYOUT_INHERITED: glsl_matrix_layout = 0;
 #[doc = " Explicit column-major layout\n\n If a uniform block doesn't have an explicit layout set, it will default\n to this layout."]
@@ -4340,6 +4711,9 @@ const _: () = {
     ["Offset of field: glsl_cmat_description::use_"]
         [::std::mem::offset_of!(glsl_cmat_description, use_) - 7usize];
 };
+unsafe extern "C" {
+    pub fn glsl_get_type_name(type_: *const glsl_type) -> *const ::std::os::raw::c_char;
+}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct glsl_type {
@@ -4817,6 +5191,963 @@ impl glsl_type {
         });
         __bindgen_bitfield_unit
     }
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_error: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_void: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bool: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bvec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bvec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bvec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bvec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bvec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bvec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_int: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_ivec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_ivec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_ivec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_ivec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_ivec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_ivec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uint: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uvec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uvec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uvec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uvec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uvec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uvec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_float: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_float16_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_double: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dvec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dvec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dvec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dvec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dvec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dvec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_int64_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uint64_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_int16_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i16vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i16vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i16vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i16vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i16vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i16vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uint16_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_int8_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i8vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i8vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i8vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i8vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i8vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i8vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uint8_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u8vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u8vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u8vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u8vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u8vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u8vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bfloat16_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bf16vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bf16vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bf16vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bf16vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bf16vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_bf16vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fn_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fnvec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fnvec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fnvec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fnvec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fnvec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e4m3fnvec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2_t: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2vec2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2vec3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2vec4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2vec5: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2vec8: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_e5m2vec16: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat2x3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat2x4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat3x2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat3x4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat4x2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_mat4x3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat2x3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat2x4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat3x2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat3x4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat4x2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_f16mat4x3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat2x3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat2x4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat3x2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat3x4: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat4x2: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_dmat4x3: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_atomic_uint: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_yuvCscStandardEXT: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isamplerCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isamplerCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isamplerBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isampler2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usamplerCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usamplerCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usamplerBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usampler2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16samplerCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16samplerCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16samplerBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16sampler2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler1DShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerCubeShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler1DArrayShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DArrayShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerCubeArrayShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_sampler2DRectShadow: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerExternalOES: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_samplerExternal2DY2YEXT: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_textureCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_textureCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_textureBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_texture2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itextureCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itextureCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itextureBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itexture2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utextureCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utextureCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utextureBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utexture2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_textureExternalOES: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtexture2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vtextureBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_imageCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_imageBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_imageCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_image2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimageCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimageBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimageCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_iimage2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimageCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimageBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimageCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_uimage2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16imageCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16imageBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16imageCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u16image2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64imageCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64imageBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64imageCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_i64image2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image2DRect: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64imageCube: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64imageBuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64imageCubeArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_u64image2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vbuffer: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage1D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage2D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage3D: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage2DMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage2DMSArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage1DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_vimage2DArray: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_subpassInput: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_subpassInputMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isubpassInput: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_isubpassInputMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usubpassInput: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_usubpassInputMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_textureSubpassInput: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_textureSubpassInputMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itextureSubpassInput: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_itextureSubpassInputMS: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utextureSubpassInput: glsl_type;
+}
+unsafe extern "C" {
+    pub static glsl_type_builtin_utextureSubpassInputMS: glsl_type;
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -5514,6 +6845,456 @@ impl Default for glsl_struct_field {
         }
     }
 }
+unsafe extern "C" {
+    pub fn glsl_type_is_vector(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_is_scalar(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_is_vector_or_scalar(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_is_matrix(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_is_array_or_matrix(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " Query whether a 64-bit type takes two slots."]
+    pub fn glsl_type_is_dual_slot(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_is_leaf(type_: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " Gets the \"bare\" type without any decorations or layout information."]
+    pub fn glsl_get_bare_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Get the basic scalar type which this type aggregates.\n\n If the type is a numeric or boolean scalar, vector, or matrix, or an\n array of any of those, this function gets the scalar type of the\n individual components.  For structs and arrays of structs, this function\n returns the struct type.  For samplers and arrays of samplers, this\n function returns the sampler type."]
+    pub fn glsl_get_scalar_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " For numeric and boolean derived types returns the basic scalar type\n\n If the type is a numeric or boolean scalar, vector, or matrix type,\n this function gets the scalar type of the individual components.  For\n all other types, including arrays of numeric or boolean types, the\n error type is returned."]
+    pub fn glsl_get_base_glsl_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_get_length(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn glsl_type_wrap_in_arrays(
+        t: *const glsl_type,
+        arrays: *const glsl_type,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Return the total number of elements in an array including the elements\n in arrays of arrays."]
+    pub fn glsl_get_aoa_size(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn glsl_get_array_element(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Get the type stripped of any arrays\n\n \\return\n Pointer to the type of elements of the first non-array type for array\n types, or pointer to itself for non-array types."]
+    pub fn glsl_without_array(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_without_array_or_matrix(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_get_cmat_element(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_get_cmat_description(t: *const glsl_type) -> *const glsl_cmat_description;
+}
+unsafe extern "C" {
+    #[doc = " Return the amount of atomic counter storage required for a type."]
+    pub fn glsl_atomic_size(type_: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Type A contains type B if A is B or A is a composite type (struct,\n interface, array) that has an element that contains B."]
+    pub fn glsl_type_contains_32bit(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_contains_64bit(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_type_contains_image(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_atomic(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_double(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_integer(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_opaque(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_sampler(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_array(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_contains_subroutine(t: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " Return the number of coordinate components needed for this\n sampler or image type.\n\n This is based purely on the sampler's dimensionality.  For example, this\n returns 1 for sampler1D, and 3 for sampler2DArray.\n\n Note that this is often different than actual coordinate type used in\n a texturing built-in function, since those pack additional values (such\n as the shadow comparator or projector) into the coordinate type."]
+    pub fn glsl_get_sampler_coordinate_components(t: *const glsl_type) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    #[doc = " Compares whether this type matches another type without taking into\n account the precision in structures.\n\n This is applied recursively so that structures containing structure\n members can also ignore the precision."]
+    pub fn glsl_type_compare_no_precision(a: *const glsl_type, b: *const glsl_type) -> bool;
+}
+unsafe extern "C" {
+    #[doc = " Compare a record type against another record type.\n\n This is useful for matching record types declared on the same shader\n stage as well as across different shader stages.\n The option to not match name is needed for matching record types\n declared across different shader stages.\n The option to not match locations is to deal with places where the\n same struct is defined in a block which has a location set on it."]
+    pub fn glsl_record_compare(
+        a: *const glsl_type,
+        b: *const glsl_type,
+        match_name: bool,
+        match_locations: bool,
+        match_precision: bool,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn glsl_get_struct_field(
+        t: *const glsl_type,
+        index: ::std::os::raw::c_uint,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_get_struct_field_data(
+        t: *const glsl_type,
+        index: ::std::os::raw::c_uint,
+    ) -> *const glsl_struct_field;
+}
+unsafe extern "C" {
+    #[doc = " Calculate offset between the base location of the struct in\n uniform storage and a struct member.\n For the initial call, length is the index of the member to find the\n offset for."]
+    pub fn glsl_get_struct_location_offset(
+        t: *const glsl_type,
+        length: ::std::os::raw::c_uint,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Get the location of a field within a record type"]
+    pub fn glsl_get_field_index(
+        t: *const glsl_type,
+        name: *const ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    #[doc = " Get the type of a structure field\n\n \\return\n Pointer to the type of the named field.  If the type is not a structure\n or the named field does not exist, \\c &glsl_type_builtin_error is returned."]
+    pub fn glsl_get_field_type(
+        t: *const glsl_type,
+        name: *const ::std::os::raw::c_char,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_f16vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_bf16vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_e4m3fnvec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_e5m2vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_dvec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_ivec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_uvec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_bvec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_i64vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_u64vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_i16vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_u16vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_i8vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_u8vec_type(components: ::std::os::raw::c_uint) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_simple_explicit_type(
+        base_type: ::std::os::raw::c_uint,
+        rows: ::std::os::raw::c_uint,
+        columns: ::std::os::raw::c_uint,
+        explicit_stride: ::std::os::raw::c_uint,
+        row_major: bool,
+        explicit_alignment: ::std::os::raw::c_uint,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_sampler_type(
+        dim: glsl_sampler_dim,
+        shadow: bool,
+        array: bool,
+        type_: glsl_base_type,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_bare_sampler_type() -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_bare_shadow_sampler_type() -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_texture_type(
+        dim: glsl_sampler_dim,
+        array: bool,
+        type_: glsl_base_type,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_image_type(
+        dim: glsl_sampler_dim,
+        array: bool,
+        type_: glsl_base_type,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_array_type(
+        element: *const glsl_type,
+        array_size: ::std::os::raw::c_uint,
+        explicit_stride: ::std::os::raw::c_uint,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_cmat_type(desc: *const glsl_cmat_description) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_struct_type_with_explicit_alignment(
+        fields: *const glsl_struct_field,
+        num_fields: ::std::os::raw::c_uint,
+        name: *const ::std::os::raw::c_char,
+        packed: bool,
+        explicit_alignment: ::std::os::raw::c_uint,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_interface_type(
+        fields: *const glsl_struct_field,
+        num_fields: ::std::os::raw::c_uint,
+        packing: glsl_interface_packing,
+        row_major: bool,
+        block_name: *const ::std::os::raw::c_char,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_subroutine_type(subroutine_name: *const ::std::os::raw::c_char)
+    -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Query the full type of a matrix row\n\n \\return\n If the type is not a matrix, \\c glsl_type::error_type is returned.\n Otherwise a type matching the rows of the matrix is returned."]
+    pub fn glsl_get_row_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Query the full type of a matrix column\n\n \\return\n If the type is not a matrix, \\c glsl_type::error_type is returned.\n Otherwise a type matching the columns of the matrix is returned."]
+    pub fn glsl_get_column_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Returns an explicitly laid out type given a type and size/align func\n\n The size/align func is only called for scalar and vector types and the\n returned type is otherwise laid out in the natural way as follows:\n\n  - Arrays and matrices have a stride of align(elem_size, elem_align).\n\n  - Structure types have their elements in-order and as tightly packed as\n    possible following the alignment required by the size/align func.\n\n  - All composite types (structures, matrices, and arrays) have an\n    alignment equal to the highest alignment of any member of the composite.\n\n The types returned by this function are likely not suitable for most UBO\n or SSBO layout because they do not add the extra array and substructure\n alignment that is required by std140 and std430."]
+    pub fn glsl_get_explicit_type_for_size_align(
+        type_: *const glsl_type,
+        type_info: glsl_type_size_align_func,
+        size: *mut ::std::os::raw::c_uint,
+        alignment: *mut ::std::os::raw::c_uint,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_type_replace_vec3_with_vec4(type_: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Gets the float16 version of this type."]
+    pub fn glsl_float16_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Gets the int16 version of this type."]
+    pub fn glsl_int16_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Gets the uint16 version of this type."]
+    pub fn glsl_uint16_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_type_to_16bit(old_type: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_replace_vector_type(
+        t: *const glsl_type,
+        components: ::std::os::raw::c_uint,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_channel_type(t: *const glsl_type) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Get the type resulting from a multiplication of \\p type_a * \\p type_b"]
+    pub fn glsl_get_mul_type(
+        type_a: *const glsl_type,
+        type_b: *const glsl_type,
+    ) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_type_get_sampler_count(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn glsl_type_get_texture_count(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn glsl_type_get_image_count(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Calculate the number of vec4 slots required to hold this type.\n\n This is the underlying recursive type_size function for\n count_attribute_slots() (vertex inputs and varyings) but also for\n gallium's !pipe_caps.packed_uniforms case."]
+    pub fn glsl_count_vec4_slots(
+        t: *const glsl_type,
+        is_gl_vertex_input: bool,
+        is_bindless: bool,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Calculate the number of vec4 slots required to hold this type.\n\n This is the underlying recursive type_size function for\n gallium's pipe_caps.packed_uniforms case."]
+    pub fn glsl_count_dword_slots(t: *const glsl_type, is_bindless: bool)
+    -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Calculate the number of components slots required to hold this type\n\n This is used to determine how many uniform or varying locations a type\n might occupy."]
+    pub fn glsl_get_component_slots(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn glsl_get_component_slots_aligned(
+        t: *const glsl_type,
+        offset: ::std::os::raw::c_uint,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Used to count the number of varyings contained in the type ignoring\n innermost array elements."]
+    pub fn glsl_varying_count(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Calculate the number of unique values from glGetUniformLocation for the\n elements of the type.\n\n This is used to allocate slots in the UniformRemapTable, the amount of\n locations may not match with actual used storage space by the driver."]
+    pub fn glsl_type_uniform_locations(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Size in bytes of this type in OpenCL memory"]
+    pub fn glsl_get_cl_size(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Alignment in bytes of the start of this type in OpenCL memory."]
+    pub fn glsl_get_cl_alignment(t: *const glsl_type) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    pub fn glsl_get_cl_type_size_align(
+        t: *const glsl_type,
+        size: *mut ::std::os::raw::c_uint,
+        align: *mut ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    #[doc = " Get the type interface packing used internally. For shared and packing\n layouts this is implementation defined."]
+    pub fn glsl_get_internal_ifc_packing(
+        t: *const glsl_type,
+        std430_supported: bool,
+    ) -> glsl_interface_packing;
+}
+unsafe extern "C" {
+    #[doc = " Alignment in bytes of the start of this type in a std140 uniform\n block."]
+    pub fn glsl_get_std140_base_alignment(
+        t: *const glsl_type,
+        row_major: bool,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Size in bytes of this type in a std140 uniform block.\n\n Note that this is not GL_UNIFORM_SIZE (which is the number of\n elements in the array)"]
+    pub fn glsl_get_std140_size(t: *const glsl_type, row_major: bool) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Calculate array stride in bytes of this type in a std430 shader storage\n block."]
+    pub fn glsl_get_std430_array_stride(
+        t: *const glsl_type,
+        row_major: bool,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Alignment in bytes of the start of this type in a std430 shader\n storage block."]
+    pub fn glsl_get_std430_base_alignment(
+        t: *const glsl_type,
+        row_major: bool,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Size in bytes of this type in a std430 shader storage block.\n\n Note that this is not GL_BUFFER_SIZE"]
+    pub fn glsl_get_std430_size(t: *const glsl_type, row_major: bool) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Size in bytes of this type based on its explicit data.\n\n When using SPIR-V shaders (ARB_gl_spirv), memory layouts are expressed\n through explicit offset, stride and matrix layout, so the size\n can/should be computed used those values.\n\n Note that the value returned by this method is only correct if such\n values are set, so only with SPIR-V shaders. Should not be used with\n GLSL shaders."]
+    pub fn glsl_get_explicit_size(
+        t: *const glsl_type,
+        align_to_stride: bool,
+    ) -> ::std::os::raw::c_uint;
+}
+unsafe extern "C" {
+    #[doc = " Gets an explicitly laid out type with the std140 layout."]
+    pub fn glsl_get_explicit_std140_type(t: *const glsl_type, row_major: bool) -> *const glsl_type;
+}
+unsafe extern "C" {
+    #[doc = " Gets an explicitly laid out type with the std430 layout."]
+    pub fn glsl_get_explicit_std430_type(t: *const glsl_type, row_major: bool) -> *const glsl_type;
+}
+unsafe extern "C" {
+    pub fn glsl_size_align_handle_array_and_structs(
+        type_: *const glsl_type,
+        size_align: glsl_type_size_align_func,
+        size: *mut ::std::os::raw::c_uint,
+        align: *mut ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn glsl_get_natural_size_align_bytes(
+        t: *const glsl_type,
+        size: *mut ::std::os::raw::c_uint,
+        align: *mut ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn glsl_get_word_size_align_bytes(
+        type_: *const glsl_type,
+        size: *mut ::std::os::raw::c_uint,
+        align: *mut ::std::os::raw::c_uint,
+    );
+}
+unsafe extern "C" {
+    pub fn glsl_get_vec4_size_align_bytes(
+        type_: *const glsl_type,
+        size: *mut ::std::os::raw::c_uint,
+        align: *mut ::std::os::raw::c_uint,
+    );
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct exec_node {
@@ -5856,19 +7637,19 @@ pub struct shader_info__bindgen_ty_1__bindgen_ty_2 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of shader_info__bindgen_ty_1__bindgen_ty_2"]
-        [::std::mem::size_of::<shader_info__bindgen_ty_1__bindgen_ty_2>() - 12usize];
+        [::std::mem::size_of::<shader_info__bindgen_ty_1__bindgen_ty_2>() - 6usize];
     ["Alignment of shader_info__bindgen_ty_1__bindgen_ty_2"]
-        [::std::mem::align_of::<shader_info__bindgen_ty_1__bindgen_ty_2>() - 4usize];
+        [::std::mem::align_of::<shader_info__bindgen_ty_1__bindgen_ty_2>() - 2usize];
     ["Offset of field: shader_info__bindgen_ty_1__bindgen_ty_2::output_primitive"][::std::mem::offset_of!(
         shader_info__bindgen_ty_1__bindgen_ty_2,
         output_primitive
     ) - 0usize];
     ["Offset of field: shader_info__bindgen_ty_1__bindgen_ty_2::input_primitive"]
-        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_2, input_primitive) - 4usize];
+        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_2, input_primitive) - 1usize];
     ["Offset of field: shader_info__bindgen_ty_1__bindgen_ty_2::vertices_out"]
-        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_2, vertices_out) - 8usize];
+        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_2, vertices_out) - 2usize];
     ["Offset of field: shader_info__bindgen_ty_1__bindgen_ty_2::invocations"]
-        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_2, invocations) - 10usize];
+        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_2, invocations) - 4usize];
 };
 impl Default for shader_info__bindgen_ty_1__bindgen_ty_2 {
     fn default() -> Self {
@@ -7638,7 +9419,7 @@ const _: () = {
     ["Offset of field: shader_info__bindgen_ty_1__bindgen_ty_6::primitive_type"]
         [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_6, primitive_type) - 24usize];
     ["Offset of field: shader_info__bindgen_ty_1__bindgen_ty_6::nv"]
-        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_6, nv) - 28usize];
+        [::std::mem::offset_of!(shader_info__bindgen_ty_1__bindgen_ty_6, nv) - 25usize];
 };
 impl Default for shader_info__bindgen_ty_1__bindgen_ty_6 {
     fn default() -> Self {
@@ -9621,28 +11402,25 @@ const _: () = {
     ["Offset of field: util_once_flag::flag"]
         [::std::mem::offset_of!(util_once_flag, flag) - 4usize];
 };
+unsafe extern "C" {
+    #[doc = " @brief Wrapper around call_once to pass data to func"]
+    pub fn util_call_once_data_slow(
+        once: *mut once_flag,
+        func: util_call_once_data_func,
+        data: *const ::std::os::raw::c_void,
+    );
+}
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone)]
 pub struct simple_mtx_t {
-    pub flag: util_once_flag,
-    pub mtx: mtx_t,
+    pub val: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of simple_mtx_t"][::std::mem::size_of::<simple_mtx_t>() - 48usize];
-    ["Alignment of simple_mtx_t"][::std::mem::align_of::<simple_mtx_t>() - 8usize];
-    ["Offset of field: simple_mtx_t::flag"][::std::mem::offset_of!(simple_mtx_t, flag) - 0usize];
-    ["Offset of field: simple_mtx_t::mtx"][::std::mem::offset_of!(simple_mtx_t, mtx) - 8usize];
+    ["Size of simple_mtx_t"][::std::mem::size_of::<simple_mtx_t>() - 4usize];
+    ["Alignment of simple_mtx_t"][::std::mem::align_of::<simple_mtx_t>() - 4usize];
+    ["Offset of field: simple_mtx_t::val"][::std::mem::offset_of!(simple_mtx_t, val) - 0usize];
 };
-impl Default for simple_mtx_t {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
 #[doc = " A red-black tree node\n\n This struct represents a node in the red-black tree.  This struct should\n be embedded as a member in whatever structure you wish to put in the\n tree."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -9764,6 +11542,9 @@ impl Default for u_sparse_bitset {
         }
     }
 }
+unsafe extern "C" {
+    pub static mut util_dynarray_is_data_stack_allocated: ::std::os::raw::c_uint;
+}
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct util_dynarray {
@@ -9791,6 +11572,12 @@ impl Default for util_dynarray {
             s.assume_init()
         }
     }
+}
+unsafe extern "C" {
+    pub fn util_dynarray_grow_bytes_slow(
+        buf: *mut util_dynarray,
+        growbytes: ::std::os::raw::c_uint,
+    ) -> *mut ::std::os::raw::c_void;
 }
 #[repr(C)]
 #[derive(Debug)]
@@ -9888,7 +11675,7 @@ pub const nir_alu_type_nir_type_float16: nir_alu_type = 144;
 pub const nir_alu_type_nir_type_float32: nir_alu_type = 160;
 pub const nir_alu_type_nir_type_float64: nir_alu_type = 192;
 #[doc = " NIR sized and unsized types\n\n The values in this enum are carefully chosen so that the sized type is\n just the unsized type OR the number of bits."]
-pub type nir_alu_type = ::std::os::raw::c_uint;
+pub type nir_alu_type = ::std::os::raw::c_uchar;
 #[doc = " An address format which is a simple 32-bit global GPU address."]
 pub const nir_address_format_nir_address_format_32bit_global: nir_address_format = 0;
 #[doc = " An address format which is a simple 64-bit global GPU address."]
@@ -13880,7 +15667,7 @@ pub const nir_instr_type_nir_instr_type_jump: nir_instr_type = 6;
 pub const nir_instr_type_nir_instr_type_undef: nir_instr_type = 7;
 pub const nir_instr_type_nir_instr_type_phi: nir_instr_type = 8;
 pub const nir_instr_type_nir_instr_type_cmat_call: nir_instr_type = 9;
-pub type nir_instr_type = ::std::os::raw::c_uint;
+pub type nir_instr_type = ::std::os::raw::c_uchar;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct nir_instr {
@@ -13894,16 +15681,16 @@ pub struct nir_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_instr"][::std::mem::size_of::<nir_instr>() - 40usize];
+    ["Size of nir_instr"][::std::mem::size_of::<nir_instr>() - 32usize];
     ["Alignment of nir_instr"][::std::mem::align_of::<nir_instr>() - 8usize];
     ["Offset of field: nir_instr::node"][::std::mem::offset_of!(nir_instr, node) - 0usize];
     ["Offset of field: nir_instr::block"][::std::mem::offset_of!(nir_instr, block) - 16usize];
     ["Offset of field: nir_instr::type_"][::std::mem::offset_of!(nir_instr, type_) - 24usize];
     ["Offset of field: nir_instr::pass_flags"]
-        [::std::mem::offset_of!(nir_instr, pass_flags) - 28usize];
+        [::std::mem::offset_of!(nir_instr, pass_flags) - 25usize];
     ["Offset of field: nir_instr::has_debug_info"]
-        [::std::mem::offset_of!(nir_instr, has_debug_info) - 29usize];
-    ["Offset of field: nir_instr::index"][::std::mem::offset_of!(nir_instr, index) - 32usize];
+        [::std::mem::offset_of!(nir_instr, has_debug_info) - 26usize];
+    ["Offset of field: nir_instr::index"][::std::mem::offset_of!(nir_instr, index) - 28usize];
 };
 impl Default for nir_instr {
     fn default() -> Self {
@@ -14081,7 +15868,7 @@ pub struct nir_op_info {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_op_info"][::std::mem::size_of::<nir_op_info>() - 104usize];
+    ["Size of nir_op_info"][::std::mem::size_of::<nir_op_info>() - 56usize];
     ["Alignment of nir_op_info"][::std::mem::align_of::<nir_op_info>() - 8usize];
     ["Offset of field: nir_op_info::name"][::std::mem::offset_of!(nir_op_info, name) - 0usize];
     ["Offset of field: nir_op_info::num_inputs"]
@@ -14089,17 +15876,17 @@ const _: () = {
     ["Offset of field: nir_op_info::output_size"]
         [::std::mem::offset_of!(nir_op_info, output_size) - 9usize];
     ["Offset of field: nir_op_info::output_type"]
-        [::std::mem::offset_of!(nir_op_info, output_type) - 12usize];
+        [::std::mem::offset_of!(nir_op_info, output_type) - 10usize];
     ["Offset of field: nir_op_info::input_sizes"]
-        [::std::mem::offset_of!(nir_op_info, input_sizes) - 16usize];
+        [::std::mem::offset_of!(nir_op_info, input_sizes) - 11usize];
     ["Offset of field: nir_op_info::input_types"]
-        [::std::mem::offset_of!(nir_op_info, input_types) - 32usize];
+        [::std::mem::offset_of!(nir_op_info, input_types) - 27usize];
     ["Offset of field: nir_op_info::algebraic_properties"]
-        [::std::mem::offset_of!(nir_op_info, algebraic_properties) - 96usize];
+        [::std::mem::offset_of!(nir_op_info, algebraic_properties) - 44usize];
     ["Offset of field: nir_op_info::is_conversion"]
-        [::std::mem::offset_of!(nir_op_info, is_conversion) - 100usize];
+        [::std::mem::offset_of!(nir_op_info, is_conversion) - 48usize];
     ["Offset of field: nir_op_info::valid_fp_math_ctrl"]
-        [::std::mem::offset_of!(nir_op_info, valid_fp_math_ctrl) - 101usize];
+        [::std::mem::offset_of!(nir_op_info, valid_fp_math_ctrl) - 49usize];
 };
 impl Default for nir_op_info {
     fn default() -> Self {
@@ -14151,13 +15938,13 @@ pub struct nir_alu_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_alu_instr"][::std::mem::size_of::<nir_alu_instr>() - 72usize];
+    ["Size of nir_alu_instr"][::std::mem::size_of::<nir_alu_instr>() - 64usize];
     ["Alignment of nir_alu_instr"][::std::mem::align_of::<nir_alu_instr>() - 8usize];
     ["Offset of field: nir_alu_instr::instr"]
         [::std::mem::offset_of!(nir_alu_instr, instr) - 0usize];
-    ["Offset of field: nir_alu_instr::def"][::std::mem::offset_of!(nir_alu_instr, def) - 40usize];
-    ["Offset of field: nir_alu_instr::op"][::std::mem::offset_of!(nir_alu_instr, op) - 64usize];
-    ["Offset of field: nir_alu_instr::src"][::std::mem::offset_of!(nir_alu_instr, src) - 72usize];
+    ["Offset of field: nir_alu_instr::def"][::std::mem::offset_of!(nir_alu_instr, def) - 32usize];
+    ["Offset of field: nir_alu_instr::op"][::std::mem::offset_of!(nir_alu_instr, op) - 56usize];
+    ["Offset of field: nir_alu_instr::src"][::std::mem::offset_of!(nir_alu_instr, src) - 64usize];
 };
 impl Default for nir_alu_instr {
     fn default() -> Self {
@@ -14502,18 +16289,18 @@ impl Default for nir_deref_instr__bindgen_ty_2 {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_deref_instr"][::std::mem::size_of::<nir_deref_instr>() - 152usize];
+    ["Size of nir_deref_instr"][::std::mem::size_of::<nir_deref_instr>() - 144usize];
     ["Alignment of nir_deref_instr"][::std::mem::align_of::<nir_deref_instr>() - 8usize];
     ["Offset of field: nir_deref_instr::instr"]
         [::std::mem::offset_of!(nir_deref_instr, instr) - 0usize];
     ["Offset of field: nir_deref_instr::def"]
-        [::std::mem::offset_of!(nir_deref_instr, def) - 40usize];
+        [::std::mem::offset_of!(nir_deref_instr, def) - 32usize];
     ["Offset of field: nir_deref_instr::deref_type"]
-        [::std::mem::offset_of!(nir_deref_instr, deref_type) - 64usize];
+        [::std::mem::offset_of!(nir_deref_instr, deref_type) - 56usize];
     ["Offset of field: nir_deref_instr::modes"]
-        [::std::mem::offset_of!(nir_deref_instr, modes) - 68usize];
+        [::std::mem::offset_of!(nir_deref_instr, modes) - 60usize];
     ["Offset of field: nir_deref_instr::type_"]
-        [::std::mem::offset_of!(nir_deref_instr, type_) - 72usize];
+        [::std::mem::offset_of!(nir_deref_instr, type_) - 64usize];
 };
 impl Default for nir_deref_instr {
     fn default() -> Self {
@@ -14562,18 +16349,18 @@ pub struct nir_call_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_call_instr"][::std::mem::size_of::<nir_call_instr>() - 88usize];
+    ["Size of nir_call_instr"][::std::mem::size_of::<nir_call_instr>() - 80usize];
     ["Alignment of nir_call_instr"][::std::mem::align_of::<nir_call_instr>() - 8usize];
     ["Offset of field: nir_call_instr::instr"]
         [::std::mem::offset_of!(nir_call_instr, instr) - 0usize];
     ["Offset of field: nir_call_instr::callee"]
-        [::std::mem::offset_of!(nir_call_instr, callee) - 40usize];
+        [::std::mem::offset_of!(nir_call_instr, callee) - 32usize];
     ["Offset of field: nir_call_instr::indirect_callee"]
-        [::std::mem::offset_of!(nir_call_instr, indirect_callee) - 48usize];
+        [::std::mem::offset_of!(nir_call_instr, indirect_callee) - 40usize];
     ["Offset of field: nir_call_instr::num_params"]
-        [::std::mem::offset_of!(nir_call_instr, num_params) - 80usize];
+        [::std::mem::offset_of!(nir_call_instr, num_params) - 72usize];
     ["Offset of field: nir_call_instr::params"]
-        [::std::mem::offset_of!(nir_call_instr, params) - 88usize];
+        [::std::mem::offset_of!(nir_call_instr, params) - 80usize];
 };
 impl Default for nir_call_instr {
     fn default() -> Self {
@@ -14603,20 +16390,20 @@ pub struct nir_cmat_call_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_cmat_call_instr"][::std::mem::size_of::<nir_cmat_call_instr>() - 80usize];
+    ["Size of nir_cmat_call_instr"][::std::mem::size_of::<nir_cmat_call_instr>() - 72usize];
     ["Alignment of nir_cmat_call_instr"][::std::mem::align_of::<nir_cmat_call_instr>() - 8usize];
     ["Offset of field: nir_cmat_call_instr::instr"]
         [::std::mem::offset_of!(nir_cmat_call_instr, instr) - 0usize];
     ["Offset of field: nir_cmat_call_instr::op"]
-        [::std::mem::offset_of!(nir_cmat_call_instr, op) - 40usize];
+        [::std::mem::offset_of!(nir_cmat_call_instr, op) - 32usize];
     ["Offset of field: nir_cmat_call_instr::callee"]
-        [::std::mem::offset_of!(nir_cmat_call_instr, callee) - 48usize];
+        [::std::mem::offset_of!(nir_cmat_call_instr, callee) - 40usize];
     ["Offset of field: nir_cmat_call_instr::const_index"]
-        [::std::mem::offset_of!(nir_cmat_call_instr, const_index) - 56usize];
+        [::std::mem::offset_of!(nir_cmat_call_instr, const_index) - 48usize];
     ["Offset of field: nir_cmat_call_instr::num_params"]
-        [::std::mem::offset_of!(nir_cmat_call_instr, num_params) - 76usize];
+        [::std::mem::offset_of!(nir_cmat_call_instr, num_params) - 68usize];
     ["Offset of field: nir_cmat_call_instr::params"]
-        [::std::mem::offset_of!(nir_cmat_call_instr, params) - 80usize];
+        [::std::mem::offset_of!(nir_cmat_call_instr, params) - 72usize];
 };
 impl Default for nir_cmat_call_instr {
     fn default() -> Self {
@@ -15742,22 +17529,22 @@ pub struct nir_intrinsic_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_intrinsic_instr"][::std::mem::size_of::<nir_intrinsic_instr>() - 120usize];
+    ["Size of nir_intrinsic_instr"][::std::mem::size_of::<nir_intrinsic_instr>() - 112usize];
     ["Alignment of nir_intrinsic_instr"][::std::mem::align_of::<nir_intrinsic_instr>() - 8usize];
     ["Offset of field: nir_intrinsic_instr::instr"]
         [::std::mem::offset_of!(nir_intrinsic_instr, instr) - 0usize];
     ["Offset of field: nir_intrinsic_instr::def"]
-        [::std::mem::offset_of!(nir_intrinsic_instr, def) - 40usize];
+        [::std::mem::offset_of!(nir_intrinsic_instr, def) - 32usize];
     ["Offset of field: nir_intrinsic_instr::intrinsic"]
-        [::std::mem::offset_of!(nir_intrinsic_instr, intrinsic) - 64usize];
+        [::std::mem::offset_of!(nir_intrinsic_instr, intrinsic) - 56usize];
     ["Offset of field: nir_intrinsic_instr::num_components"]
-        [::std::mem::offset_of!(nir_intrinsic_instr, num_components) - 68usize];
+        [::std::mem::offset_of!(nir_intrinsic_instr, num_components) - 60usize];
     ["Offset of field: nir_intrinsic_instr::const_index"]
-        [::std::mem::offset_of!(nir_intrinsic_instr, const_index) - 72usize];
+        [::std::mem::offset_of!(nir_intrinsic_instr, const_index) - 64usize];
     ["Offset of field: nir_intrinsic_instr::name"]
-        [::std::mem::offset_of!(nir_intrinsic_instr, name) - 112usize];
+        [::std::mem::offset_of!(nir_intrinsic_instr, name) - 104usize];
     ["Offset of field: nir_intrinsic_instr::src"]
-        [::std::mem::offset_of!(nir_intrinsic_instr, src) - 120usize];
+        [::std::mem::offset_of!(nir_intrinsic_instr, src) - 112usize];
 };
 impl Default for nir_intrinsic_instr {
     fn default() -> Self {
@@ -17180,61 +18967,61 @@ pub struct nir_tex_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_tex_instr"][::std::mem::size_of::<nir_tex_instr>() - 144usize];
+    ["Size of nir_tex_instr"][::std::mem::size_of::<nir_tex_instr>() - 136usize];
     ["Alignment of nir_tex_instr"][::std::mem::align_of::<nir_tex_instr>() - 8usize];
     ["Offset of field: nir_tex_instr::instr"]
         [::std::mem::offset_of!(nir_tex_instr, instr) - 0usize];
-    ["Offset of field: nir_tex_instr::def"][::std::mem::offset_of!(nir_tex_instr, def) - 40usize];
+    ["Offset of field: nir_tex_instr::def"][::std::mem::offset_of!(nir_tex_instr, def) - 32usize];
     ["Offset of field: nir_tex_instr::sampler_dim"]
-        [::std::mem::offset_of!(nir_tex_instr, sampler_dim) - 64usize];
+        [::std::mem::offset_of!(nir_tex_instr, sampler_dim) - 56usize];
     ["Offset of field: nir_tex_instr::dest_type"]
-        [::std::mem::offset_of!(nir_tex_instr, dest_type) - 68usize];
-    ["Offset of field: nir_tex_instr::op"][::std::mem::offset_of!(nir_tex_instr, op) - 72usize];
-    ["Offset of field: nir_tex_instr::src"][::std::mem::offset_of!(nir_tex_instr, src) - 80usize];
+        [::std::mem::offset_of!(nir_tex_instr, dest_type) - 60usize];
+    ["Offset of field: nir_tex_instr::op"][::std::mem::offset_of!(nir_tex_instr, op) - 64usize];
+    ["Offset of field: nir_tex_instr::src"][::std::mem::offset_of!(nir_tex_instr, src) - 72usize];
     ["Offset of field: nir_tex_instr::num_srcs"]
-        [::std::mem::offset_of!(nir_tex_instr, num_srcs) - 88usize];
+        [::std::mem::offset_of!(nir_tex_instr, num_srcs) - 80usize];
     ["Offset of field: nir_tex_instr::coord_components"]
-        [::std::mem::offset_of!(nir_tex_instr, coord_components) - 92usize];
+        [::std::mem::offset_of!(nir_tex_instr, coord_components) - 84usize];
     ["Offset of field: nir_tex_instr::is_array"]
-        [::std::mem::offset_of!(nir_tex_instr, is_array) - 96usize];
+        [::std::mem::offset_of!(nir_tex_instr, is_array) - 88usize];
     ["Offset of field: nir_tex_instr::is_shadow"]
-        [::std::mem::offset_of!(nir_tex_instr, is_shadow) - 97usize];
+        [::std::mem::offset_of!(nir_tex_instr, is_shadow) - 89usize];
     ["Offset of field: nir_tex_instr::is_new_style_shadow"]
-        [::std::mem::offset_of!(nir_tex_instr, is_new_style_shadow) - 98usize];
+        [::std::mem::offset_of!(nir_tex_instr, is_new_style_shadow) - 90usize];
     ["Offset of field: nir_tex_instr::is_sparse"]
-        [::std::mem::offset_of!(nir_tex_instr, is_sparse) - 99usize];
+        [::std::mem::offset_of!(nir_tex_instr, is_sparse) - 91usize];
     ["Offset of field: nir_tex_instr::tg4_offsets"]
-        [::std::mem::offset_of!(nir_tex_instr, tg4_offsets) - 101usize];
+        [::std::mem::offset_of!(nir_tex_instr, tg4_offsets) - 93usize];
     ["Offset of field: nir_tex_instr::texture_non_uniform"]
-        [::std::mem::offset_of!(nir_tex_instr, texture_non_uniform) - 109usize];
+        [::std::mem::offset_of!(nir_tex_instr, texture_non_uniform) - 101usize];
     ["Offset of field: nir_tex_instr::sampler_non_uniform"]
-        [::std::mem::offset_of!(nir_tex_instr, sampler_non_uniform) - 110usize];
+        [::std::mem::offset_of!(nir_tex_instr, sampler_non_uniform) - 102usize];
     ["Offset of field: nir_tex_instr::texture_2_non_uniform"]
-        [::std::mem::offset_of!(nir_tex_instr, texture_2_non_uniform) - 111usize];
+        [::std::mem::offset_of!(nir_tex_instr, texture_2_non_uniform) - 103usize];
     ["Offset of field: nir_tex_instr::sampler_2_non_uniform"]
-        [::std::mem::offset_of!(nir_tex_instr, sampler_2_non_uniform) - 112usize];
+        [::std::mem::offset_of!(nir_tex_instr, sampler_2_non_uniform) - 104usize];
     ["Offset of field: nir_tex_instr::embedded_sampler"]
-        [::std::mem::offset_of!(nir_tex_instr, embedded_sampler) - 113usize];
+        [::std::mem::offset_of!(nir_tex_instr, embedded_sampler) - 105usize];
     ["Offset of field: nir_tex_instr::embedded_sampler_2"]
-        [::std::mem::offset_of!(nir_tex_instr, embedded_sampler_2) - 114usize];
+        [::std::mem::offset_of!(nir_tex_instr, embedded_sampler_2) - 106usize];
     ["Offset of field: nir_tex_instr::can_speculate"]
-        [::std::mem::offset_of!(nir_tex_instr, can_speculate) - 115usize];
+        [::std::mem::offset_of!(nir_tex_instr, can_speculate) - 107usize];
     ["Offset of field: nir_tex_instr::input_attachment_index"]
-        [::std::mem::offset_of!(nir_tex_instr, input_attachment_index) - 116usize];
+        [::std::mem::offset_of!(nir_tex_instr, input_attachment_index) - 108usize];
     ["Offset of field: nir_tex_instr::input_attachment_depth"]
-        [::std::mem::offset_of!(nir_tex_instr, input_attachment_depth) - 117usize];
+        [::std::mem::offset_of!(nir_tex_instr, input_attachment_depth) - 109usize];
     ["Offset of field: nir_tex_instr::input_attachment_stencil"]
-        [::std::mem::offset_of!(nir_tex_instr, input_attachment_stencil) - 118usize];
+        [::std::mem::offset_of!(nir_tex_instr, input_attachment_stencil) - 110usize];
     ["Offset of field: nir_tex_instr::texture_index"]
-        [::std::mem::offset_of!(nir_tex_instr, texture_index) - 120usize];
+        [::std::mem::offset_of!(nir_tex_instr, texture_index) - 112usize];
     ["Offset of field: nir_tex_instr::texture_array_size"]
-        [::std::mem::offset_of!(nir_tex_instr, texture_array_size) - 124usize];
+        [::std::mem::offset_of!(nir_tex_instr, texture_array_size) - 116usize];
     ["Offset of field: nir_tex_instr::sampler_index"]
-        [::std::mem::offset_of!(nir_tex_instr, sampler_index) - 128usize];
+        [::std::mem::offset_of!(nir_tex_instr, sampler_index) - 120usize];
     ["Offset of field: nir_tex_instr::sampler_2_index"]
-        [::std::mem::offset_of!(nir_tex_instr, sampler_2_index) - 132usize];
+        [::std::mem::offset_of!(nir_tex_instr, sampler_2_index) - 124usize];
     ["Offset of field: nir_tex_instr::backend_flags"]
-        [::std::mem::offset_of!(nir_tex_instr, backend_flags) - 136usize];
+        [::std::mem::offset_of!(nir_tex_instr, backend_flags) - 128usize];
 };
 impl Default for nir_tex_instr {
     fn default() -> Self {
@@ -17473,14 +19260,14 @@ pub struct nir_load_const_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_load_const_instr"][::std::mem::size_of::<nir_load_const_instr>() - 64usize];
+    ["Size of nir_load_const_instr"][::std::mem::size_of::<nir_load_const_instr>() - 56usize];
     ["Alignment of nir_load_const_instr"][::std::mem::align_of::<nir_load_const_instr>() - 8usize];
     ["Offset of field: nir_load_const_instr::instr"]
         [::std::mem::offset_of!(nir_load_const_instr, instr) - 0usize];
     ["Offset of field: nir_load_const_instr::def"]
-        [::std::mem::offset_of!(nir_load_const_instr, def) - 40usize];
+        [::std::mem::offset_of!(nir_load_const_instr, def) - 32usize];
     ["Offset of field: nir_load_const_instr::value"]
-        [::std::mem::offset_of!(nir_load_const_instr, value) - 64usize];
+        [::std::mem::offset_of!(nir_load_const_instr, value) - 56usize];
 };
 impl Default for nir_load_const_instr {
     fn default() -> Self {
@@ -17517,18 +19304,18 @@ pub struct nir_jump_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_jump_instr"][::std::mem::size_of::<nir_jump_instr>() - 96usize];
+    ["Size of nir_jump_instr"][::std::mem::size_of::<nir_jump_instr>() - 88usize];
     ["Alignment of nir_jump_instr"][::std::mem::align_of::<nir_jump_instr>() - 8usize];
     ["Offset of field: nir_jump_instr::instr"]
         [::std::mem::offset_of!(nir_jump_instr, instr) - 0usize];
     ["Offset of field: nir_jump_instr::type_"]
-        [::std::mem::offset_of!(nir_jump_instr, type_) - 40usize];
+        [::std::mem::offset_of!(nir_jump_instr, type_) - 32usize];
     ["Offset of field: nir_jump_instr::condition"]
-        [::std::mem::offset_of!(nir_jump_instr, condition) - 48usize];
+        [::std::mem::offset_of!(nir_jump_instr, condition) - 40usize];
     ["Offset of field: nir_jump_instr::target"]
-        [::std::mem::offset_of!(nir_jump_instr, target) - 80usize];
+        [::std::mem::offset_of!(nir_jump_instr, target) - 72usize];
     ["Offset of field: nir_jump_instr::else_target"]
-        [::std::mem::offset_of!(nir_jump_instr, else_target) - 88usize];
+        [::std::mem::offset_of!(nir_jump_instr, else_target) - 80usize];
 };
 impl Default for nir_jump_instr {
     fn default() -> Self {
@@ -17547,12 +19334,12 @@ pub struct nir_undef_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_undef_instr"][::std::mem::size_of::<nir_undef_instr>() - 64usize];
+    ["Size of nir_undef_instr"][::std::mem::size_of::<nir_undef_instr>() - 56usize];
     ["Alignment of nir_undef_instr"][::std::mem::align_of::<nir_undef_instr>() - 8usize];
     ["Offset of field: nir_undef_instr::instr"]
         [::std::mem::offset_of!(nir_undef_instr, instr) - 0usize];
     ["Offset of field: nir_undef_instr::def"]
-        [::std::mem::offset_of!(nir_undef_instr, def) - 40usize];
+        [::std::mem::offset_of!(nir_undef_instr, def) - 32usize];
 };
 impl Default for nir_undef_instr {
     fn default() -> Self {
@@ -17597,12 +19384,12 @@ pub struct nir_phi_instr {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_phi_instr"][::std::mem::size_of::<nir_phi_instr>() - 96usize];
+    ["Size of nir_phi_instr"][::std::mem::size_of::<nir_phi_instr>() - 88usize];
     ["Alignment of nir_phi_instr"][::std::mem::align_of::<nir_phi_instr>() - 8usize];
     ["Offset of field: nir_phi_instr::instr"]
         [::std::mem::offset_of!(nir_phi_instr, instr) - 0usize];
-    ["Offset of field: nir_phi_instr::def"][::std::mem::offset_of!(nir_phi_instr, def) - 40usize];
-    ["Offset of field: nir_phi_instr::srcs"][::std::mem::offset_of!(nir_phi_instr, srcs) - 64usize];
+    ["Offset of field: nir_phi_instr::def"][::std::mem::offset_of!(nir_phi_instr, def) - 32usize];
+    ["Offset of field: nir_phi_instr::srcs"][::std::mem::offset_of!(nir_phi_instr, srcs) - 56usize];
 };
 impl Default for nir_phi_instr {
     fn default() -> Self {
@@ -17629,7 +19416,7 @@ pub struct nir_instr_debug_info {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of nir_instr_debug_info"][::std::mem::size_of::<nir_instr_debug_info>() - 72usize];
+    ["Size of nir_instr_debug_info"][::std::mem::size_of::<nir_instr_debug_info>() - 64usize];
     ["Alignment of nir_instr_debug_info"][::std::mem::align_of::<nir_instr_debug_info>() - 8usize];
     ["Offset of field: nir_instr_debug_info::filename"]
         [::std::mem::offset_of!(nir_instr_debug_info, filename) - 0usize];
@@ -21965,7 +23752,7 @@ pub const nir_lower_tex_packing_nir_lower_tex_packing_none: nir_lower_tex_packin
 pub const nir_lower_tex_packing_nir_lower_tex_packing_16: nir_lower_tex_packing = 1;
 #[doc = " The sampler returns 1 32-bit word of 4x8 unorm"]
 pub const nir_lower_tex_packing_nir_lower_tex_packing_8: nir_lower_tex_packing = 2;
-pub type nir_lower_tex_packing = ::std::os::raw::c_uint;
+pub type nir_lower_tex_packing = ::std::os::raw::c_uchar;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct nir_lower_tex_options {
@@ -23134,7 +24921,7 @@ pub struct nir_opt_16bit_tex_image_options {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of nir_opt_16bit_tex_image_options"]
-        [::std::mem::size_of::<nir_opt_16bit_tex_image_options>() - 32usize];
+        [::std::mem::size_of::<nir_opt_16bit_tex_image_options>() - 24usize];
     ["Alignment of nir_opt_16bit_tex_image_options"]
         [::std::mem::align_of::<nir_opt_16bit_tex_image_options>() - 8usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::rounding_mode"]
@@ -23142,17 +24929,17 @@ const _: () = {
     ["Offset of field: nir_opt_16bit_tex_image_options::opt_tex_dest_types"]
         [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_tex_dest_types) - 4usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::opt_image_dest_types"]
-        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_image_dest_types) - 8usize];
+        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_image_dest_types) - 5usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::integer_dest_saturates"]
-        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, integer_dest_saturates) - 12usize];
+        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, integer_dest_saturates) - 6usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::opt_image_store_data"]
-        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_image_store_data) - 13usize];
+        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_image_store_data) - 7usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::opt_image_srcs"]
-        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_image_srcs) - 14usize];
+        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_image_srcs) - 8usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::opt_srcs_options_count"]
-        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_srcs_options_count) - 16usize];
+        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_srcs_options_count) - 12usize];
     ["Offset of field: nir_opt_16bit_tex_image_options::opt_srcs_options"]
-        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_srcs_options) - 24usize];
+        [::std::mem::offset_of!(nir_opt_16bit_tex_image_options, opt_srcs_options) - 16usize];
 };
 impl Default for nir_opt_16bit_tex_image_options {
     fn default() -> Self {
@@ -24470,34 +26257,4 @@ unsafe extern "C" {
         iter_deref_p: *mut *mut nir_deref_instr,
     ) -> *mut nir_def;
 }
-pub type __builtin_va_list = [__va_list_tag; 1usize];
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct __va_list_tag {
-    pub gp_offset: ::std::os::raw::c_uint,
-    pub fp_offset: ::std::os::raw::c_uint,
-    pub overflow_arg_area: *mut ::std::os::raw::c_void,
-    pub reg_save_area: *mut ::std::os::raw::c_void,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of __va_list_tag"][::std::mem::size_of::<__va_list_tag>() - 24usize];
-    ["Alignment of __va_list_tag"][::std::mem::align_of::<__va_list_tag>() - 8usize];
-    ["Offset of field: __va_list_tag::gp_offset"]
-        [::std::mem::offset_of!(__va_list_tag, gp_offset) - 0usize];
-    ["Offset of field: __va_list_tag::fp_offset"]
-        [::std::mem::offset_of!(__va_list_tag, fp_offset) - 4usize];
-    ["Offset of field: __va_list_tag::overflow_arg_area"]
-        [::std::mem::offset_of!(__va_list_tag, overflow_arg_area) - 8usize];
-    ["Offset of field: __va_list_tag::reg_save_area"]
-        [::std::mem::offset_of!(__va_list_tag, reg_save_area) - 16usize];
-};
-impl Default for __va_list_tag {
-    fn default() -> Self {
-        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-            s.assume_init()
-        }
-    }
-}
+pub type __builtin_va_list = *mut ::std::os::raw::c_void;

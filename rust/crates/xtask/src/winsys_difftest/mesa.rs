@@ -10,6 +10,7 @@ use super::{
     ARENA_SHIM, CAPI_INCLUDE_DIR, CAPI_TARGET, OVERLAY_DIR, READBACK_SHIM, SHIM, STATE_MAP_SHIM,
     STATE_SHIM, SURFACE_SHIM, TEXTURE_SHIM, Target, WINSYS_DIR, device_info,
 };
+use crate::mesa_flags::{compile_commands, split_command};
 use crate::parity::{DRV_DIR, MESA_BUILD, MESA_SRC};
 use crate::{Paths, capture_stdout};
 
@@ -152,15 +153,8 @@ pub(super) fn flags(paths: &Paths) -> Result<Vec<String>, Box<dyn Error>> {
             return Err(format!("stale {MESA_SRC}/{dir}/{name}. Run setup.sh").into());
         }
     }
-    let db = paths.repo.join(MESA_BUILD).join("compile_commands.json");
-    fs::read(&db)
-        .map_err(Into::into)
-        .and_then(|bytes| extract(paths, &serde_json::from_slice::<Vec<Value>>(&bytes)?))
-        .map_err(|e| format!("{}: {e}", db.display()).into())
-}
-
-pub(super) fn driver_shim_object(shim: &str) -> String {
-    format!("{DRV_DIR}/liblg1xx.a.p/{shim}.c.o")
+    extract(paths, &compile_commands(paths)?)
+        .map_err(|e| format!("{MESA_BUILD}/compile_commands.json: {e}").into())
 }
 
 fn extract(paths: &Paths, entries: &[Value]) -> Result<Vec<String>, Box<dyn Error>> {
@@ -184,17 +178,7 @@ fn extract(paths: &Paths, entries: &[Value]) -> Result<Vec<String>, Box<dyn Erro
     {
         return Err(format!("wrong file or directory for {output}").into());
     }
-    let mut python = Command::new("python3");
-    python.args([
-        "-I",
-        "-c",
-        "import json,shlex,sys
-print(json.dumps(shlex.split(sys.argv[1])))",
-        entry["command"]
-            .as_str()
-            .ok_or_else(|| format!("missing command for {output}"))?,
-    ]);
-    let args: Vec<String> = serde_json::from_slice(&capture_stdout(python)?)?;
+    let args = split_command(entry)?;
     let dep = format!("{output}.d");
     let suffix = [
         "-MD", "-MQ", &output, "-MF", &dep, "-o", &output, "-c", &file,
@@ -328,6 +312,7 @@ pub(super) fn for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesa_flags::driver_object;
     use serde_json::json;
 
     #[test]
@@ -384,27 +369,27 @@ mod tests {
         let objects = [
             (
                 format!("{DRV_DIR}/{ARENA_SHIM}.c"),
-                driver_shim_object(ARENA_SHIM),
+                driver_object(ARENA_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{READBACK_SHIM}.c"),
-                driver_shim_object(READBACK_SHIM),
+                driver_object(READBACK_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{STATE_MAP_SHIM}.c"),
-                driver_shim_object(STATE_MAP_SHIM),
+                driver_object(STATE_MAP_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{STATE_SHIM}.c"),
-                driver_shim_object(STATE_SHIM),
+                driver_object(STATE_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{SURFACE_SHIM}.c"),
-                driver_shim_object(SURFACE_SHIM),
+                driver_object(SURFACE_SHIM),
             ),
             (
                 format!("{DRV_DIR}/{TEXTURE_SHIM}.c"),
-                driver_shim_object(TEXTURE_SHIM),
+                driver_object(TEXTURE_SHIM),
             ),
             (
                 format!("{WINSYS_DIR}/{SHIM}.c"),

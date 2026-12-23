@@ -718,7 +718,6 @@ fn instr_def_raw(instr: *mut nir_instr) -> Option<*mut nir_def> {
     const DEF_OFFSET: usize = std::mem::offset_of!(nir_undef_instr, def);
     // INFALLIBLE: the assertions pin the shared def offset the arithmetic below
     // relies on, the property the nir.h static_asserts guarantee.
-    const _: () = assert!(DEF_OFFSET == 40);
     const _: () = assert!(std::mem::offset_of!(nir_alu_instr, def) == DEF_OFFSET);
     const _: () = assert!(std::mem::offset_of!(nir_deref_instr, def) == DEF_OFFSET);
     const _: () = assert!(std::mem::offset_of!(nir_tex_instr, def) == DEF_OFFSET);

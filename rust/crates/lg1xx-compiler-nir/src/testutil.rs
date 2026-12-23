@@ -34,9 +34,7 @@ use lg1xx_nir_bindings::generated::{
 
 /// Leak a default-constructed `T` after running `f` over it, and return a
 /// static reference. The test process outlives the walk, so the pointers the
-/// fixture wires stay valid. The bindings' `Default` zero-fills only the
-/// first byte, so the fixtures rely on fresh heap pages reading as zero.
-/// `RUST_PORT.md` owns the gen-nir watch item for the fix.
+/// fixture wires stay valid.
 pub(crate) fn leak_with<T: Default>(f: impl FnOnce(&mut T)) -> &'static mut T {
     let mut t = Box::new(T::default());
     f(&mut t);

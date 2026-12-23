@@ -211,13 +211,11 @@ pub(crate) fn as_load_const(instr: &nir_instr) -> Option<&nir_load_const_instr> 
 /// `static_assert`s, so subtracting that offset from the def address lands on
 /// the instruction base. The offset is `offset_of!(nir_undef_instr, def)`.
 pub(crate) fn def_instr(def: &nir_def) -> &nir_instr {
-    // INFALLIBLE: the assertion pins the shared def offset the arithmetic
-    // below relies on, the property the nir.h static_asserts guarantee.
     const DEF_OFFSET: usize = std::mem::offset_of!(nir_undef_instr, def);
-    const _: () = assert!(DEF_OFFSET == 40);
-    // The arithmetic below recovers the base from any instruction type's def,
-    // so every type must embed its def at this offset. This is the cross-type
-    // equality nir.h pins with static_asserts on nir_def_instr_nonconst.
+    // INFALLIBLE: the arithmetic below recovers the base from any instruction
+    // type's def, so every type must embed its def at this offset. This is the
+    // cross-type equality nir.h pins with static_asserts on
+    // nir_def_instr_nonconst.
     const _: () = assert!(std::mem::offset_of!(nir_alu_instr, def) == DEF_OFFSET);
     const _: () = assert!(std::mem::offset_of!(nir_deref_instr, def) == DEF_OFFSET);
     const _: () = assert!(std::mem::offset_of!(nir_tex_instr, def) == DEF_OFFSET);
