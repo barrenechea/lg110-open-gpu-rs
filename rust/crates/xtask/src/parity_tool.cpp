@@ -10,18 +10,10 @@
  *       The default mode. Deserialize the blob with zeroed options (the
  *       lg1xx_nir_load form, lg1xx_compiler.c:1020 to :1069), compile it
  *       through the C++ ACO compiler (lg1xx_aco_compile_nir) and print the
- *       dwords and the register counts, one line each, for the xtask to diff
- *       against the Rust half.
- *
- * The p4 fixtures mirror the p4 test shapes: one entrypoint function, one
- * empty block. Every exec_list the serializer walks is initialized because
- * exec_list_length and the foreach walks dereference the sentinels, and
- * impl->structured is set because the ACO isel walks blocks through
- * nir_block_cf_tree_next (nir.c:1958), which asserts it. Real driver shaders
- * are structured (nir_function_impl_create_bare, nir.c:679).
- *
- * They do not pass nir_validate_shader (no subgroup size, no jump terminator,
- * no end_block index).
+ *       dwords and the register counts, one line each, or the line "rejected"
+ *       when the compiler rejects the shader, for the xtask to diff against
+ *       the Rust half. Exit 0 in both cases, so stderr holds only what the
+ *       compiler prints.
  */
 #include <cstdint>
 #include <cstdio>
@@ -41,37 +33,6 @@ struct Fixture {
    struct nir_shader *(*make)(const Fixture &fixture);
 };
 
-static struct nir_shader *make_trivial_shader(const Fixture &fixture)
-{
-   mesa_shader_stage stage = fixture.stage;
-   struct nir_shader *s = (struct nir_shader *)calloc(1, sizeof(*s));
-   s->info.stage = stage;
-   exec_list_make_empty(&s->variables);
-
-   struct nir_function *f = (struct nir_function *)calloc(1, sizeof(*f));
-   f->is_entrypoint = true;
-
-   struct nir_function_impl *impl =
-       (struct nir_function_impl *)calloc(1, sizeof(*impl));
-   impl->cf_node.type = nir_cf_node_function;
-   f->impl = impl;
-   impl->function = f;
-
-   exec_list_make_empty(&s->functions);
-   exec_list_push_tail(&s->functions, &f->node);
-
-   exec_list_make_empty(&impl->body);
-   struct nir_block *b = (struct nir_block *)calloc(1, sizeof(*b));
-   b->cf_node.type = nir_cf_node_block;
-   b->cf_node.parent = &impl->cf_node;
-   exec_list_make_empty(&b->instr_list);
-   exec_list_push_tail(&impl->body, &b->cf_node.node);
-
-   exec_list_make_empty(&impl->locals);
-   impl->structured = true;
-   return s;
-}
-
 static_assert(PIPE_FORMAT_R32G32B32_FLOAT == 23);
 static_assert(PIPE_FORMAT_R32G32_FLOAT == 22);
 
@@ -90,6 +51,11 @@ static void store_vec4(nir_builder *b, nir_def *value, unsigned location)
 static nir_builder start_shader(const Fixture &fixture)
 {
    return nir_builder_init_simple_shader(fixture.stage, &BUILDER_OPTIONS, "%s", fixture.name);
+}
+
+static struct nir_shader *make_empty_shader(const Fixture &fixture)
+{
+   return start_shader(fixture).shader;
 }
 
 /* The last two passes of lg1xx_nir_prepare (lg1xx_compiler.c:928). They leave
@@ -164,13 +130,21 @@ static struct nir_shader *make_alu_fs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+static struct nir_shader *make_frag_coord_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_vec4(&b, nir_load_frag_coord(&b), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
-   { "p4-trivial-vs", MESA_SHADER_VERTEX, make_trivial_shader },
-   { "p4-trivial-fs", MESA_SHADER_FRAGMENT, make_trivial_shader },
+   { "p4-trivial-vs", MESA_SHADER_VERTEX, make_empty_shader },
+   { "p4-trivial-fs", MESA_SHADER_FRAGMENT, make_empty_shader },
    { "alu-vs", MESA_SHADER_VERTEX, make_alu_vs },
    { "alu-fs", MESA_SHADER_FRAGMENT, make_alu_fs },
+   { "frag-coord-fs", MESA_SHADER_FRAGMENT, make_frag_coord_fs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)
@@ -306,9 +280,9 @@ static int run_replay(const char *blob_path, const char *formats)
                                    attr_formats.data(),
                                    (unsigned)attr_formats.size());
    if (!ok) {
-      fprintf(stderr, "replay: compile failed\n");
+      printf("rejected\n");
       free(data);
-      return 1;
+      return 0;
    }
    printf("words %u", nd);
    for (unsigned i = 0; i < nd; i++)

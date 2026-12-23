@@ -4,15 +4,15 @@
 //! library using the zeroed-options form the driver replay uses
 //! (`lg1xx_nir_load`, `lg1xx_compiler.c:1020` to `:1069`), compiles it with the
 //! `lg1xx-compiler-nir` pipeline (`pipeline::compile_nir`, the ACO path), and
-//! prints the dwords and the register counts so the xtask diffs them against
-//! the C++ ACO compiler on the same blob.
+//! prints the dwords and the register counts, or the reject, so the xtask diffs
+//! them against the C++ ACO compiler on the same blob.
 //!
 //! The crate is a standalone workspace root (see Cargo.toml), outside
 //! `rust/crates/*`, so the workspace `cargo test --workspace` does not build
 //! it. It links the C NIR library, which only the dev env build provides, so
-//! the xtask supplies the link through `RUSTFLAGS` and the cross linker. The
-//! pure helpers live in `lib.rs` so the host `cargo test --lib` runs them
-//! without that link.
+//! the xtask supplies the link through `CARGO_ENCODED_RUSTFLAGS` and the cross
+//! linker. The pure helpers live in `lib.rs` so the host `cargo test --lib`
+//! runs them without that link.
 //!
 //! The generated bindings expose the `blob` and `nir_shader_compiler_options`
 //! types but not `nir_deserialize` or `blob_reader_init`, so this binary
@@ -21,12 +21,21 @@
 //! (`src/util/blob.c:251` to `:257`), so a zeroed reader with a NULL `current` would
 //! segfault on the first read. The init call fixes that.
 //!
-//! Output on stdout, two lines, parsed by the xtask:
+//! Output on stdout, parsed by the xtask, two lines:
 //!
 //! ```text
 //! words <count> <w0> <w1> ...
 //! regs <num_sgprs> <num_vgprs>
 //! ```
+//!
+//! or, when the compiler rejects the shader, one line with the debug form of the
+//! `NirCompileError`:
+//!
+//! ```text
+//! rejected <reason>
+//! ```
+//!
+//! Both exit 0, so stderr holds only what the compiler prints.
 
 use std::ffi::c_void;
 
@@ -103,8 +112,8 @@ fn run() -> Result<(), String> {
             }
             println!();
             println!("regs {} {}", alloc.num_sgprs, alloc.num_vgprs);
-            Ok(())
         }
-        Err(err) => Err(format!("compile failed: {err:?}")),
+        Err(err) => println!("rejected {err:?}"),
     }
+    Ok(())
 }

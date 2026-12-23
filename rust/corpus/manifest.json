@@ -5,14 +5,14 @@
       "blob": "p4-trivial-vs.nirbin",
       "knobs": [],
       "name": "p4-trivial-vs",
-      "sha256": "0efe121944a96e3bcf541ef295cb11929bffa442ab6892637b0c2da8c3753a01"
+      "sha256": "4f6c0c39fa8dcf0a6d20030d96669803de0649bb95bff1149e1da595c8903a5f"
     },
     {
       "attr_src_formats": [],
       "blob": "p4-trivial-fs.nirbin",
       "knobs": [],
       "name": "p4-trivial-fs",
-      "sha256": "afb9c49e509b0330d56bbe73a02dc04e442e8a884764ee781a10d1820fd42302"
+      "sha256": "350321ad120adb866f3120bbff7c68a9e7db1746d3e7a22d85ffa1419aebe635"
     },
     {
       "attr_src_formats": [
@@ -30,6 +30,13 @@
       "knobs": [],
       "name": "alu-fs",
       "sha256": "646779d2c2a196d523cdef73145c560b1964a316ca771d9e6f40786d59085f93"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "frag-coord-fs.nirbin",
+      "knobs": [],
+      "name": "frag-coord-fs",
+      "sha256": "625df3c69a7e8819431ccca125068b8e550c8e93400de61d6aeb177310e75c32"
     }
   ],
   "version": 1

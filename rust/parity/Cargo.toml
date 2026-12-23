@@ -1,7 +1,7 @@
 [package]
 name = "lg1xx-parity"
 version = "0.1.0"
-description = "The Rust half of the parity corpus gate: deserializes a checked-in serialized NIR blob with the C NIR library and compiles it with the lg1xx-compiler-nir pipeline, printing the dwords for the xtask to diff against the C++ ACO compiler"
+description = "The Rust half of the parity corpus gate: deserializes a checked-in serialized NIR blob with the C NIR library and compiles it with the lg1xx-compiler-nir pipeline, printing the dwords and register counts, or the reject, for the xtask to diff against the C++ ACO compiler"
 publish = false
 edition = "2024"
 rust-version = "1.100"

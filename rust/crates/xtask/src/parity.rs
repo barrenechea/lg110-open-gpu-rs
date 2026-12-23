@@ -5,9 +5,9 @@
 //! blob's sha256, builds a C++ replay that deserializes the blob and compiles it
 //! through `lg1xx_aco_compile_nir`, builds the Rust replay (`rust/parity`, which
 //! deserializes and compiles through `pipeline::compile_nir`), runs both under
-//! `QEMU` on every entry and fails unless the dwords and the register counts
-//! agree on 100% of the corpus. `cargo xtask corpus-capture` regenerates the
-//! blobs and the manifest from the seed fixtures.
+//! `QEMU` on every entry and fails unless the dwords, the register counts, the
+//! rejects and stderr agree on 100% of the corpus. `cargo xtask corpus-capture`
+//! regenerates the blobs and the manifest from the seed fixtures.
 //!
 //! Both halves deserialize the same checked-in blob with the zeroed-options form
 //! the driver replay uses (`lg1xx_nir_load`, `lg1xx_compiler.c:1020` to `:1069`),
@@ -16,12 +16,12 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
 use crate::mesa_flags::{DRIVER_C, DRIVER_CXX, driver_flags};
-use crate::{Paths, capture_stdout, cargo, gen_isa, run_command};
+use crate::{Paths, cargo, gen_isa, run_command};
 
 /// The corpus directory under the workspace, `rust/corpus`.
 const CORPUS_DIR: &str = "corpus";
@@ -42,7 +42,7 @@ struct Fixture {
     name: &'static str,
     attr_src_formats: &'static [u32],
     knobs: &'static [(&'static str, &'static str)],
-    passes_nir_validation: bool,
+    reject_reason: Option<&'static str>,
 }
 
 impl Fixture {
@@ -67,25 +67,31 @@ const FIXTURES: &[Fixture] = &[
         name: "p4-trivial-vs",
         attr_src_formats: &[],
         knobs: &[],
-        passes_nir_validation: false,
+        reject_reason: None,
     },
     Fixture {
         name: "p4-trivial-fs",
         attr_src_formats: &[],
         knobs: &[],
-        passes_nir_validation: false,
+        reject_reason: None,
     },
     Fixture {
         name: "alu-vs",
         attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
         knobs: &[],
-        passes_nir_validation: true,
+        reject_reason: None,
     },
     Fixture {
         name: "alu-fs",
         attr_src_formats: &[],
         knobs: &[],
-        passes_nir_validation: true,
+        reject_reason: None,
+    },
+    Fixture {
+        name: "frag-coord-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: Some("Select(UnsupportedIntrinsic(393))"),
     },
 ];
 
@@ -114,8 +120,8 @@ const ACO_ISEL: &str = "lg1xx_aco/instruction_selection/lg1xx_aco_isel.cpp";
 /// The C encoder, the byte-exact ISA table port, the C reference object.
 const ENCODER_C: &str = "lg1xx_encoder.c";
 /// The build-tree directories under the Mesa build tree that hold the C NIR
-/// libraries, in link order. One owner for both the C++ tool link and the Rust
-/// replay `RUSTFLAGS`, so a dev env library move fails one place, not two.
+/// libraries, in link order. One owner for both the C++ tool link and
+/// [`rust_link_flags`], so a dev env library move fails one place, not two.
 const NIR_LIB_DIRS: &[&str] = &[
     "src/compiler/nir",
     "src/compiler",
@@ -325,18 +331,25 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let mut mismatches = 0;
     for fixture in FIXTURES {
         let name = fixture.name;
-        let cxx_out = run_replay(&tool, paths, &corpus, fixture)?;
-        let rs_out = run_replay(&rust_replay, paths, &corpus, fixture)?;
+        let cxx = run_replay(&tool, paths, &corpus, fixture)?;
+        let rust = run_replay(&rust_replay, paths, &corpus, fixture)?;
 
-        if replays_agree(&cxx_out, &rs_out) {
+        if replays_agree(fixture, &cxx, &rust) {
             eprintln!("  {name}: parity");
         } else {
             mismatches += 1;
             eprintln!(
-                "  MISMATCH {name}: invalid or differing replay output\n    cxx  {:?}\n    rust {:?}",
-                String::from_utf8_lossy(&cxx_out),
-                String::from_utf8_lossy(&rs_out)
+                "  MISMATCH {name}: expected reject reason {:?}",
+                fixture.reject_reason
             );
+            for (side, output) in [("cxx ", &cxx), ("rust", &rust)] {
+                eprintln!(
+                    "    {side} {}\n      stdout {:?}\n      stderr {:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
     }
 
@@ -371,13 +384,8 @@ fn check_corpus_fresh(paths: &Paths, tool: &Path) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// `nir_deserialize` validates and aborts on failure (`nir_serialize.c:2391`),
-/// and the empty p4 shapes fail. Validation is read-only.
 fn replay_env(command: &mut Command, fixture: &Fixture) {
     clean_env(command);
-    if !fixture.passes_nir_validation {
-        command.env("NIR_DEBUG", "novalidate");
-    }
     for (name, value) in fixture.knobs {
         command.env(name, value);
     }
@@ -388,7 +396,7 @@ fn run_replay(
     paths: &Paths,
     corpus: &Path,
     fixture: &Fixture,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+) -> Result<Output, Box<dyn Error>> {
     let mut command = paths.qemu_command(bin);
     replay_env(&mut command, fixture);
     command.arg(corpus.join(fixture.blob()));
@@ -396,12 +404,13 @@ fn run_replay(
     if !formats.is_empty() {
         command.arg(formats);
     }
-    capture_stdout(command)
+    eprintln!("== {command:?}");
+    Ok(command.output()?)
 }
 
 /// Builds the Rust replay crate for the `LoongArch` target with the dev env
-/// cross linker and the C NIR libraries through `RUSTFLAGS`, the link set the
-/// slice 13z-ii probe validated. Returns the binary path.
+/// cross linker and the C NIR libraries through `CARGO_ENCODED_RUSTFLAGS`, the
+/// link set the slice 13z-ii probe validated. Returns the binary path.
 fn build_rust_replay(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
     let manifest_path = paths.workspace.join("parity/Cargo.toml");
     let target_dir = paths.workspace.join("target/parity-replay");
@@ -417,20 +426,20 @@ fn build_rust_replay(paths: &Paths) -> Result<PathBuf, Box<dyn Error>> {
             crate::target_env(Paths::LOONGARCH, "LINKER"),
             paths.cross_gcc(),
         )
-        .env("RUSTFLAGS", rust_link_flags(paths));
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            rust_link_flags(&paths.repo.join(MESA_BUILD)),
+        );
     run_command(command)?;
     Ok(target_dir.join(Paths::LOONGARCH).join("debug/lg1xx-parity"))
 }
 
-/// The `RUSTFLAGS` link set for the Rust replay: the same libraries the C++
-/// tool links, in the same topological order. rustc forwards each `-l` to the
-/// linker, which resolves the archives in command-line order, and these five
-/// are acyclic, so no --start-group is needed. cargo splits `RUSTFLAGS` on
-/// whitespace and does not honour quotes, so a repo path containing a space
-/// would split one `-L` flag in two (recorded as a watch item in
-/// `RUST_PORT.md`).
-fn rust_link_flags(paths: &Paths) -> String {
-    let build = paths.repo.join(MESA_BUILD);
+/// The link set of the Rust replay in the form of `CARGO_ENCODED_RUSTFLAGS`: the
+/// same libraries the C++ tool links, in the same topological order. rustc
+/// forwards each `-l` to the linker, which resolves the archives in
+/// command-line order, and these five are acyclic, so no --start-group is
+/// needed.
+fn rust_link_flags(build: &Path) -> String {
     let mut flags: Vec<String> = Vec::new();
     for dir in NIR_LIB_DIRS {
         flags.push(format!("-L{}", build.join(dir).display()));
@@ -438,7 +447,7 @@ fn rust_link_flags(paths: &Paths) -> String {
     for lib in NIR_LIBS {
         flags.push(format!("-l{lib}"));
     }
-    flags.join(" ")
+    flags.join("\x1f")
 }
 
 fn decimal(field: &str) -> Option<u32> {
@@ -448,11 +457,20 @@ fn decimal(field: &str) -> Option<u32> {
     field.parse().ok()
 }
 
-fn replays_agree(cxx_out: &[u8], rs_out: &[u8]) -> bool {
-    if cxx_out != rs_out {
+fn replays_agree(fixture: &Fixture, cxx: &Output, rust: &Output) -> bool {
+    if !cxx.status.success() || !rust.status.success() || cxx.stderr != rust.stderr {
         return false;
     }
-    let Ok(output) = str::from_utf8(cxx_out) else {
+    match fixture.reject_reason {
+        Some(reason) => {
+            cxx.stdout == b"rejected\n" && rust.stdout == format!("rejected {reason}\n").as_bytes()
+        }
+        None => cxx.stdout == rust.stdout && is_compile_record(&cxx.stdout),
+    }
+}
+
+fn is_compile_record(stdout: &[u8]) -> bool {
+    let Ok(output) = str::from_utf8(stdout) else {
         return false;
     };
     let Some((words, regs)) = output
@@ -515,7 +533,11 @@ fn check_entry_metadata(entry: &Value, fixture: &Fixture) -> Result<(), Box<dyn 
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
     use super::*;
+    use crate::capture_stdout;
 
     /// The fixture names and stages the C++ tool source builds, in source
     /// order, read from its `FIXTURES[]` array.
@@ -568,6 +590,7 @@ mod tests {
                 ("p4-trivial-fs", "MESA_SHADER_FRAGMENT"),
                 ("alu-vs", "MESA_SHADER_VERTEX"),
                 ("alu-fs", "MESA_SHADER_FRAGMENT"),
+                ("frag-coord-fs", "MESA_SHADER_FRAGMENT"),
             ]
         );
     }
@@ -599,35 +622,114 @@ mod tests {
 
     #[test]
     fn replay_uses_only_explicit_knobs() {
-        for (passes_nir_validation, expected) in [
-            (true, vec![b"LG1XX_VTF=1".as_slice()]),
-            (false, vec![b"LG1XX_VTF=1", b"NIR_DEBUG=novalidate"]),
-        ] {
-            let fixture = Fixture {
-                name: "x",
-                attr_src_formats: &[],
-                knobs: &[("LG1XX_VTF", "1")],
-                passes_nir_validation,
-            };
-            let mut command = Command::new("env");
-            command.arg("-0").env("LG1XX_FS_UBO_FIX", "0");
-            replay_env(&mut command, &fixture);
-            let output = capture_stdout(command).unwrap();
-            let mut vars: Vec<_> = output
-                .split(|b| *b == 0)
-                .filter(|line| !line.is_empty() && !line.starts_with(b"PATH="))
-                .collect();
-            vars.sort_unstable();
-            assert_eq!(vars, expected);
+        let fixture = Fixture {
+            name: "x",
+            attr_src_formats: &[],
+            knobs: &[("LG1XX_VTF", "1")],
+            reject_reason: None,
+        };
+        let mut command = Command::new("env");
+        command.arg("-0").env("LG1XX_FS_UBO_FIX", "0");
+        replay_env(&mut command, &fixture);
+        let output = capture_stdout(command).unwrap();
+        let vars: Vec<_> = output
+            .split(|b| *b == 0)
+            .filter(|line| !line.is_empty() && !line.starts_with(b"PATH="))
+            .collect();
+        assert_eq!(vars, [b"LG1XX_VTF=1"]);
+    }
+
+    #[test]
+    fn rust_link_flags_keep_a_path_with_a_space_in_one_flag() {
+        let flags = rust_link_flags(Path::new("/a b/build"));
+        let flags: Vec<&str> = flags.split('\x1f').collect();
+        let want: Vec<String> = NIR_LIB_DIRS
+            .iter()
+            .map(|dir| format!("-L/a b/build/{dir}"))
+            .chain(NIR_LIBS.iter().map(|lib| format!("-l{lib}")))
+            .collect();
+        assert_eq!(flags, want);
+    }
+
+    const COMPILES: &str = "words 2 00000000 abcdef01\nregs 0 4294967295\n";
+    const CXX_REJECT: &str = "rejected\n";
+    const RUST_REJECT: &str = "rejected Reason(1)\n";
+    const EXIT_0: i32 = 0;
+    const EXIT_1: i32 = 1 << 8;
+    const SIGABRT: i32 = 6;
+
+    fn expecting(reject_reason: Option<&'static str>) -> Fixture {
+        Fixture {
+            name: "x",
+            attr_src_formats: &[],
+            knobs: &[],
+            reject_reason,
+        }
+    }
+
+    fn output(wait_status: i32, stdout: impl AsRef<[u8]>, stderr: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(wait_status),
+            stdout: stdout.as_ref().to_vec(),
+            stderr: stderr.into(),
         }
     }
 
     #[test]
-    fn replays_agree_detects_a_one_word_divergence() {
-        let same = b"words 2 00000000 abcdef01\nregs 0 4294967295\n";
-        assert!(replays_agree(same, same));
-        let different = b"words 2 00000001 abcdef01\nregs 0 4294967295\n";
-        assert!(!replays_agree(same, different));
+    fn replays_agree_compares_status_and_stderr_of_every_fixture() {
+        for (fixture, cxx, rust) in [
+            (expecting(None), COMPILES, COMPILES),
+            (expecting(Some("Reason(1)")), CXX_REJECT, RUST_REJECT),
+        ] {
+            for (cxx_status, rust_status, cxx_stderr, rust_stderr, agree) in [
+                (EXIT_0, EXIT_0, "", "", true),
+                (EXIT_0, EXIT_0, "line\n", "line\n", true),
+                (EXIT_0, EXIT_0, "line\n", "", false),
+                (EXIT_0, EXIT_0, "", "line\n", false),
+                (EXIT_1, EXIT_0, "", "", false),
+                (EXIT_0, EXIT_1, "", "", false),
+                (SIGABRT, EXIT_0, "", "", false),
+                (EXIT_0, SIGABRT, "", "", false),
+                (EXIT_1, EXIT_1, "", "", false),
+            ] {
+                assert_eq!(
+                    replays_agree(
+                        &fixture,
+                        &output(cxx_status, cxx, cxx_stderr),
+                        &output(rust_status, rust, rust_stderr)
+                    ),
+                    agree,
+                    "{:?} {cxx_status} {rust_status} {cxx_stderr:?} {rust_stderr:?}",
+                    fixture.reject_reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replays_agree_pins_the_outcome_to_the_fixture() {
+        for (reject_reason, cxx, rust) in [
+            (
+                None,
+                COMPILES,
+                "words 2 00000001 abcdef01\nregs 0 4294967295\n",
+            ),
+            (None, CXX_REJECT, RUST_REJECT),
+            (None, CXX_REJECT, CXX_REJECT),
+            (Some("Reason(1)"), CXX_REJECT, "rejected Reason(2)\n"),
+            (Some("Reason(1)"), COMPILES, RUST_REJECT),
+            (Some("Reason(1)"), CXX_REJECT, COMPILES),
+            (Some("Reason(1)"), COMPILES, COMPILES),
+        ] {
+            assert!(
+                !replays_agree(
+                    &expecting(reject_reason),
+                    &output(EXIT_0, cxx, ""),
+                    &output(EXIT_0, rust, "")
+                ),
+                "{reject_reason:?} {cxx:?} {rust:?}"
+            );
+        }
     }
 
     #[test]
@@ -648,7 +750,8 @@ mod tests {
             b"words 1 00000000\nregs 0 4294967296\n",
             b"words 1 00000000\nregs 0 0\n\n",
         ] {
-            assert!(!replays_agree(bad, bad), "{bad:?}");
+            let bad = output(EXIT_0, bad, "");
+            assert!(!replays_agree(&expecting(None), &bad, &bad), "{bad:?}");
         }
     }
 
@@ -668,7 +771,7 @@ mod tests {
             name: "x",
             attr_src_formats: FORMATS,
             knobs: KNOBS,
-            passes_nir_validation: true,
+            reject_reason: None,
         };
         let good = json!({
             "name": "x",

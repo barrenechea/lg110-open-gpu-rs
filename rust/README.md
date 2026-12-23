@@ -20,7 +20,7 @@ The Rust port of the LG110 stack lives here. The C code in the rest of the repos
 | `show` | The port of [`demos/SHOW.c`](../demos/SHOW.c), which renders off screen and shows the picture in an X window for 20 s. It opens `libX11.so.6` at run time | out of tree: Rust 1.100 |
 | `glshim` | The port of [`demos/GLSHIM.c`](../demos/GLSHIM.c), an `LD_PRELOAD` library that renders an X11 EGL program on the LG110 and copies the frames into its window. A `cdylib` that hooks `dlsym` with a function per architecture, and exports the symbols of the C library and no others | out of tree: Rust 1.100 |
 | `xtask` | Build, lint and ABI checks | out of tree: Rust 1.100 |
-| `lg1xx-parity` | The Rust half of the parity corpus gate: deserializes a serialized NIR blob and compiles it through the `lg1xx-compiler-nir` pipeline, printing the dwords and register counts the xtask diffs against the C++ replay. A standalone workspace root, so the workspace build does not link it | out of tree: Rust 1.100 |
+| `lg1xx-parity` | The Rust half of the parity corpus gate: deserializes a serialized NIR blob and compiles it through the `lg1xx-compiler-nir` pipeline, printing the dwords and register counts, or the reject, that the xtask diffs against the C++ replay. A standalone workspace root, so the workspace build does not link it | out of tree: Rust 1.100 |
 | `lg1xx-hw-fuzz` | cargo-fuzz targets for the `lg1xx-hw` tiling and detile functions: arbitrary geometry and gates exercised against the C contract. A standalone workspace root outside `crates/*`, so the workspace build does not link it. `ci` runs a fmt, clippy and build step on it on the host | out of tree: Rust 1.100 |
 
 ## Prerequisites
@@ -63,7 +63,7 @@ cargo xtask state-difftest      # compare the draw packet builders behind the dr
 cargo xtask state-map-difftest  # compare the state map behind its shim against lg1xx_state_map.c on the host and on LoongArch under QEMU
 cargo xtask winsys-difftest     # compare C and Rust winsys records and output on the host and LoongArch under QEMU, plus a threaded VA test on the host
 cargo xtask demo-difftest       # compare the demo ports against demos/ over stub EGL, GL and X11 libraries on the host and on LoongArch under QEMU
-cargo xtask parity-corpus       # compile the Rust and C++ compilers over the same serialized NIR blobs and compare the dwords and register counts
+cargo xtask parity-corpus       # compile the Rust and C++ compilers over the same serialized NIR blobs and compare the dwords, register counts, rejects and stderr
 cargo xtask corpus-capture      # regenerate rust/corpus/ blobs and manifest.json from the seed fixtures
 cargo xtask gen-isa             # regenerate the lg1xx-isa tables from truth/isa/instbits.tsv. Add --check to verify without writing
 cargo xtask gen-nir             # regenerate the checked-in NIR bindings and intrinsic metadata from the Mesa trees, after comparing their layout with the driver build. Add --check to verify without writing
@@ -426,8 +426,10 @@ to determine whether it passed.
 
 `parity-corpus` checks fresh captures against the committed blobs. It runs
 both compilers with the fixture's knobs and compares complete, well-formed
-word and register records. The winsys gate uses a fake kernel. Neither
-result establishes parity for a full application on the GPU.
+word and register records, and stderr. A fixture that both compilers must
+reject names the exact reason of the Rust one. A crash or a nonzero exit is a
+mismatch, and the run still covers the other fixtures. The winsys gate uses a
+fake kernel. Neither result establishes parity for a full application on the GPU.
 
 ## Miri
 
