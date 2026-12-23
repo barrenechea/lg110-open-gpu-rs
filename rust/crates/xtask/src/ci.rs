@@ -9,7 +9,7 @@ use crate::{
     demo_difftest, detile_difftest, difftest, gen_isa, gen_knobs, gen_nir, libdrm_abi,
     libdrm_difftest, mipgen_difftest, parity, readback_difftest, run_command, srd_difftest,
     state_difftest, state_map_difftest, surface_difftest, texture_difftest, tile_difftest,
-    uapi_layout, winsys_difftest,
+    uapi_layout, verify_core_difftest, winsys_difftest,
 };
 
 const PROFILE_EDITION: &str = "2024";
@@ -128,6 +128,7 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
     uapi_layout::run(paths)?;
     libdrm_abi::run(paths)?;
     libdrm_difftest::run(paths)?;
+    verify_core_difftest::run(paths)?;
     difftest::run(paths)?;
     srd_difftest::run(paths)?;
     tile_difftest::run(paths)?;

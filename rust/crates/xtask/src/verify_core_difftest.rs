@@ -1,0 +1,251 @@
+mod cases;
+mod fixture;
+
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use crate::Paths;
+use crate::verify_core::{self, Record, Verdict};
+use cases::{Case, Expected};
+use fixture::Fixture;
+
+const WORK_DIR: &str = "target/verify-core-difftest";
+const SCRIPT: &str = "truth/rules/verify-core.py";
+const HELPERS: &str = "truth/rules/gate_hashes.py";
+const GATE_START: &str = "\ntry:\n";
+const SUMMARY_START: &str = "print('\\n' + '='*68)\n";
+const FIXED_RECORDS: [(&str, Verdict, &str); 3] = [
+    ("X1-skipped", Verdict::Skip, "a fixed skip"),
+    ("X2-warned", Verdict::Warn, "a fixed warning"),
+    ("X3-blocked", Verdict::Blocked, "a fixed block"),
+];
+
+/// Compares `cargo xtask verify-core` with the Python gate script.
+pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    let work = paths
+        .workspace
+        .join(WORK_DIR)
+        .join(format!("work-{}", std::process::id()));
+    let count = run_in(paths, &work)
+        .map_err(|err| format!("{err}. The work dir is kept at {}", work.display()))?;
+    drop(fs::remove_dir_all(&work));
+    check_command_line(paths)?;
+    eprintln!("verify-core-difftest: {count} cases and the command line match");
+    Ok(())
+}
+
+fn run_in(paths: &Paths, work: &Path) -> Result<usize, Box<dyn Error>> {
+    let source = fs::read_to_string(paths.repo.join(SCRIPT))?;
+    let ported: BTreeSet<&str> = verify_core::gates(&paths.repo)
+        .iter()
+        .map(|record| record.id)
+        .collect();
+    let (gates, summary) = cut_script(&source, &ported)?;
+    let original = Fixture::load(paths)?;
+    let cases = cases::all(&original);
+    let root = work.join("repo");
+    for case in &cases {
+        let records = if case.has_fixed_records {
+            fixed_record_calls()
+        } else {
+            String::new()
+        };
+        prepare(case, &original, &root)
+            .and_then(|()| {
+                fs::copy(paths.repo.join(HELPERS), root.join(HELPERS))?;
+                fs::write(root.join(SCRIPT), [gates, &records, summary].concat())?;
+                compare(case, &root)
+            })
+            .map_err(|err| format!("{} {:?}: {err}", case.name, case.required))?;
+    }
+    Ok(cases.len())
+}
+
+/// Writes the fixture of a case and fails when its edit changes nothing.
+fn prepare(case: &Case, original: &Fixture, root: &Path) -> Result<(), Box<dyn Error>> {
+    if root.exists() {
+        fs::remove_dir_all(root)?;
+    }
+    let mut fixture = original.clone();
+    if let Some(edit) = case.edit {
+        edit(&mut fixture)?;
+        if fixture == *original {
+            return Err("the edit changes nothing".into());
+        }
+    }
+    fixture.write(root)
+}
+
+/// Splits the script into the ported gates and the summary.
+fn cut_script<'a>(
+    source: &'a str,
+    ported: &BTreeSet<&str>,
+) -> Result<(&'a str, &'a str), Box<dyn Error>> {
+    let summary = source
+        .find(SUMMARY_START)
+        .ok_or("the script has no summary")?;
+    let (gates, summary) = source.split_at(summary);
+    for (start, _) in gates.match_indices(GATE_START) {
+        let id = gates[start..]
+            .split_once("rec('")
+            .and_then(|(_, rest)| rest.split('\'').next())
+            .ok_or("a gate of the script records no ID")?;
+        if !ported.contains(id) {
+            return Ok((&gates[..=start], summary));
+        }
+    }
+    Err("every gate is ported, so the script needs no cut".into())
+}
+
+fn fixed_record_calls() -> String {
+    FIXED_RECORDS
+        .map(|(id, verdict, detail)| format!("rec('{id}', '{verdict}', '{detail}')\n"))
+        .concat()
+}
+
+/// Runs both versions on a fixture and compares what they print and return.
+fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
+    let python = Command::new("python3")
+        .arg(root.join(SCRIPT))
+        .args(case.required)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    let mut records = verify_core::gates(root);
+    let gate_count = records.len();
+    if let Some((gate, _)) = case
+        .expected
+        .iter()
+        .find(|(gate, _)| !records.iter().any(|record| gate_name(record.id) == *gate))
+    {
+        return Err(format!("the port has no gate {gate}").into());
+    }
+    if case.has_fixed_records {
+        records.extend(FIXED_RECORDS.map(|(id, verdict, detail)| Record {
+            id,
+            outcome: Ok((verdict, detail.to_owned())),
+        }));
+    }
+    let required: Vec<String> = case.required.iter().map(|&id| id.to_owned()).collect();
+    let mut printed = Vec::new();
+    let result = verify_core::report(&records, &required, &mut printed);
+
+    let python_text = std::str::from_utf8(&python.stdout)?;
+    let mut python_lines = python_text.split('\n');
+    let printed = std::str::from_utf8(&printed)?;
+    let mut rust_lines = printed.split('\n');
+    for record in records.iter().take(gate_count) {
+        let python_line = python_lines.next().ok_or("Python prints too few lines")?;
+        let rust_line = rust_lines.next().ok_or("Rust prints too few lines")?;
+        let raised = check_expected(case, record.id, python_line)?;
+        if raised != record.outcome.is_err() {
+            return Err(format!(
+                "only one side raises:\n  Python: {python_line}\n  Rust:   {rust_line}"
+            )
+            .into());
+        }
+        if !raised && python_line != rust_line {
+            return Err(difference(python_line, rust_line));
+        }
+        if raised && !rust_line.starts_with(&format!("FAIL   {:27} ", record.id)) {
+            return Err(difference(python_line, rust_line));
+        }
+    }
+    let python_rest: Vec<&str> = python_lines.collect();
+    let rust_rest: Vec<&str> = rust_lines.collect();
+    if python_rest != rust_rest {
+        return Err(difference(&python_rest.join("\n"), &rust_rest.join("\n")));
+    }
+    check_exit(&python, result)
+}
+
+fn difference(python: &str, rust: &str) -> Box<dyn Error> {
+    format!("the output differs:\n  Python: {python}\n  Rust:   {rust}").into()
+}
+
+/// Checks the Python verdict of a gate and returns whether the gate raised.
+fn check_expected(case: &Case, id: &str, line: &str) -> Result<bool, Box<dyn Error>> {
+    let (verdict, rest) = line.split_once(' ').ok_or("a line has no verdict")?;
+    let detail = rest
+        .trim_start()
+        .strip_prefix(id)
+        .ok_or_else(|| format!("{line:?} is not the line of {id}"))?
+        .trim_start();
+    let raised = verdict == "FAIL" && is_exception(detail);
+    let gate = gate_name(id);
+    let expected = case
+        .expected
+        .iter()
+        .find(|(name, _)| *name == gate)
+        .map_or(Expected::Passes, |(_, expected)| *expected);
+    let actual = match verdict {
+        "PASS" => Expected::Passes,
+        _ if raised => Expected::Raises,
+        _ => Expected::Fails,
+    };
+    if actual == expected {
+        Ok(raised)
+    } else {
+        Err(format!("the case expects that {gate} {expected:?}, Python prints {line:?}").into())
+    }
+}
+
+fn gate_name(id: &str) -> &str {
+    id.split('-').next().unwrap_or(id)
+}
+
+fn is_exception(detail: &str) -> bool {
+    detail
+        .split_once('(')
+        .is_some_and(|(name, _)| name == "error" || name.ends_with("Error"))
+}
+
+fn check_exit(python: &Output, rust: Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let python_message = std::str::from_utf8(&python.stderr)?.trim_end();
+    let rust_message = rust.err().map(|err| err.to_string());
+    let expected = match python.status.code() {
+        Some(0) => None,
+        Some(1) if python_message.is_empty() => Some("HAS-FAIL"),
+        Some(1) => Some(python_message),
+        _ => return Err(format!("Python ends with {}: {python_message}", python.status).into()),
+    };
+    if rust_message.as_deref() == expected {
+        Ok(())
+    } else {
+        Err(format!("Python ends with {expected:?}, Rust with {rust_message:?}").into())
+    }
+}
+
+/// Checks that the arguments, the output and the exit code pass through the command.
+fn check_command_line(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    let required = ["Z8", "Z9"];
+    let mut stdout = Vec::new();
+    let Err(message) = verify_core::report(
+        &verify_core::gates(&paths.repo),
+        &required.map(str::to_owned),
+        &mut stdout,
+    ) else {
+        return Err("an unknown gate counts as passing".into());
+    };
+    let output = Command::new(std::env::current_exe()?)
+        .arg("verify-core")
+        .args(required)
+        .output()?;
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    if output.status.code() == Some(1)
+        && output.stdout == stdout
+        && stderr == format!("xtask: {message}\n")
+        && stderr.contains("['Z8', 'Z9']")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "`verify-core Z8 Z9` ends with {} and prints:\n{}{stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        )
+        .into())
+    }
+}

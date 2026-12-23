@@ -11,16 +11,16 @@ use std::fs;
 use crate::Paths;
 
 /// The source of the opcode and `InstBits` tables, relative to the repo root.
-const INSTBITS_TSV: &str = "truth/isa/instbits.tsv";
+pub(crate) const INSTBITS_TSV: &str = "truth/isa/instbits.tsv";
 
 /// The source of the `encode_vi` formulas, relative to the repo root.
-const FORMULAS_TSV: &str = "truth/isa/opcode_formulas.tsv";
+pub(crate) const FORMULAS_TSV: &str = "truth/isa/opcode_formulas.tsv";
 
 /// The generated module, relative to the rust workspace.
 const GENERATED_MODULE: &str = "crates/lg1xx-isa/src/generated/mod.rs";
 
 /// The number of opcodes in `instbits.tsv`, which sets the enum and array size.
-const OPCODE_COUNT: usize = 3669;
+pub(crate) const OPCODE_COUNT: usize = 3669;
 
 /// The instruction operand slots the VI encoding uses, `op0..op12`. Mirrors
 /// `OPERAND_SLOTS` in `lg1xx-isa`, which owns the value for the public `encode_vi`
@@ -1547,24 +1547,6 @@ mod tests {
         std::fs::read(paths.repo.join(relative)).unwrap()
     }
 
-    fn isa_numbers(relative: &str) -> Vec<u16> {
-        let raw = read_isa(relative);
-        let text = std::str::from_utf8(&raw).unwrap();
-        text.lines()
-            .map(str::trim_end)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .filter_map(|line| line.split('\t').next()?.parse().ok())
-            .collect()
-    }
-
-    fn is_contiguous_range(numbers: &[u16]) -> bool {
-        numbers.len() == OPCODE_COUNT
-            && numbers
-                .iter()
-                .enumerate()
-                .all(|(index, &number)| usize::from(number) == index)
-    }
-
     fn read_opnames() -> std::collections::HashMap<u16, String> {
         let raw = read_isa("truth/isa/opnames.txt");
         let text = std::str::from_utf8(&raw).unwrap();
@@ -1591,22 +1573,6 @@ mod tests {
             .collect()
     }
 
-    fn read_body_rows() -> Vec<(u16, String)> {
-        let raw = read_isa("truth/isa/opcode_body_map.tsv");
-        let text = std::str::from_utf8(&raw).unwrap();
-        text.lines()
-            .map(str::trim_end)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .filter_map(|line| {
-                let mut fields = line.split('\t');
-                let number = fields.next()?.parse().ok()?;
-                let _name = fields.next()?;
-                let body = fields.next()?;
-                Some((number, body.to_owned()))
-            })
-            .collect()
-    }
-
     fn bump_first_instbits(formulas: &[u8]) -> Vec<u8> {
         let text = std::str::from_utf8(formulas).unwrap();
         // Opcode 0 is the first row and its instbits.tsv value is 0x0, so its token is
@@ -1622,21 +1588,6 @@ mod tests {
     }
 
     #[test]
-    fn gate_a1_instbits_rows_are_the_contiguous_range() {
-        // A1 re-derived from instbits.tsv (truth/rules/verify-core.py:70).
-        let numbers = isa_numbers(super::INSTBITS_TSV);
-        assert!(
-            is_contiguous_range(&numbers),
-            "instbits.tsv must satisfy A1"
-        );
-        // Negative control: duplicating the last number drops 100 and breaks the range.
-        let count = u16::try_from(OPCODE_COUNT).unwrap();
-        let mut gapped: Vec<u16> = (0..count).collect();
-        gapped[100] = gapped[usize::from(count) - 1];
-        assert!(!is_contiguous_range(&gapped));
-    }
-
-    #[test]
     fn gate_a3_instbits_names_match_opnames() {
         // A3 re-derived (truth/rules/verify-core.py:93): every instbits number is in
         // opnames.txt with the same name, no missing and no mismatched.
@@ -1649,25 +1600,6 @@ mod tests {
         let mut wrong = opnames.clone();
         wrong.insert(0, "NOT_THE_REAL_NAME".to_owned());
         assert_eq!(a3_mismatches(&opcodes, &wrong), vec![0]);
-    }
-
-    #[test]
-    fn gate_b1_body_map_has_79_distinct_bodies() {
-        // B1 re-derived (truth/rules/verify-core.py:100): 3669 contiguous rows with 79
-        // distinct body addresses in field 3.
-        let rows = read_body_rows();
-        let numbers: Vec<u16> = rows.iter().map(|(number, _)| *number).collect();
-        let bodies: std::collections::HashSet<&str> =
-            rows.iter().map(|(_, body)| body.as_str()).collect();
-        assert!(is_contiguous_range(&numbers), "body map must be contiguous");
-        assert_eq!(bodies.len(), 79);
-        // Negative control: one fresh body address on row 0 makes it 80 distinct, so the
-        // 79-count assertion would fail on it.
-        let mut extended = rows;
-        extended[0].1 = "0xdeadbeef".to_owned();
-        let extended_bodies: std::collections::HashSet<&str> =
-            extended.iter().map(|(_, body)| body.as_str()).collect();
-        assert_eq!(extended_bodies.len(), 80);
     }
 
     #[test]

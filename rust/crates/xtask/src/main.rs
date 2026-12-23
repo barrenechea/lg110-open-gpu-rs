@@ -5,6 +5,7 @@ mod arena_difftest;
 mod cb_surface_difftest;
 mod ci;
 mod clear_zs_difftest;
+mod closed_files;
 mod demo_difftest;
 mod detile_difftest;
 mod difftest;
@@ -26,6 +27,8 @@ mod surface_difftest;
 mod texture_difftest;
 mod tile_difftest;
 mod uapi_layout;
+mod verify_core;
+mod verify_core_difftest;
 mod winsys_difftest;
 
 use std::env;
@@ -179,6 +182,10 @@ fn main() -> ExitCode {
         Some("libdrm-abi") => libdrm_abi::run(&paths),
         Some("libdrm-difftest") => libdrm_difftest::run(&paths),
         Some("libdrm-facts") => libdrm_abi::print_facts(),
+        Some("verify-core") => {
+            verify_core::run(&paths, &env::args().skip(2).collect::<Vec<_>>())
+        }
+        Some("verify-core-difftest") => verify_core_difftest::run(&paths),
         Some("gen-isa") => gen_isa::run(&paths, env::args().nth(2).as_deref() == Some("--check")),
         Some("gen-knobs") => {
             gen_knobs::run(&paths, env::args().nth(2).as_deref() == Some("--check"))
@@ -190,7 +197,8 @@ fn main() -> ExitCode {
              surface-difftest | mipgen-difftest | clear-zs-difftest | arena-difftest | \
              readback-difftest | state-difftest | state-map-difftest [host] | \
              winsys-difftest | demo-difftest [host] | parity-corpus | corpus-capture | uapi-layout | \
-             libdrm-abi | libdrm-difftest | gen-isa [--check] | \
+             libdrm-abi | libdrm-difftest | verify-core [gate ID ...] | verify-core-difftest | \
+             gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts, libdrm-facts and readback-source are internal)"
                 .into(),
