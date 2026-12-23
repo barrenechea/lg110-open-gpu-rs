@@ -1,0 +1,18 @@
+[package]
+name = "corner"
+version = "0.1.0"
+description = "Checks if the Y mirror is specific to the default framebuffer, the port of demos/CORNER.c"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+demo-egl = { path = "../demo-egl" }
+
+[lints]
+workspace = true

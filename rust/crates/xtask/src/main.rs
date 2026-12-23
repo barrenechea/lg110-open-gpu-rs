@@ -5,6 +5,7 @@ mod arena_difftest;
 mod cb_surface_difftest;
 mod ci;
 mod clear_zs_difftest;
+mod demo_difftest;
 mod detile_difftest;
 mod difftest;
 mod gen_isa;
@@ -166,6 +167,9 @@ fn main() -> ExitCode {
             state_map_difftest::run(&paths, env::args().nth(2).as_deref() == Some("host"))
         }
         Some("winsys-difftest") => winsys_difftest::run(&paths),
+        Some("demo-difftest") => {
+            demo_difftest::run(&paths, env::args().nth(2).as_deref() == Some("host"))
+        }
         Some("parity-corpus") => parity::run(&paths),
         Some("corpus-capture") => parity::capture(&paths),
         Some("uapi-layout") => uapi_layout::run(&paths),
@@ -183,7 +187,7 @@ fn main() -> ExitCode {
              detile-difftest | cb-surface-difftest | apply-difftest | texture-difftest | \
              surface-difftest | mipgen-difftest | clear-zs-difftest | arena-difftest | \
              readback-difftest | state-difftest | state-map-difftest [host] | \
-             winsys-difftest | parity-corpus | corpus-capture | uapi-layout | \
+             winsys-difftest | demo-difftest [host] | parity-corpus | corpus-capture | uapi-layout | \
              libdrm-abi | libdrm-difftest | gen-isa [--check] | \
              gen-knobs [--check] | gen-nir [--check]> \
              (uapi-facts, libdrm-facts and readback-source are internal)"
