@@ -624,6 +624,16 @@ static int answer_wait_idle(struct node *node, union drm_gsgpu_gem_wait_idle *wa
 	return 0;
 }
 
+static int answer_va(struct node *node, const struct drm_gsgpu_gem_va *va)
+{
+	say(" GEM_VA handle=%u pad=%u operation=%u flags=%#x address=%#" PRIx64 " offset=%#" PRIx64
+	    " size=%#" PRIx64, va->handle, va->_pad, va->operation, va->flags,
+	    (uint64_t)va->va_address, (uint64_t)va->offset_in_bo, (uint64_t)va->map_size);
+	if (va->operation == GSGPU_VA_OP_CLEAR || va->flags & GSGPU_VM_PAGE_PRT)
+		return 0;
+	return find_object(node, va->handle) ? 0 : fail(ENOENT);
+}
+
 static int answer_list(union drm_gsgpu_bo_list *list)
 {
 	const struct drm_gsgpu_bo_list_entry *entries = (void *)(uintptr_t)list->in.bo_info_ptr;
@@ -702,6 +712,9 @@ static int answer(int fd, unsigned long request, void *argument)
 		return answer_mmap(node, argument);
 	case DRM_IOCTL_GSGPU_GEM_WAIT_IDLE:
 		return answer_wait_idle(node, argument);
+	/* libdrm asks for both directions, the header for one. */
+	case DRM_IOWR(DRM_COMMAND_BASE + DRM_GSGPU_GEM_VA, struct drm_gsgpu_gem_va):
+		return answer_va(node, argument);
 	case DRM_IOCTL_GSGPU_BO_LIST:
 		return answer_list(argument);
 	default:

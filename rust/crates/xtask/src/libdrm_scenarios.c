@@ -419,41 +419,6 @@ static void query_device_facts(void)
 	CALL(gsgpu_device_deinitialize, device);
 }
 
-static void query_address_ranges(void)
-{
-	static const struct {
-		uint64_t start, max, high_start, high_max;
-	} ranges[] = {
-		{ 0x200000, 0x800000000000, 0, 0 },
-		{ 0x200000, 0x80000000, 0, 0 },
-		{ 0, 0, 0, 0 },
-		{ 0x200000, 0x800000000000, 0xffff800000000000, 0xffffffffffe00000 },
-		{ 0x200000, 0x800000000000, 0xffff800012345000, 0xffff800023456000 },
-		{ 0x200000, 0x800000000000, 0xffffffff00000000, 0xffffffffffffffff },
-		{ 0x200000, 0x800000000000, 0x100000000, 0x100000000 },
-	};
-
-	for (size_t i = 0; i < COUNT(ranges); i++) {
-		uint64_t start = 1, end = 2;
-		uint32_t high = 3;
-
-		kernel.device.virtual_address_offset = ranges[i].start;
-		kernel.device.virtual_address_max = ranges[i].max;
-		kernel.device.high_va_offset = ranges[i].high_start;
-		kernel.device.high_va_max = ranges[i].high_max;
-		gsgpu_device_handle device = open_card();
-		CALL(gsgpu_query_sw_info, device, gsgpu_sw_info_address32_hi, &high);
-		CALL(gsgpu_query_sw_info, device, 1, &high);
-		DUMP(high);
-		CALL(gsgpu_va_range_query, device, 1, &start, &end);
-		DUMP(start);
-		CALL(gsgpu_va_range_query, device, gsgpu_gpu_va_range_general, &start, &end);
-		DUMP(start);
-		DUMP(end);
-		CALL(gsgpu_device_deinitialize, device);
-	}
-}
-
 static const struct scenario scenarios[] = {
 	SCENARIO(open_and_close),
 	SCENARIO(open_render_node),
@@ -480,7 +445,6 @@ static const struct scenario scenarios[] = {
 	SCENARIO(query_values),
 	SCENARIO(query_heaps),
 	SCENARIO(query_device_facts),
-	SCENARIO(query_address_ranges),
 };
 
 static void reset_kernel(void)
@@ -495,9 +459,9 @@ static void reset_kernel(void)
 		bytes[i] = (unsigned char)(i * 11 + 5);
 	kernel.device.device_id = 0x7a25;
 	kernel.device.pci_rev = 1;
-	kernel.device.virtual_address_offset = 0x200000;
-	kernel.device.virtual_address_max = 0x800000000000;
-	kernel.device.virtual_address_alignment = 0x1000;
+	kernel.device.virtual_address_offset = LOW_START;
+	kernel.device.virtual_address_max = LOW_END;
+	kernel.device.virtual_address_alignment = PAGE;
 	kernel.device.high_va_offset = 0;
 	kernel.device.high_va_max = 0;
 }
@@ -537,5 +501,6 @@ int main(void)
 	if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
 		return 1;
 	return !run_all(scenarios, COUNT(scenarios)) ||
-	       !run_all(buffer_scenarios, buffer_scenario_count);
+	       !run_all(buffer_scenarios, buffer_scenario_count) ||
+	       !run_all(va_scenarios, va_scenario_count);
 }

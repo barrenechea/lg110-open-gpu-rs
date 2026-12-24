@@ -621,6 +621,8 @@ static void use_every_command(gsgpu_device_handle device)
 	map(buffers[0]);
 	CALL(gsgpu_bo_cpu_unmap, buffers[0]);
 	wait_for(buffers[0], 5);
+	CALL(gsgpu_bo_va_op, buffers[0], 0, SIZE, 0x200000, 0, GSGPU_VA_OP_MAP);
+	CALL(gsgpu_bo_va_op, buffers[0], 0, SIZE, 0x200000, 0, GSGPU_VA_OP_UNMAP);
 	CALL(gsgpu_bo_list_create, device, 2, buffers, NULL, &list);
 	CALL(gsgpu_bo_list_update, list, 1, buffers, NULL);
 	CALL(gsgpu_bo_list_destroy, list);
@@ -645,12 +647,15 @@ static void use_buffers_beside_a_second_descriptor(void)
 static void interrupt_every_command(void)
 {
 	static const int errors[] = { EINTR, EAGAIN };
-	const int command_count = 10;
 	gsgpu_device_handle device = open_card();
 
-	for (int i = 0; i < 2 * command_count; i++) {
-		fail_ioctl(i % command_count, 2, errors[i / command_count]);
-		use_every_command(device);
+	for (size_t i = 0; i < COUNT(errors); i++) {
+		int success_count = 0;
+
+		do {
+			fail_ioctl(success_count++, 2, errors[i]);
+			use_every_command(device);
+		} while (!kernel.fail_count);
 	}
 	CALL(gsgpu_device_deinitialize, device);
 }

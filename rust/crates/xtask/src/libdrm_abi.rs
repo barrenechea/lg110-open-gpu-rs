@@ -56,6 +56,8 @@ prototypes! {
     gsgpu_bo_list_update(_, _, _, _),
     gsgpu_bo_query_info(_, _),
     gsgpu_bo_set_metadata(_, _),
+    gsgpu_bo_va_op(_, _, _, _, _, _),
+    gsgpu_bo_va_op_raw(_, _, _, _, _, _, _),
     gsgpu_bo_wait_for_idle(_, _, _),
     gsgpu_create_bo_from_user_mem(_, _, _, _),
     gsgpu_device_deinitialize(_),
@@ -73,6 +75,8 @@ prototypes! {
     gsgpu_query_sensor_info(_, _, _, _),
     gsgpu_query_sw_info(_, _, _),
     gsgpu_read_mm_registers(_, _, _, _, _, _),
+    gsgpu_va_range_alloc(_, _, _, _, _, _, _, _),
+    gsgpu_va_range_free(_),
     gsgpu_va_range_query(_, _, _, _),
 }
 
@@ -98,7 +102,9 @@ arities!(
     (A, B, C),
     (A, B, C, D),
     (A, B, C, D, E),
-    (A, B, C, D, E, F)
+    (A, B, C, D, E, F),
+    (A, B, C, D, E, F, G),
+    (A, B, C, D, E, F, G, H)
 );
 
 impl<T: CType> CType for *mut T {
@@ -155,6 +161,7 @@ handles! {
     BoList = "struct gsgpu_bo_list",
     Context = "struct gsgpu_context",
     Device = "struct gsgpu_device",
+    Va = "struct gsgpu_va",
 }
 
 macro_rules! constants {

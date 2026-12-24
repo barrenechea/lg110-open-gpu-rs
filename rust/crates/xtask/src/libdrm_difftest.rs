@@ -21,7 +21,7 @@ const DEFINES: [&str; 4] = [
     "-DHAVE_LIBDRM_ATOMIC_PRIMITIVES=1",
     "-DHAVE_VISIBILITY=1",
 ];
-const HARNESS: [(&str, &str); 5] = [
+const HARNESS: [(&str, &str); 6] = [
     ("libdrm_fake_kernel.h", include_str!("libdrm_fake_kernel.h")),
     ("libdrm_fake_kernel.c", include_str!("libdrm_fake_kernel.c")),
     ("libdrm_scenarios.h", include_str!("libdrm_scenarios.h")),
@@ -29,6 +29,10 @@ const HARNESS: [(&str, &str); 5] = [
     (
         "libdrm_bo_scenarios.c",
         include_str!("libdrm_bo_scenarios.c"),
+    ),
+    (
+        "libdrm_va_scenarios.c",
+        include_str!("libdrm_va_scenarios.c"),
     ),
 ];
 

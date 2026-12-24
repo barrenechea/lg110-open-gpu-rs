@@ -9,8 +9,8 @@ use crate::bo::BoTable;
 use crate::drm::{self, DeviceFd, lock, message};
 use crate::info;
 use crate::types::{GSGPU_GPU_VA_RANGE_GENERAL, GSGPU_SW_INFO_ADDRESS32_HI, GpuInfo};
+use crate::va::VaManagers;
 
-const FOUR_GIB: u64 = 1 << 32;
 /// Words before `dev_info` in the C `struct gsgpu_device` (`gsgpu_internal.h`).
 const C_PREFIX_WORDS: usize = 11;
 
@@ -31,6 +31,7 @@ pub struct Device {
     primary_node_name: Option<OsString>,
     marketing_name: Option<CString>,
     pub(crate) bo_table: Mutex<BoTable>,
+    pub(crate) va_managers: VaManagers,
 }
 
 impl Device {
@@ -69,6 +70,7 @@ impl Device {
         let info = GpuInfo::from(&dev_info);
         Ok(Self {
             c_prefix: [0; C_PREFIX_WORDS],
+            va_managers: VaManagers::new(&dev_info),
             dev_info,
             marketing_name: asic_ids::marketing_name(info.asic_id, info.pci_rev_id),
             info,
@@ -184,10 +186,9 @@ pub unsafe extern "C" fn gsgpu_query_sw_info(
         return -libc::EINVAL;
     }
     // SAFETY: the caller passes a live handle.
-    let dev_info = unsafe { &(*dev).dev_info };
-    let high_end = (dev_info.high_va_offset & !(FOUR_GIB - 1)).wrapping_add(FOUR_GIB);
-    let end = match dev_info.high_va_max.min(high_end) {
-        0 => dev_info.virtual_address_max.min(FOUR_GIB),
+    let managers = unsafe { &(*dev).va_managers };
+    let end = match managers.high_32.end.0 {
+        0 => managers.low_32.end.0,
         high_end => high_end,
     };
     // INFALLIBLE: the shift leaves 32 bits.

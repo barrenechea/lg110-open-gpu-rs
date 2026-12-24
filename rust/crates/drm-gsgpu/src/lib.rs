@@ -9,9 +9,11 @@ mod device;
 mod drm;
 mod info;
 mod types;
+mod va;
 
 pub use bo::*;
 pub use bo_list::*;
 pub use device::*;
 pub use info::*;
 pub use types::*;
+pub use va::*;

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_uint, c_void};
 use std::mem::ManuallyDrop;
+use std::num::Wrapping;
 use std::os::fd::IntoRawFd as _;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,12 +9,14 @@ use std::sync::{Arc, Mutex, Weak};
 
 use lg1xx_uapi::{
     DRM_IOCTL_GSGPU_GEM_CREATE, DRM_IOCTL_GSGPU_GEM_METADATA, DRM_IOCTL_GSGPU_GEM_MMAP,
-    DRM_IOCTL_GSGPU_GEM_OP, DRM_IOCTL_GSGPU_GEM_USERPTR, DRM_IOCTL_GSGPU_GEM_WAIT_IDLE,
-    GSGPU_GEM_DOMAIN_GTT, GSGPU_GEM_DOMAIN_VRAM, GSGPU_GEM_METADATA_OP_GET_METADATA,
-    GSGPU_GEM_METADATA_OP_SET_METADATA, GSGPU_GEM_OP_GET_GEM_CREATE_INFO,
-    GSGPU_GEM_USERPTR_ANONONLY, GSGPU_GEM_USERPTR_REGISTER, GSGPU_GEM_USERPTR_VALIDATE, GemCreate,
-    GemCreateIn, GemMetadata, GemMetadataData, GemMmap, GemMmapIn, GemOp, GemUserptr, GemWaitIdle,
-    GemWaitIdleIn,
+    DRM_IOCTL_GSGPU_GEM_OP, DRM_IOCTL_GSGPU_GEM_USERPTR, DRM_IOCTL_GSGPU_GEM_VA,
+    DRM_IOCTL_GSGPU_GEM_WAIT_IDLE, GSGPU_GEM_DOMAIN_GTT, GSGPU_GEM_DOMAIN_VRAM,
+    GSGPU_GEM_METADATA_OP_GET_METADATA, GSGPU_GEM_METADATA_OP_SET_METADATA,
+    GSGPU_GEM_OP_GET_GEM_CREATE_INFO, GSGPU_GEM_USERPTR_ANONONLY, GSGPU_GEM_USERPTR_REGISTER,
+    GSGPU_GEM_USERPTR_VALIDATE, GSGPU_VA_OP_CLEAR, GSGPU_VA_OP_MAP, GSGPU_VA_OP_REPLACE,
+    GSGPU_VA_OP_UNMAP, GSGPU_VM_PAGE_EXECUTABLE, GSGPU_VM_PAGE_READABLE, GSGPU_VM_PAGE_WRITEABLE,
+    GemCreate, GemCreateIn, GemMetadata, GemMetadataData, GemMmap, GemMmapIn, GemOp, GemUserptr,
+    GemVa, GemWaitIdle, GemWaitIdleIn,
 };
 
 use crate::cs::absolute_timeout;
@@ -23,6 +26,12 @@ use crate::types::{
     BoAllocRequest, BoImportResult, BoInfo, BoMetadata, BufferSizeAlignments,
     GSGPU_BO_HANDLE_TYPE_DMA_BUF_FD, GSGPU_BO_HANDLE_TYPE_GEM_FLINK_NAME, GSGPU_BO_HANDLE_TYPE_KMS,
 };
+use crate::va::align;
+
+const BO_ALIGN_SIZE: u32 = 16 << 10;
+const IOC_READ: u32 = 2 << 30;
+// The C (`gsgpu_bo.c`) sends GEM_VA with drmCommandWriteRead, the uAPI header has write only.
+const GEM_VA_READ_WRITE: u32 = DRM_IOCTL_GSGPU_GEM_VA | IOC_READ;
 
 #[derive(Debug)]
 pub struct Bo {
@@ -586,4 +595,65 @@ pub unsafe extern "C" fn gsgpu_create_bo_from_user_mem(
     // SAFETY: the caller passes a valid pointer.
     unsafe { *buf_handle = Arc::into_raw(bo).cast_mut() };
     0
+}
+
+/// Changes the GPU mapping of whole pages of a buffer, with every access allowed.
+///
+/// # Safety
+///
+/// `bo` must be a live buffer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsgpu_bo_va_op(
+    bo: *mut Bo,
+    offset: u64,
+    size: u64,
+    addr: u64,
+    _flags: u64,
+    ops: u32,
+) -> c_int {
+    // SAFETY: the caller passes a live handle.
+    let dev = unsafe { (*bo).dev };
+    let flags = GSGPU_VM_PAGE_READABLE | GSGPU_VM_PAGE_WRITEABLE | GSGPU_VM_PAGE_EXECUTABLE;
+    let size = align(Wrapping(size), BO_ALIGN_SIZE).0;
+    // SAFETY: the device outlives its buffer, and the caller passes a live one.
+    unsafe { gsgpu_bo_va_op_raw(dev.cast_mut(), bo, offset, size, addr, flags.into(), ops) }
+}
+
+/// Changes the GPU mapping of a buffer, or of no buffer.
+///
+/// # Safety
+///
+/// `dev` must be a live device handle and `bo` null or a live buffer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsgpu_bo_va_op_raw(
+    dev: *mut Device,
+    bo: *mut Bo,
+    offset: u64,
+    size: u64,
+    addr: u64,
+    flags: u64,
+    ops: u32,
+) -> c_int {
+    if !matches!(
+        ops,
+        GSGPU_VA_OP_MAP | GSGPU_VA_OP_UNMAP | GSGPU_VA_OP_CLEAR | GSGPU_VA_OP_REPLACE
+    ) {
+        return -libc::EINVAL;
+    }
+    // INFALLIBLE: the mask leaves 32 bits.
+    let flags = u32::try_from(flags & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    let mut va = GemVa {
+        // SAFETY: the caller passes null or a live handle.
+        handle: unsafe { bo.as_ref() }.map_or(0, |bo| bo.handle),
+        pad: 0,
+        operation: ops,
+        flags,
+        va_address: addr,
+        offset_in_bo: offset,
+        map_size: size,
+    };
+    // SAFETY: the caller passes a live handle.
+    let fd = unsafe { &(*dev).fd };
+    // SAFETY: GEM_VA takes a `GemVa`, which holds no pointer.
+    unsafe { drm::command(fd.0, GEM_VA_READ_WRITE, &mut va) }
 }
