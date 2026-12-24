@@ -1,9 +1,12 @@
 //! The B2 stub and the B3 legacy walker, the two non-ACO compiler backends.
 //!
 //! These are the ports of the C `lg1xx_compile` (the B2 stub,
-//! `lg1xx_compiler.c:139`) and the B3 legacy walker (the NIR fallback inside
-//! `lg1xx_compile_nir`, `lg1xx_compiler.c:196` to the end). Both are reachable
-//! through `LG1XX_NO_ACO` and the ACO failure fallback (`RUST_PORT.md` 6.2).
+//! `lg1xx_compiler.c:139`) and the B3 legacy walker (the non-ACO path inside
+//! `lg1xx_compile_nir`, `lg1xx_compiler.c:196` to the end). Only `LG1XX_NO_ACO`
+//! reaches the walker. The driver uses the stub when the compile at shader
+//! creation fails or the shader is not NIR (`lg1xx_context.c:6412`). When the
+//! draw-time recompile of a vertex shader fails, it keeps the old code
+//! (`lg1xx_context.c:6565`).
 //! They emit `LG1xx` machine dwords directly through the `lg1xx-isa` encoder
 //! with a deterministic linear register scheme, not through the
 //! `lg1xx-compiler-core` semantic IR the ACO path uses, so this crate takes a
@@ -21,8 +24,8 @@
 //! The constant-operand primitives (the inline-integer range, the eight inline
 //! float bit patterns, the bit cast and the `load_const`/vecN constant fold)
 //! have one owner each in [`crate::isel`], the ACO port, because the C reference
-//! carries identical copies in `lg1xx_compiler.c` and `lg1xx_aco_isel.cpp`
-//! and the two Rust ports share them rather than drift.
+//! carries copies in `lg1xx_compiler.c` and `lg1xx_aco_isel.cpp` and the two
+//! Rust ports share them rather than drift.
 //!
 //! Deferred, recorded here and in `RUST_PORT.md`: the C `lg1xx_compile_nir`
 //! wrapper also fills `tex_units_mask`, `ps_input_ena`, `ps_input_vgprs` and
@@ -183,7 +186,7 @@ fn push_stub(buf: &mut Vec<u32>, inst: Result<Inst, EncError>) -> Result<(), Stu
 }
 
 // ==========================================================================
-// B3: the minimal NIR -> LG1xx walker (the non-ACO fallback)
+// B3: the minimal NIR -> LG1xx walker (the non-ACO path)
 // ==========================================================================
 
 /// The register-file bounds, the C `LG1XX_MAX_VGPRS` and `LG1XX_MAX_SGPRS`

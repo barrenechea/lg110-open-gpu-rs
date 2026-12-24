@@ -279,8 +279,7 @@ pub(crate) fn intrinsic_write_mask(intr: &nir_intrinsic_instr) -> Option<u32> {
 }
 
 /// The `component` `const_index` value, the `nir_intrinsic_component` accessor
-/// (`nir_intrinsics_indices.h:270`), which `count_constants` reads for the
-/// `store_output` base component.
+/// (`nir_intrinsics_indices.h:270`).
 #[must_use]
 pub(crate) fn intrinsic_component(intr: &nir_intrinsic_instr) -> Option<u32> {
     intrinsic_index(intr, nir_intrinsic_index_flag_NIR_INTRINSIC_COMPONENT)

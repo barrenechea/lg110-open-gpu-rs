@@ -125,7 +125,7 @@
       "blob": "const-component-vs.nirbin",
       "knobs": [],
       "name": "const-component-vs",
-      "sha256": "3b640f8b78fb5cce3e5f15cce5bfe33e327a6fe40a80fbc568df4168f899a157"
+      "sha256": "bcff370f4d457e08919f19f3ffd6c9faa86c981fa94abbca343b55809dc0fe96"
     },
     {
       "attr_src_formats": [],
@@ -277,6 +277,48 @@
       "knobs": [],
       "name": "uniform-dynamic-if-vs",
       "sha256": "7fecc1b8c4767ae6c5c50015ce79713c1c1d20c31cae7a8a01089ed320c4ff68"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-leg-export-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-leg-export-vs",
+      "sha256": "e297661318aee129471b316fb0a5fd2503a33c282cb3c11784081a60037cd07f"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "varying-export-fs.nirbin",
+      "knobs": [],
+      "name": "varying-export-fs",
+      "sha256": "3de4e8bac87a641b51e881bc72f931b8f047d0315258474f2ff6edd125a757ab"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "partial-varying-vs.nirbin",
+      "knobs": [],
+      "name": "partial-varying-vs",
+      "sha256": "b45b271944b4073cb4144f4185045084ca5063feaaa0f5451d947a91128bd1c6"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-loop-copy-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-loop-copy-vs",
+      "sha256": "c2edc4bd72aebef44421c00dbf0d13fcd651674a6b9a033609b15f5a364585a0"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "tex-1d-const-fs.nirbin",
+      "knobs": [],
+      "name": "tex-1d-const-fs",
+      "sha256": "7b6f55935cf7d644d760c71c40aa493cb451cdbfd419dac6e8ae97841971f6a6"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "query-levels-fs.nirbin",
+      "knobs": [],
+      "name": "query-levels-fs",
+      "sha256": "492d97d5b6a3362f7ae774fd418c26d5f2930ead9153fa9e56f8d4986ecbe862"
     }
   ],
   "version": 1

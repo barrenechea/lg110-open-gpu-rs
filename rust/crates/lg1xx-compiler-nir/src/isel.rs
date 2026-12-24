@@ -591,12 +591,11 @@ pub fn const_operand(bits: u32) -> Operand {
 /// def reads `value[c].u32_`. A `vec2`..`vec4` ALU def recurses into its source
 /// `src[c].src.ssa` with the component `src[c].swizzle[0]`. Any other def is
 /// `None`. The flexible `value` and `src` arrays bound themselves by the def's
-/// `num_components`, so a component outside that count is `None`, where the C
-/// reads garbage out of bounds. The recursion follows the SSA def chain, which
-/// is acyclic, so it terminates. `pub(crate)` so the B3 legacy walker port in
-/// `legacy` shares this one owner of the constant fold (the C reference carries
-/// the same fold twice, `lg1xx_compiler.c:415` and `lg1xx_aco_isel.cpp:343`,
-/// byte-identical).
+/// `num_components`, so a component outside that count is `None`, where the C++
+/// returns false. The recursion follows the SSA def chain, which is acyclic, so
+/// it terminates. `pub(crate)` so the B3 legacy walker port in `legacy` shares
+/// this one owner of the constant fold (the C reference carries the fold twice,
+/// and `RUST_PORT.md` 4.3 has their one difference).
 pub(crate) fn def_const_bits(def: &nir_def, c: u32) -> Option<u32> {
     let instr = nir::def_instr(def);
     if instr.type_ == nir_instr_type_nir_instr_type_load_const {
@@ -1142,17 +1141,16 @@ impl Isel {
     }
 
     /// Pass 1a: count distinct-constant usage across the `store_output`
-    /// channels, the C++ `count_constants` (`lg1xx_aco_isel.cpp:2889`). For each
-    /// `store_output` intrinsic it reads the `write_mask`, the `component` and
-    /// the value source `src[0].ssa`, then for every channel the write mask sets
-    /// it folds the source with `def_const_bits` at `channel - component` and
-    /// accumulates a [`ConstEntry`] keyed on the bit pattern through
-    /// `Isel::add_const_use`. A channel the write mask does not set, a source
-    /// that does not fold, or a null `src[0].ssa` contributes nothing. The C
-    /// trusts the source non-null here and this rejects. The C++ walks every
-    /// block of the CF tree with `nir_foreach_block` (`nir.h:5205`), and this
-    /// walks the full CF tree with `nir::iter_blocks` to match its scope, so a
-    /// `store_output` inside an if or loop body still contributes.
+    /// channels, the C++ `count_constants` (`lg1xx_aco_isel.cpp:2889`). For
+    /// each `store_output` intrinsic it reads the `write_mask` and the value
+    /// source `src[0].ssa`, then for every channel the write mask sets it folds
+    /// the source with `def_const_bits` at that channel and accumulates a
+    /// [`ConstEntry`] keyed on the bit pattern through `Isel::add_const_use`. A
+    /// channel the write mask does not set, a source that does not fold, or a
+    /// null `src[0].ssa` contributes nothing. The C++ walks every block of the
+    /// CF tree with `nir_foreach_block` (`nir.h:5205`), and this walks the full
+    /// CF tree with `nir::iter_blocks` to match its scope, so a `store_output`
+    /// inside an if or loop body still contributes.
     pub fn count_constants(&mut self, func_impl: &nir_function_impl) {
         for block in nir::iter_blocks(func_impl) {
             for instr in nir::iter_instrs(block) {
@@ -1175,13 +1173,6 @@ impl Isel {
                     // defensive for an unmapped flag.
                     continue;
                 };
-                let Some(component) = nir::intrinsic_component(intr) else {
-                    // The store_output row maps COMPONENT to a nonzero slot, so
-                    // this reads Some. The accessor carries the u32 bit pattern,
-                    // so a negative value reads as its pattern. The continue is
-                    // defensive for an unmapped flag.
-                    continue;
-                };
                 let Some(value_def) = nir::intrinsic_src0_def(intr) else {
                     // The C++ trusts src[0].ssa non-null here and would crash on
                     // a null, this rejects it.
@@ -1191,7 +1182,7 @@ impl Isel {
                     if write_mask & (1_u32 << ch) == 0 {
                         continue;
                     }
-                    let Some(bits) = def_const_bits(value_def, ch.wrapping_sub(component)) else {
+                    let Some(bits) = def_const_bits(value_def, ch) else {
                         continue;
                     };
                     self.add_const_use(bits);
@@ -1225,18 +1216,17 @@ impl Isel {
         }
     }
 
-    /// Pre-scan reserve v0 for the VS vertex id, the C++ `load_vertex_id`
+    /// Pre-scan reserve temp id 0 for the VS vertex id, the C++ `load_vertex_id`
     /// pre-scan (`lg1xx_aco_isel.cpp:3873`). For a non-fragment stage, each
-    /// `load_vertex_id` registers its def in the value table at v0 and raises
-    /// `next_vgpr` to 1, so the register allocator never hands v0 out as a temp.
-    /// The stage guard keeps an FS `load_vertex_id`, illegal GLSL that
-    /// `nir_lower_system_values` can produce, from colliding with the FS
-    /// barycentric v0. The C++ registers the vertex id as a non-fixed VGPR
-    /// entry, the `ValEntry` `fixed` default, and reserves v0 through the
-    /// `next_vgpr` raise. The C++ walks every block of the CF tree with
-    /// `nir_foreach_block`, and this walks the full CF tree with
-    /// [`nir::iter_blocks`] to match its scope, so a `load_vertex_id` inside an
-    /// if or loop body still reserves v0.
+    /// `load_vertex_id` registers its def as temp 0 and raises `next_vgpr` to
+    /// 1, so no later temp takes id 0. Only the id is reserved: the register
+    /// allocator may place the temp elsewhere than v0. The stage guard keeps an
+    /// FS `load_vertex_id`, illegal GLSL that `nir_lower_system_values` can
+    /// produce, from taking temp id 0. The C++ registers the vertex id as a
+    /// non-fixed VGPR entry, the `ValEntry` `fixed` default. The C++ walks
+    /// every block of the CF tree with `nir_foreach_block`, and this walks the
+    /// full CF tree with [`nir::iter_blocks`] to match its scope, so a
+    /// `load_vertex_id` inside an if or loop body still reserves id 0.
     fn prescan_load_vertex_id(&mut self, func_impl: &nir_function_impl) {
         for block in nir::iter_blocks(func_impl) {
             for instr in nir::iter_instrs(block) {
@@ -1254,7 +1244,7 @@ impl Isel {
                 }
                 self.vals.push(ValEntry {
                     def: std::ptr::from_ref(&intr.def),
-                    temp: VS_VERTEX_ID_VGPR,
+                    temp: 0,
                     reg_class: RegClass::Vgpr,
                     fixed: false,
                 });
@@ -2925,17 +2915,17 @@ impl Isel {
     }
 
     /// Materialize a constant texture coordinate pair on demand, the R8 path,
-    /// the C++ `materialize_tex_const_coord` (`lg1xx_aco_isel.cpp:1580`). Only
-    /// constants reachable from the `store_output` channels are collected by
-    /// `count_constants`, so a constant used only as a tex coord misses the pool
-    /// and this lands it. MIMG reads the u,v pair from consecutive VGPRs starting
-    /// at the coord base, so the pair lands on two FIXED physical registers, the
-    /// shared `next_vgpr` counter keeps the numbers unique and at or above v2 so
-    /// the barycentric inputs v0/v1 stay reserved. An inline constant moves
+    /// the C++ `materialize_tex_const_coord` (`lg1xx_aco_isel.cpp:1580`).
+    /// `resolve_vgpr_operand` already lands a constant that the pool does not
+    /// hold, so this runs only after a register counter ran out (`RUST_PORT.md`
+    /// 4.3). MIMG reads the u,v pair from consecutive VGPRs starting at the
+    /// coord base, so the pair lands on two FIXED physical registers, the
+    /// shared `next_vgpr` counter keeps the numbers unique and at or above v2
+    /// so the barycentric inputs v0/v1 stay reserved. An inline constant moves
     /// directly (`v_mov_b32 v, imm`), an inline 0 (an inline 0x80 in src0 is
-    /// illegal, phaseR) and a non-inline constant go through `s_mov_b32` (the SOP1
-    /// literal) plus `v_mov_b32 v, s`. Returns `None` when the register bound is
-    /// reached, the C++ "spill unsupported".
+    /// illegal, phaseR) and a non-inline constant go through `s_mov_b32` (the
+    /// SOP1 literal) plus `v_mov_b32 v, s`. Returns `None` when the register
+    /// bound is reached, the C++ "spill unsupported".
     fn materialize_tex_const_coord(&mut self, bu: u32, bv: u32) -> Option<(Operand, Operand)> {
         if self.next_vgpr < FS_INTERP_RESULT_VGPR {
             self.next_vgpr = FS_INTERP_RESULT_VGPR; // reserve v0/v1 (FS barycentric I/J)
@@ -2989,11 +2979,9 @@ impl Isel {
     }
 
     /// Resolve a texture coord pair, the C++ `resolve_tex_coord`
-    /// (`lg1xx_aco_isel.cpp:1614`). The historical path (an interpolated coord, or
-    /// a constant already materialized for `store_output`) is byte-identical, a
-    /// constant that was never materialized falls back to
-    /// [`Isel::materialize_tex_const_coord`]. Returns `None` when neither path
-    /// resolves the pair.
+    /// (`lg1xx_aco_isel.cpp:1614`). A constant pair that `resolve_vgpr_operand`
+    /// could not land falls back to [`Isel::materialize_tex_const_coord`].
+    /// Returns `None` when neither path resolves the pair.
     fn resolve_tex_coord(&mut self, coord: &nir_def) -> Option<(Operand, Operand)> {
         // The C++ gates component 1 on component 0 with && (lg1xx_aco_isel.cpp:1617),
         // and resolve_vgpr_operand emits, so when component 0 fails, component 1 is
@@ -3477,11 +3465,9 @@ impl Isel {
                 nir_instr_type_nir_instr_type_tex => {
                     need_srd = true;
                     self.fs_has_tex = true;
-                    if let Some(tex) = nir::as_tex(instr) {
-                        // SAFETY: tex.src points at num_srcs nir_tex_src elements
-                        // and a tex carries the coord at src[0], so the first
-                        // element is in range. The C++ reads tex->src[0].src.ssa
-                        // without a num_srcs check.
+                    if let Some(tex) = nir::as_tex(instr).filter(|tex| tex.num_srcs > 0) {
+                        // SAFETY: tex.src points at num_srcs nir_tex_src
+                        // elements, and the filter keeps the read inside them.
                         let tex_src = unsafe { &*tex.src };
                         // SAFETY: tex_src.src.ssa is either NULL, which as_ref
                         // yields None for, or a pointer to the coord def the
@@ -4254,7 +4240,7 @@ fn resolve_uniform_operand(c: &mut Isel, def: &nir_def) -> Option<Operand> {
 /// through [`resolve_uniform_operand`] into an `s_mov_b32`, a VGPR phi through
 /// [`Isel::resolve_vgpr_operand`] into a `v_mov_b32`. Reusing the one temp for
 /// every edge is the double-def the register allocator reads as one interval
-/// covering the whole region, no parallel-copy semantics needed.
+/// covering the whole region.
 fn emit_phi_edge_copy(c: &mut Isel, phi: &nir_phi_instr, pred: &nir_block) -> Option<()> {
     let entry = *c.ctx_val(&phi.def)?;
     // SAFETY: nir::phi_src_from_block walks the phi's srcs list and compares
@@ -5671,7 +5657,8 @@ mod tests {
         nir_op_nir_op_ine, nir_op_nir_op_ine32, nir_op_nir_op_ineg, nir_op_nir_op_mov,
         nir_op_nir_op_uge, nir_op_nir_op_uge32, nir_op_nir_op_ult, nir_op_nir_op_ult32,
         nir_op_nir_op_vec2, nir_op_nir_op_vec3, nir_op_nir_op_vec4, nir_op_nir_op_vec5,
-        nir_phi_instr, nir_phi_src, nir_shader, nir_texop_nir_texop_txd,
+        nir_phi_instr, nir_phi_src, nir_shader, nir_texop_nir_texop_query_levels,
+        nir_texop_nir_texop_txd,
     };
 
     /// An `Isel` with one empty block, the current block set to it, so dispatch
@@ -9722,6 +9709,22 @@ mod tests {
     }
 
     #[test]
+    fn fs_textured_interp_prologue_reads_no_source_past_num_srcs() {
+        let x = load_interpolated_input_fixture(0, 0);
+        let x_def = std::ptr::from_mut(&mut x.def);
+        let coord = alu_vec_fixture(nir_op_nir_op_vec2, &[x_def, x_def], 0);
+        let coord_def = std::ptr::from_mut(&mut coord.def);
+        let tex = tex_coord_fixture(nir_texop_nir_texop_query_levels, coord_def);
+        tex.num_srcs = 0;
+        let b = block();
+        wire_forward(&mut b.instr_list, &mut [&mut tex.instr.node]);
+        let mut c = ctx_with_block();
+        c.fs_textured_interp_prologue(b);
+        assert!(c.fs_has_tex);
+        assert_eq!(c.tex_coord_defs.len(), 0);
+    }
+
+    #[test]
     fn emit_interp_defers_a_diffuse_in_a_textured_fs() {
         // In a textured FS an interp that is not a texture coord is a diffuse, fully
         // deferred past the WQM epilogue and the MIMG (lg1xx_aco_isel.cpp:976): it
@@ -11167,7 +11170,7 @@ mod tests {
     #[test]
     fn def_const_bits_rejects_an_out_of_range_component() {
         // num_components is 1, so component 1 is outside the value array and the
-        // bounds-checked read yields None where the C reads garbage.
+        // read yields None, as in the C++.
         let lc = load_const_fixture(&[0x1111_1111]);
         assert_eq!(def_const_bits(&lc.def, 1), None);
     }
@@ -11268,16 +11271,12 @@ mod tests {
     }
 
     #[test]
-    fn count_constants_offsets_each_channel_by_the_component() {
-        // component 2 with every write_mask channel set pins both halves of the
-        // channel-to-value shift. Channels 0 and 1 sit below the component base,
-        // ch.wrapping_sub folds them out of range and def_const_bits rejects
-        // them, so they contribute nothing. Channels 2 and 3 fold value[0] and
-        // value[1]. Folding value[ch] instead of value[ch - component] would
-        // surface 0x3333_3333 and 0x4444_4444 here.
-        let lc = load_const_fixture(&[0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444]);
+    fn count_constants_reads_the_value_channel_whatever_the_component() {
+        // The write mask counts channels of the value, and the component only
+        // moves the export slot (Mesa 26.3.1 nir_lower_io_to_scalar.c:135-142).
+        let lc = load_const_fixture(&[0x1111_1111, 0x2222_2222]);
         let value_def = std::ptr::from_mut(&mut lc.def);
-        let so = store_output_fixture(0b1111, 2, value_def);
+        let so = store_output_fixture(0b0011, 2, value_def);
         let impl_ = impl_with_instr(&mut so.instr);
         let mut c = Isel::default();
         c.count_constants(impl_);
@@ -11651,9 +11650,9 @@ mod tests {
     }
 
     #[test]
-    fn prescan_load_vertex_id_reserves_v0() {
-        // A vertex shader with a load_vertex_id registers its def at v0 and
-        // raises next_vgpr to 1, so the allocator never hands v0 out as a temp.
+    fn prescan_load_vertex_id_reserves_temp_id_0() {
+        // A vertex shader with a load_vertex_id registers its def as temp 0 and
+        // raises next_vgpr to 1, so no later temp takes id 0.
         // The C++ registers it as a non-fixed VGPR entry (lg1xx_aco_isel.cpp:3893).
         let (_shader, impl_) = entrypoint_shader();
         let b = block();
@@ -11664,7 +11663,7 @@ mod tests {
         c.is_fs = false;
         c.prescan_load_vertex_id(impl_);
         assert_eq!(c.vals.len(), 1);
-        assert_eq!(c.vals[0].temp, VS_VERTEX_ID_VGPR);
+        assert_eq!(c.vals[0].temp, 0);
         assert_eq!(c.vals[0].reg_class, RegClass::Vgpr);
         assert!(!c.vals[0].fixed);
         assert_eq!(c.next_vgpr, 1);
@@ -11673,8 +11672,8 @@ mod tests {
     #[test]
     fn prescan_load_vertex_id_skips_fs() {
         // An FS load_vertex_id is illegal GLSL that nir_lower_system_values can
-        // produce. The stage guard keeps it from registering at v0, which the FS
-        // barycentric coords also use (lg1xx_aco_isel.cpp:3892).
+        // produce. The stage guard keeps it from taking temp id 0
+        // (lg1xx_aco_isel.cpp:3892).
         let (_shader, impl_) = entrypoint_shader();
         let b = block();
         let vi = intrinsic_fixture(nir_intrinsic_op_nir_intrinsic_load_vertex_id);

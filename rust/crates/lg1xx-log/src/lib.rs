@@ -1,9 +1,9 @@
 //! The LG110 log sink.
 //!
-//! This crate is the sanctioned stdout and stderr emission the winsys diagnostics
-//! write through, and the driver diagnostics will write through it at the P7
-//! driver port (`RUST_PORT.md` 6.5). The workspace denies
-//! `clippy::print_stdout` and the winsys crate additionally denies
+//! This crate is the sanctioned stdout and stderr emission the winsys and compiler
+//! diagnostics write through, and the driver diagnostics will write through it at
+//! the P7 driver port (`RUST_PORT.md` 6.5). The workspace denies
+//! `clippy::print_stdout`, and `lg1xx-winsys` and `lg1xx-compiler-nir` also deny
 //! `clippy::print_stderr`, so the C `printf` and `fprintf` diagnostics port
 //! through the functions here instead of the print macros. The C reference
 //! writes the winsys failure diagnostics with `fprintf(stderr, ...)` and the
@@ -16,14 +16,17 @@
 use std::fmt;
 use std::io::{self, Write};
 
-/// The emission core: write one formatted line to a writer, the function the
-/// [`stderr`] and [`stdout`] paths share. Tests drive it with a buffer.
+/// The emission core: write one formatted line to a writer with a single write,
+/// the function the [`stderr`] and [`stdout`] paths share. std stderr has no
+/// buffer, so `write_fmt` would write each piece of the format on its own
+/// (<https://github.com/rust-lang/rust/issues/64413>) and other output could land
+/// inside the line.
 ///
 /// # Errors
 ///
 /// Returns the writer error.
 pub(crate) fn emit(w: &mut impl Write, args: fmt::Arguments<'_>) -> io::Result<()> {
-    w.write_fmt(args)
+    w.write_all(args.to_string().as_bytes())
 }
 
 /// Emit one line to stderr, the C `fprintf(stderr, ...)` path. The C return
@@ -60,5 +63,26 @@ mod tests {
             String::from_utf8(buf).ok().as_deref(),
             Some("lg1xx: VM failed: ENOENT\n")
         );
+    }
+
+    struct WriteCounter(usize);
+
+    impl Write for WriteCounter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn emit_writes_a_line_of_several_pieces_once() {
+        let mut writer = WriteCounter(0);
+        let name = String::from("VM");
+        assert!(emit(&mut writer, format_args!("lg1xx: {name} failed: {}\n", 2)).is_ok());
+        assert_eq!(writer.0, 1);
     }
 }

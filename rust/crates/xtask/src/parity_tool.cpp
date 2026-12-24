@@ -38,14 +38,20 @@ static_assert(PIPE_FORMAT_R32G32_FLOAT == 22);
 
 static const nir_shader_compiler_options BUILDER_OPTIONS = { 0 };
 
-static void store_vec4(nir_builder *b, nir_def *value, unsigned location)
+static void store_masked(nir_builder *b, nir_def *value, unsigned location, unsigned mask,
+                         unsigned component)
 {
    nir_io_semantics sem = {};
    sem.location = location;
    sem.num_slots = 1;
-   nir_store_output(b, value, nir_imm_int(b, 0), .base = 0, .write_mask = 0xf,
-                    .component = 0, .src_type = nir_type_float32,
+   nir_store_output(b, value, nir_imm_int(b, 0), .base = 0, .write_mask = mask,
+                    .component = component, .src_type = nir_type_float32,
                     .io_semantics = sem);
+}
+
+static void store_vec4(nir_builder *b, nir_def *value, unsigned location)
+{
+   store_masked(b, value, location, 0xf, 0);
 }
 
 static nir_builder start_shader(const Fixture &fixture)
@@ -153,9 +159,9 @@ static nir_def *sample(nir_builder *b, nir_texop op, nir_def *coord)
    bool has_lod_source = op == nir_texop_txb || op == nir_texop_txl;
    nir_tex_instr *tex = nir_tex_instr_create(b->shader, has_lod_source ? 2 : 1);
    tex->op = op;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->sampler_dim = coord->num_components == 1 ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D;
    tex->dest_type = nir_type_float32;
-   tex->coord_components = 2;
+   tex->coord_components = coord->num_components;
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
    if (has_lod_source)
       tex->src[1] = nir_tex_src_for_ssa(
@@ -265,6 +271,43 @@ static struct nir_shader *make_interp_regs_fs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+static struct nir_shader *make_tex_1d_const_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_vec4(&b, sample(&b, nir_texop_tex, nir_imm_float(&b, 0.25f)), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_query_levels_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 0);
+   tex->op = nir_texop_query_levels;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_int32;
+   nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_scalar levels = nir_get_scalar(&tex->def, 0);
+   store_vec4(&b, vec4_of(&b, levels, levels, levels, levels), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_partial_varying_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_vec4(&b, load_attribute(&b, 0, 4), VARYING_SLOT_POS);
+   store_masked(&b, load_attribute(&b, 1, 2), VARYING_SLOT_VAR0, 0x3, 1);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_varying_export_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   store_vec4(&b, load_varying(&b, bary, 0, 0, 4), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
 static struct nir_shader *make_dynamic_uniform_vs(const Fixture &fixture)
 {
    nir_builder b = start_shader(fixture);
@@ -275,17 +318,10 @@ static struct nir_shader *make_dynamic_uniform_vs(const Fixture &fixture)
    return finish_shader(b);
 }
 
-/* The mask leaves out channel 0: count_constants reads value component
- * ch - component, and with channel 0 it reads far outside the constant. */
 static struct nir_shader *make_const_component_vs(const Fixture &fixture)
 {
    nir_builder b = start_shader(fixture);
-   nir_io_semantics sem = {};
-   sem.location = VARYING_SLOT_POS;
-   sem.num_slots = 1;
-   nir_store_output(&b, nir_imm_vec3(&b, 0.5f, 1.0f, 2.0f), nir_imm_int(&b, 0), .base = 0,
-                    .write_mask = 0x6, .component = 1, .src_type = nir_type_float32,
-                    .io_semantics = sem);
+   store_masked(&b, nir_imm_vec3(&b, 0.5f, 1.0f, 2.0f), VARYING_SLOT_POS, 0x7, 1);
    return finish_shader(b);
 }
 
@@ -487,6 +523,59 @@ static struct nir_shader *make_uniform_loop_leg_vs(const Fixture &fixture)
    nir_store_var(&b, count, nir_iadd(&b, i, nir_imm_int(&b, 1)), 0x1);
    nir_pop_loop(&b, NULL);
    store_position(&b, nir_load_var(&b, sum));
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   return finish_shader(b);
+}
+
+/* The walk skips the else leg of the loop exit, so the store loads the uniform
+ * after its own export. */
+static struct nir_shader *make_uniform_leg_export_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_variable *count = nir_local_variable_create(b.impl, glsl_int_type(), "count");
+   nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+   nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, count);
+   nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, 3)));
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, NULL);
+   nir_def *position = load_uniform(&b, 4, 0);
+   nir_pop_if(&b, NULL);
+   store_vec4(&b, position, VARYING_SLOT_POS);
+   nir_store_var(&b, count, nir_iadd(&b, i, nir_imm_int(&b, 1)), 0x1);
+   nir_pop_loop(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   return finish_shader(b);
+}
+
+/* The latch copy of sum loads the uniform, which the walk skipped in the else
+ * leg of the loop exit. The three phis and the iadd fill the value table to 4
+ * entries, so the load grows it. Without last it does not. */
+static struct nir_shader *make_uniform_loop_copy_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+   nir_variable *count = nir_local_variable_create(b.impl, glsl_int_type(), "count");
+   nir_variable *last = nir_local_variable_create(b.impl, glsl_int_type(), "last");
+   nir_store_var(&b, sum, nir_imm_float(&b, 0.0f), 0x1);
+   nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+   nir_store_var(&b, last, nir_imm_int(&b, 0), 0x1);
+   nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, count);
+   nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, 3)));
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, NULL);
+   nir_def *step = load_uniform(&b, 1, 0);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, sum, step, 0x1);
+   nir_store_var(&b, last, i, 0x1);
+   nir_store_var(&b, count, nir_iadd(&b, i, nir_imm_int(&b, 1)), 0x1);
+   nir_pop_loop(&b, NULL);
+   nir_scalar x = nir_get_scalar(nir_load_var(&b, sum), 0);
+   nir_scalar y = nir_get_scalar(nir_load_var(&b, last), 0);
+   store_vec4(&b, vec4_of(&b, x, y, x, y), VARYING_SLOT_POS);
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_copy_prop(b.shader);
    return finish_shader(b);
@@ -696,6 +785,12 @@ static const Fixture FIXTURES[] = {
    { "uniform-loop-iadd-vs", MESA_SHADER_VERTEX, make_uniform_loop_iadd_vs },
    { "uniform-tex-phi-fs", MESA_SHADER_FRAGMENT, make_uniform_tex_phi_fs },
    { "uniform-dynamic-if-vs", MESA_SHADER_VERTEX, make_uniform_dynamic_if_vs },
+   { "uniform-leg-export-vs", MESA_SHADER_VERTEX, make_uniform_leg_export_vs },
+   { "varying-export-fs", MESA_SHADER_FRAGMENT, make_varying_export_fs },
+   { "partial-varying-vs", MESA_SHADER_VERTEX, make_partial_varying_vs },
+   { "uniform-loop-copy-vs", MESA_SHADER_VERTEX, make_uniform_loop_copy_vs },
+   { "tex-1d-const-fs", MESA_SHADER_FRAGMENT, make_tex_1d_const_fs },
+   { "query-levels-fs", MESA_SHADER_FRAGMENT, make_query_levels_fs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

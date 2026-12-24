@@ -172,11 +172,13 @@ const FIXTURES: &[Fixture] = &[
         reject_reason: None,
         stderr: "",
     },
-    Fixture::printing(
-        "const-component-vs",
-        Some("Sched(TempUseBeforeDef { class: Vgpr, id: 2 })"),
-        "lg1xx aco: schedule: temp (v2) used before its definition\n",
-    ),
+    Fixture {
+        name: "const-component-vs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
     Fixture::printing(
         "ra-recovered-vs",
         None,
@@ -299,6 +301,44 @@ const FIXTURES: &[Fixture] = &[
         "uniform-dynamic-if-vs",
         Some("Select(ControlFlow)"),
         "lg1xx aco: T-UNIFORM-OFFSET-FIX: dynamic load_uniform offset (base=3) has no immediate; falling back to base*16 (column offset dropped)\n",
+    ),
+    Fixture::printing(
+        "uniform-leg-export-vs",
+        Some("Sched(TempUseBeforeDef { class: Sgpr, id: 1 })"),
+        "lg1xx aco: schedule: temp (s1) used before its definition\n",
+    ),
+    Fixture {
+        name: "varying-export-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "partial-varying-vs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-loop-copy-vs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "tex-1d-const-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: Some("Select(UnsupportedTexOp(0))"),
+        stderr: "",
+    },
+    Fixture::printing(
+        "query-levels-fs",
+        Some("Select(UnsupportedTexOp(11))"),
+        "[lg1xx-aco] unsupported tex op 0xb (LG1XX_TEXOP_REJECT)\n",
     ),
 ];
 
@@ -839,6 +879,12 @@ mod tests {
                 ("uniform-loop-iadd-vs", "MESA_SHADER_VERTEX"),
                 ("uniform-tex-phi-fs", "MESA_SHADER_FRAGMENT"),
                 ("uniform-dynamic-if-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-leg-export-vs", "MESA_SHADER_VERTEX"),
+                ("varying-export-fs", "MESA_SHADER_FRAGMENT"),
+                ("partial-varying-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-loop-copy-vs", "MESA_SHADER_VERTEX"),
+                ("tex-1d-const-fs", "MESA_SHADER_FRAGMENT"),
+                ("query-levels-fs", "MESA_SHADER_FRAGMENT"),
             ]
         );
     }

@@ -1,7 +1,7 @@
 [package]
 name = "lg1xx-log"
 version = "0.1.0"
-description = "The LG110 log sink: the sanctioned stdout and stderr emission the winsys diagnostics write through and the driver diagnostics will write through at the P7 driver port"
+description = "The LG110 log sink: the sanctioned stdout and stderr output of the driver crates"
 publish = false
 edition.workspace = true
 rust-version = "1.85"

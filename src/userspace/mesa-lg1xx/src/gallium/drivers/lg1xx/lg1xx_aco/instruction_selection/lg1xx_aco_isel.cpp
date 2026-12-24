@@ -339,11 +339,11 @@ struct Isel {
    Instruction &append(Opcode op) { return prog->append(*block, op); }
 };
 
-/* Constant folding through load_const / vecN (mirrors lg1xx_compiler.c). */
+/* Constant folding through load_const / vecN (mirrors lg1xx_compiler.c, which has no bound). */
 static bool def_const_bits(const nir_def *def, unsigned c, uint32_t *bits)
 {
    const nir_instr *instr = nir_def_instr(def);
-
+   if (c >= def->num_components) return false;
    switch (instr->type) {
    case nir_instr_type_load_const: {
       const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
@@ -2283,7 +2283,7 @@ static bool emit_store_output(Isel &c, const nir_intrinsic_instr *intr)
       else
          return false;
    }
-
+   const size_t exp_index = c.block->instructions.size();
    Instruction &ins = c.append(Opcode::exp);
    ins.aux[0] = tgt;
    /* VS varying (param) exports always pad to 4 channels (en=0xF), reusing the
@@ -2312,7 +2312,7 @@ static bool emit_store_output(Isel &c, const nir_intrinsic_instr *intr)
    ins.aux[2] = (tgt == 0 || tgt == 12) ? 1u : 0u;   /* done */
    ins.aux[3] = (tgt == 0) ? 1u : 0u;                /* vm */
    } /* T-EXP-DONE-LAST-MRT */
-
+   Operand src[4];   /* a resolve can grow the block and move ins */
    for (unsigned ch = 0; ch < 4; ch++) {
       if (!(wrmask & (1u << ch)))
          continue;                  /* value component ch not written (src stays None) */
@@ -2321,7 +2321,7 @@ static bool emit_store_output(Isel &c, const nir_intrinsic_instr *intr)
       /* Fixed when the value is the MIMG result (v0..v3) or an FS interp result;
        * Temp otherwise (VS attributes / ALU temps).  Value component ch maps to
        * EXP slot ch+comp so varying components stay 1:1 with io_semantics. */
-      if (!resolve_vgpr_operand(c, val->ssa, ch, &ins.src[ch + comp]))
+      if (!resolve_vgpr_operand(c, val->ssa, ch, &src[ch + comp]))
          return false;
    }
 
@@ -2330,18 +2330,18 @@ static bool emit_store_output(Isel &c, const nir_intrinsic_instr *intr)
    if (is_param) {
       Operand last = Operand::none();
       for (int i = 3; i >= 0; i--) {
-         if (ins.src[i].kind != Operand::Kind::None) {
-            last = ins.src[i];
+         if (src[i].kind != Operand::Kind::None) {
+            last = src[i];
             break;
          }
       }
       if (last.kind != Operand::Kind::None) {
          for (int i = 0; i < 4; i++)
-            if (ins.src[i].kind == Operand::Kind::None)
-               ins.src[i] = last;
+            if (src[i].kind == Operand::Kind::None)
+               src[i] = last;
       }
    }
-
+   std::copy(src, src + 4, c.block->instructions[exp_index].src);
    /* 双 export 间 s_waitcnt expcnt(0) (闭源 vs_text.bin dw[12], 根因 C):
     * exp pos0(done=1) 后必须等 EXP 队列排空再发下一条 exp param0, 否则顶点/变元
     * 可能被 CP 乱序消费 (DRAW#2 定谳根因 C)。只对 VS 的 POS0 出口补一次。 */
@@ -2898,14 +2898,14 @@ static void count_constants(Isel &c, nir_function_impl *impl)
          continue;
 
       unsigned wrmask = nir_intrinsic_write_mask(intr);
-      unsigned comp = nir_intrinsic_component(intr);
+
       const nir_def *def = intr->src[0].ssa;
 
       for (unsigned ch = 0; ch < 4; ch++) {
          uint32_t bits;
          if (!(wrmask & (1u << ch)))
             continue;
-         if (!def_const_bits(def, ch - comp, &bits))
+         if (!def_const_bits(def, ch, &bits))
             continue;
 
          size_t i;
@@ -3084,19 +3084,19 @@ static bool emit_phi_edge_copy(Isel &c, nir_phi_instr *phi, nir_block *pred)
    nir_phi_src *ps = nir_phi_get_src_from_block(phi, pred);
    if (!ps)
       return false;
-
+   const ValEntry entry = *v;   /* the resolve can grow c.vals and move *v */
    Operand src;
-   if (v->reg_class == RegClass::SGPR) {
+   if (entry.reg_class == RegClass::SGPR) {
       if (!resolve_uniform_operand(c, ps->src.ssa, &src))
          return false;
       Instruction &ins = c.append(Opcode::s_mov_b32);
-      ins.dst = Operand::temp(v->temp, RegClass::SGPR);
+      ins.dst = Operand::temp(entry.temp, RegClass::SGPR);
       ins.src[0] = src;
    } else {
       if (!resolve_vgpr_operand(c, ps->src.ssa, 0, &src))
          return false;
       Instruction &ins = c.append(Opcode::v_mov_b32);
-      ins.dst = Operand::temp(v->temp, RegClass::VGPR);
+      ins.dst = Operand::temp(entry.temp, RegClass::VGPR);
       ins.src[0] = src;
    }
    return true;
@@ -3844,7 +3844,7 @@ bool select_nir(struct nir_shader *nir, Program &out,
              * from diffuse (deferred p1+p2 after MIMG, 病灶 B). */
             c.fs_has_tex = true;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            const nir_def *coord = tex->src[0].src.ssa;
+            const nir_def *coord = tex->num_srcs ? tex->src[0].src.ssa : nullptr;
             /* Register the load_interpolated_input def(s) that feed the 2D coord
              * (u, v).  resolve_interp_def follows the vecN/mov pack chain so both
              * forms are recognized:
