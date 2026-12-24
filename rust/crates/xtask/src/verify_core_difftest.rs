@@ -1,11 +1,11 @@
 mod cases;
 mod contents_cases;
+mod dev_env_cases;
 mod firmware_cases;
 mod fixture;
 mod libdrm_cases;
 mod tree_cases;
 
-use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -20,8 +20,12 @@ use fixture::{EM_LOONGARCH, Fixture, executable_header};
 const WORK_DIR: &str = "target/verify-core-difftest";
 const SCRIPT: &str = "truth/rules/verify-core.py";
 const HELPERS: &str = "truth/rules/gate_hashes.py";
-const GATE_START: &str = "\ntry:\n";
 const SUMMARY_START: &str = "print('\\n' + '='*68)\n";
+const PARSER_ERRORS: [&str; 3] = [
+    "While reading from ",
+    "Source contains parsing errors",
+    "File contains no section headers",
+];
 const DEFAULT_VERDICTS: [(&str, Expected); 3] = [
     ("G2", Expected::Skips),
     ("G5", Expected::Skips),
@@ -40,11 +44,10 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
         .workspace
         .join(WORK_DIR)
         .join(format!("work-{}", std::process::id()));
-    let records = verify_core::gates(&paths.repo);
-    let count = run_in(paths, &work, &records)
+    let count = run_in(paths, &work)
         .map_err(|err| format!("{err}. The work dir is kept at {}", work.display()))?;
     drop(fs::remove_dir_all(&work));
-    check_command_line(&records)?;
+    check_command_line(&verify_core::gates(&paths.repo))?;
     eprintln!("verify-core-difftest: {count} cases and the command line match");
     Ok(())
 }
@@ -62,10 +65,12 @@ fn check_git_environment() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn run_in(paths: &Paths, work: &Path, records: &[Record]) -> Result<usize, Box<dyn Error>> {
+fn run_in(paths: &Paths, work: &Path) -> Result<usize, Box<dyn Error>> {
     let source = fs::read_to_string(paths.repo.join(SCRIPT))?;
-    let ported: BTreeSet<&str> = records.iter().map(|record| record.id).collect();
-    let (gates, summary) = cut_script(&source, &ported)?;
+    let summary = source
+        .find(SUMMARY_START)
+        .ok_or("the script has no summary")?;
+    let (gates, summary) = source.split_at(summary);
     let original = Fixture::load(paths)?;
     let with_libdrm = original.with_libdrm()?;
     let cases = cases::all(&original);
@@ -134,27 +139,6 @@ fn prepare(case: &Case, base: &Fixture, root: &Path) -> Result<(), Box<dyn Error
     }
 }
 
-/// Splits the script into the ported gates and the summary.
-fn cut_script<'a>(
-    source: &'a str,
-    ported: &BTreeSet<&str>,
-) -> Result<(&'a str, &'a str), Box<dyn Error>> {
-    let summary = source
-        .find(SUMMARY_START)
-        .ok_or("the script has no summary")?;
-    let (gates, summary) = source.split_at(summary);
-    for (start, _) in gates.match_indices(GATE_START) {
-        let id = gates[start..]
-            .split_once("rec('")
-            .and_then(|(_, rest)| rest.split('\'').next())
-            .ok_or("a gate of the script records no ID")?;
-        if !ported.contains(id) {
-            return Ok((&gates[..=start], summary));
-        }
-    }
-    Err("every gate is ported, so the script needs no cut".into())
-}
-
 fn fixed_record_calls() -> String {
     FIXED_RECORDS
         .map(|(id, verdict, detail)| format!("rec('{id}', '{verdict}', '{detail}')\n"))
@@ -166,6 +150,7 @@ fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
     let python = Command::new("python3")
         .arg(root.join(SCRIPT))
         .args(case.required)
+        .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()?;
     let mut records = verify_core::gates(root);
@@ -194,13 +179,22 @@ fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
     let result = verify_core::report(&records, &required, &mut printed);
 
     let python_text = std::str::from_utf8(&python.stdout)?;
-    let mut python_lines = python_text.split('\n');
+    let mut python_lines = python_text.split('\n').peekable();
     let printed = std::str::from_utf8(&printed)?;
     let mut rust_lines = printed.split('\n');
-    for record in records.iter().take(gate_count) {
-        let python_line = python_lines.next().ok_or("Python prints too few lines")?;
+    for (index, record) in records.iter().enumerate().take(gate_count) {
+        let next_id = records.get(index + 1).map(|record| record.id);
+        let mut python_line = python_lines
+            .next()
+            .ok_or("Python prints too few lines")?
+            .to_owned();
+        while let Some(line) =
+            python_lines.next_if(|line| !line.is_empty() && !is_record_of(line, next_id))
+        {
+            python_line = format!("{python_line}\n{line}");
+        }
         let rust_line = rust_lines.next().ok_or("Rust prints too few lines")?;
-        let raised = check_expected(case, record.id, python_line)?;
+        let raised = check_expected(case, record.id, &python_line)?;
         if raised != record.outcome.is_err() {
             return Err(format!(
                 "only one side raises:\n  Python: {python_line}\n  Rust:   {rust_line}"
@@ -208,10 +202,10 @@ fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
             .into());
         }
         if !raised && python_line != rust_line {
-            return Err(difference(python_line, rust_line));
+            return Err(difference(&python_line, rust_line));
         }
         if raised && !rust_line.starts_with(&format!("FAIL   {:27} ", record.id)) {
-            return Err(difference(python_line, rust_line));
+            return Err(difference(&python_line, rust_line));
         }
     }
     let python_rest: Vec<&str> = python_lines.collect();
@@ -220,6 +214,11 @@ fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
         return Err(difference(&python_rest.join("\n"), &rust_rest.join("\n")));
     }
     check_exit(&python, result)
+}
+
+/// Tells whether a line starts the record of a gate.
+fn is_record_of(line: &str, id: Option<&str>) -> bool {
+    id.is_some() && line.split_whitespace().nth(1) == id
 }
 
 fn difference(python: &str, rust: &str) -> Box<dyn Error> {
@@ -235,6 +234,9 @@ fn check_expected(case: &Case, id: &str, line: &str) -> Result<bool, Box<dyn Err
         .ok_or_else(|| format!("{line:?} is not the line of {id}"))?
         .trim_start();
     let raised = verdict == "FAIL" && is_exception(detail);
+    if line.contains('\n') && !is_parser_error(detail) {
+        return Err(format!("the record of {id} has more than one line: {line:?}").into());
+    }
     let gate = gate_name(id);
     let expected = case
         .expected
@@ -261,9 +263,15 @@ fn gate_name(id: &str) -> &str {
 }
 
 fn is_exception(detail: &str) -> bool {
-    detail
-        .split_once('(')
-        .is_some_and(|(name, _)| name == "error" || name.ends_with("Error"))
+    is_parser_error(detail)
+        || detail
+            .split_once('(')
+            .is_some_and(|(name, _)| name == "error" || name.ends_with("Error"))
+}
+
+/// Tells whether a text is the `repr` of a `configparser` error, which is its bare message.
+fn is_parser_error(detail: &str) -> bool {
+    PARSER_ERRORS.iter().any(|start| detail.starts_with(start))
 }
 
 fn check_exit(python: &Output, rust: Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {

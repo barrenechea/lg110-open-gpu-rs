@@ -217,7 +217,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::{Paths, target_env};
     use crate::parity::{MESA_BUILD, MESA_SRC};
-    use crate::verify_core::{sources, toolchain};
+    use crate::verify_core::{dev_env, sources, toolchain};
     use crate::winsys_difftest::OVERLAY_DIR;
 
     const SETUP_SH: &str = include_str!("../../../../build/recipes/dev-env/setup.sh");
@@ -289,6 +289,7 @@ mod tests {
             sources::MESON_OPTIONS,
             format!("{MESA_BUILD}/meson-info/intro-buildoptions.json")
         );
+        assert_eq!(dev_env::SETUP_DIGEST, format!("{env}/.setup.sha256"));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::Path;
 
 use super::fixture::{ClosedFile, Fixture};
-use super::{contents_cases, firmware_cases, libdrm_cases, tree_cases};
+use super::{contents_cases, dev_env_cases, firmware_cases, libdrm_cases, tree_cases};
 use crate::closed_files::CLOSED_FILES_TSV;
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV, OPCODE_COUNT};
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, OPNAMES};
@@ -17,8 +17,9 @@ pub(super) enum Expected {
     Warns,
 }
 
-type Edit = fn(&mut Fixture) -> Result<(), Box<dyn Error>>;
-type Step = fn(&Path) -> Result<(), Box<dyn Error>>;
+pub(super) type Changed = Result<(), Box<dyn Error>>;
+type Edit = fn(&mut Fixture) -> Changed;
+type Step = fn(&Path) -> Changed;
 pub(super) type Verdicts = &'static [(&'static str, Expected)];
 
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +49,7 @@ pub(super) fn case(name: &'static str, expected: Verdicts, edit: Edit) -> Case {
     changed_case(name, expected, Change::Edit(edit))
 }
 
-/// Makes a case that changes the files or the git index after `git add`.
+/// Makes a case that changes the files or the git index after the Mesa source is assembled.
 pub(super) fn step_case(name: &'static str, expected: Verdicts, step: Step) -> Case {
     changed_case(name, expected, Change::Step(step))
 }
@@ -98,6 +99,7 @@ pub(super) fn all(original: &Fixture) -> Vec<Case> {
     cases.extend(firmware_cases::all());
     cases.extend(contents_cases::all());
     cases.extend(libdrm_cases::all());
+    cases.extend(dev_env_cases::all());
     cases.extend(required_gates());
     cases
 }

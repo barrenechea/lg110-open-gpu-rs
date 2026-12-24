@@ -4,7 +4,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use super::cases::Expected::{Fails, Passes, Raises};
-use super::cases::{ALL_PASS, Case, Change, Verdicts, changed_case};
+use super::cases::{ALL_PASS, Case, Change, Changed, Verdicts, changed_case};
 use super::fixture::{Entry, Fixture, NO_OBJECT, isolated_git, set_index_entries};
 use crate::libdrm_difftest::LIBDRM;
 use crate::verify_core::libdrm::UPSTREAM_TREE;
@@ -22,8 +22,6 @@ const LINK: &str = "tests/amdgpu/.editorconfig";
 const PROGRAM: &str = "intel/tests/test-batch.sh";
 const FAILS: Verdicts = &[("G8", Fails)];
 const RAISES: Verdicts = &[("G8", Raises)];
-
-type Changed = Result<(), Box<dyn Error>>;
 
 /// Lists the cases for gate G8.
 pub(super) fn all() -> Vec<Case> {
@@ -73,23 +71,12 @@ fn read_text(fixture: &mut Fixture, name: &str) -> Result<String, Box<dyn Error>
     Ok(String::from_utf8(bytes(fixture, name)?.clone())?)
 }
 
-fn write_text(fixture: &mut Fixture, name: &str, text: String) -> Changed {
-    *bytes(fixture, name)? = text.into_bytes();
-    Ok(())
-}
-
-/// Replaces the only place of a text.
 fn replace(fixture: &mut Fixture, name: &str, from: &str, to: &str) -> Changed {
-    let text = read_text(fixture, name)?;
-    if text.matches(from).count() != 1 {
-        return Err(format!("{name} does not have {from:?} once").into());
-    }
-    write_text(fixture, name, text.replacen(from, to, 1))
+    fixture.replace(&below(name), from, to)
 }
 
 fn append(fixture: &mut Fixture, name: &str, more: &str) -> Changed {
-    bytes(fixture, name)?.extend_from_slice(more.as_bytes());
-    Ok(())
+    fixture.append(&below(name), more)
 }
 
 fn upstream_line(fixture: &mut Fixture, name: &str) -> Result<String, Box<dyn Error>> {
@@ -222,7 +209,8 @@ fn patched_files() -> Vec<Case> {
                 return Err(format!("{OPTIONS} has other lines").into());
             }
             lines.splice(32..32, copy);
-            write_text(fixture, OPTIONS, lines.join("\n") + "\n")
+            *bytes(fixture, OPTIONS)? = (lines.join("\n") + "\n").into_bytes();
+            Ok(())
         }),
         edited("libdrm: patched file executable", FAILS, |fixture| {
             let contents = read_text(fixture, ROOT_BUILD)?;
@@ -375,14 +363,10 @@ fn upstream_lines() -> Vec<Case> {
         edited(
             "libdrm: upstream list, CRLF line ends",
             ALL_PASS,
-            |fixture| {
-                let text = read_text(fixture, UPSTREAM_TREE)?;
-                write_text(fixture, UPSTREAM_TREE, text.replace('\n', "\r\n"))
-            },
+            |fixture| fixture.edit_text(&below(UPSTREAM_TREE), |text| text.replace('\n', "\r\n")),
         ),
         edited("libdrm: upstream list, CR line ends", ALL_PASS, |fixture| {
-            let text = read_text(fixture, UPSTREAM_TREE)?;
-            write_text(fixture, UPSTREAM_TREE, text.replace('\n', "\r"))
+            fixture.edit_text(&below(UPSTREAM_TREE), |text| text.replace('\n', "\r"))
         }),
     ]
 }

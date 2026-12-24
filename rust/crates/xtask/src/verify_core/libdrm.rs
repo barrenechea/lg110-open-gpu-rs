@@ -7,6 +7,7 @@ use std::process::Command;
 use super::git_objects::{blob_entry, object_id};
 use super::{
     Outcome, Record, Verdict, git, git_output, in_work_folder, python_dict, split_git_list,
+    text_mode,
 };
 use crate::libdrm_difftest::LIBDRM;
 
@@ -177,11 +178,6 @@ fn find_patch(libdrm: &Path) -> Result<String, Box<dyn Error>> {
     names.pop().filter(|_| count == 1).ok_or_else(|| {
         format!("expected exactly one 0001-*.patch in the libdrm tree, found {count}").into()
     })
-}
-
-/// Ends every line with LF as Python's text mode does.
-fn text_mode(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn read_upstream(text: &str) -> Result<TreeEntries<'_>, Box<dyn Error>> {

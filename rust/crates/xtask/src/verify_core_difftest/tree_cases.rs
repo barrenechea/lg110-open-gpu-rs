@@ -1,16 +1,17 @@
 use std::error::Error;
 
-use super::cases::Expected::{Fails, Raises};
+use super::cases::Expected::{Fails, Passes, Raises};
 use super::cases::{ALL_PASS, Case, Verdicts, case};
 use super::fixture::{Entry, Fixture, Tree, fake_gcc, shell_script};
+use super::gate_name;
 use crate::parity::MESA_BUILD;
 use crate::verify_core::contents::{CONFIGURED_FILES, VENDOR_KERNEL};
 use crate::verify_core::firmware::FIRMWARE;
-use crate::verify_core::git;
 use crate::verify_core::sources::{
     DRIVER, INTEGRATION_PATCH, KERNEL, KERNEL_MAIN, MESON_OPTIONS, VULKAN, WINSYS,
 };
 use crate::verify_core::toolchain::{CROSS_GCC, INCLUDE_FOLDERS, SYSROOT, TBLGEN};
+use crate::verify_core::{Verdict, dev_env, git};
 
 const EM_X86_64: u16 = 62;
 
@@ -45,6 +46,14 @@ fn real_tree(original: &Fixture) -> Case {
     let firmware = original.repo.join(FIRMWARE);
     if git(&firmware, &["ls-files"]).is_err() {
         expected.push(("G1", Raises));
+    }
+    for record in dev_env::gates(&original.repo) {
+        let verdict = match record.outcome {
+            Ok((Verdict::Pass, _)) => Passes,
+            Ok(_) => Fails,
+            Err(_) => Raises,
+        };
+        expected.push((gate_name(record.id), verdict));
     }
     Case {
         expected,
@@ -83,26 +92,34 @@ fn file_counts() -> Vec<Case> {
         case("kernel: folder missing", C2, |fixture| {
             fixture.remove_folder(KERNEL)
         }),
-        case("driver: link to a folder for a file", C1, |fixture| {
-            fixture.set(&format!("{DRIVER}/1"), Entry::Link("inner".to_owned()))
-        }),
-        case("driver: broken link for a file", ALL_PASS, |fixture| {
-            fixture.set(&format!("{DRIVER}/1"), Entry::Link("nothing".to_owned()))
-        }),
+        case(
+            "driver: link to a folder for a file",
+            &[("C1", Fails), ("G9", Fails)],
+            |fixture| fixture.set(&format!("{DRIVER}/1"), Entry::Link("inner".to_owned())),
+        ),
+        case(
+            "driver: broken link for a file",
+            &[("G9", Raises)],
+            |fixture| fixture.set(&format!("{DRIVER}/1"), Entry::Link("nothing".to_owned())),
+        ),
         case("driver: link to a file for a file", ALL_PASS, |fixture| {
             fixture.set(&format!("{DRIVER}/1"), Entry::Link("2".to_owned()))
         }),
-        case("driver: the folder is a link", ALL_PASS, |fixture| {
-            fixture.entries(|entries| {
-                let moved: Vec<_> = entries
-                    .extract_if(.., |name, _| name.starts_with(&format!("{DRIVER}/")))
-                    .collect();
-                for (name, entry) in moved {
-                    entries.insert(name.replacen(DRIVER, &format!("{DRIVER}-moved"), 1), entry);
-                }
-                entries.insert(DRIVER.to_owned(), Entry::Link("lg1xx-moved".to_owned()));
-            })
-        }),
+        case(
+            "driver: the folder is a link",
+            &[("G9", Fails)],
+            |fixture| {
+                fixture.entries(|entries| {
+                    let moved: Vec<_> = entries
+                        .extract_if(.., |name, _| name.starts_with(&format!("{DRIVER}/")))
+                        .collect();
+                    for (name, entry) in moved {
+                        entries.insert(name.replacen(DRIVER, &format!("{DRIVER}-moved"), 1), entry);
+                    }
+                    entries.insert(DRIVER.to_owned(), Entry::Link("lg1xx-moved".to_owned()));
+                })
+            },
+        ),
     ]
 }
 

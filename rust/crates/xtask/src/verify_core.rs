@@ -1,4 +1,5 @@
 pub(crate) mod contents;
+pub(crate) mod dev_env;
 pub(crate) mod firmware;
 mod git_objects;
 pub(crate) mod isa;
@@ -68,7 +69,7 @@ pub(crate) fn run(paths: &Paths, required: &[String]) -> Result<(), Box<dyn Erro
     report(&gates(&paths.repo), required, &mut io::stdout().lock())
 }
 
-/// Runs the ported gates on a repository.
+/// Runs the gates on a repository.
 pub(crate) fn gates(repo: &Path) -> Vec<Record> {
     let mut records = isa::gates(repo);
     records.extend(sources::gates(repo));
@@ -76,6 +77,7 @@ pub(crate) fn gates(repo: &Path) -> Vec<Record> {
     records.extend(firmware::gates(repo));
     records.extend(contents::gates(repo));
     records.extend(libdrm::gates(repo));
+    records.extend(dev_env::gates(repo));
     records
 }
 
@@ -193,6 +195,34 @@ fn split_git_list(list: &[u8]) -> Result<Vec<&str>, Utf8Error> {
     Ok(list.split('\0').filter(|text| !text.is_empty()).collect())
 }
 
+/// Ends every line with LF as Python's text mode does.
+fn text_mode(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Splits a text file as Python's `splitlines` does.
+fn python_lines(text: &str) -> Vec<String> {
+    let text = text_mode(text);
+    let mut lines: Vec<String> = text
+        .split(|character| {
+            matches!(
+                character,
+                '\n' | '\u{b}' | '\u{c}' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+        })
+        .map(str::to_owned)
+        .collect();
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// Tells whether Python's `strip` and `split` take a character as whitespace.
+fn is_python_space(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
+}
+
 /// Lists the files below a folder as a walk with Python's `os.walk` does.
 pub(crate) fn walk_files(folder: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -228,4 +258,22 @@ fn python_dict(entries: &[(&str, Vec<String>)]) -> String {
         })
         .collect();
     format!("{{{}}}", entries.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_split_as_in_python() {
+        assert_eq!(
+            python_lines(
+                "a\nb\r\nc\rd\u{b}e\u{c}f\u{1c}g\u{1d}h\u{1e}i\u{85}j\u{2028}k\u{2029}l\u{1f}m\n\n"
+            ),
+            [
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l\u{1f}m", ""
+            ]
+        );
+        assert_eq!(python_lines(""), Vec::<String>::new());
+    }
 }

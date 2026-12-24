@@ -132,11 +132,15 @@ fn unreadable() -> Vec<Case> {
         step_case("firmware: nested repository", RAISES, |root| {
             isolated_git(root, &["init", "-q", "--template=", "firmware/nested"]).map(drop)
         }),
-        step_case("firmware: repository missing", RAISES, |root| {
-            let repository = root.join(".git");
-            fs::remove_dir_all(&repository)?;
-            Ok(fs::write(repository, "gitdir: /nothing\n")?)
-        }),
+        step_case(
+            "firmware: repository missing",
+            &[("G1", Raises), ("G9", Raises)],
+            |root| {
+                let repository = root.join(".git");
+                fs::remove_dir_all(&repository)?;
+                Ok(fs::write(repository, "gitdir: /nothing\n")?)
+            },
+        ),
         step_case("firmware: folder missing", RAISES, |root| {
             Ok(fs::remove_dir_all(root.join(FIRMWARE))?)
         }),

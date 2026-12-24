@@ -6,14 +6,19 @@ use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use crate::Paths;
 use crate::closed_files::{self, CLOSED_DIR, CLOSED_FILES_TSV};
-use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV};
+use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV, sha256_hex};
 use crate::libdrm_difftest::LIBDRM;
-use crate::parity::MESA_BUILD;
+use crate::parity::{MESA_BUILD, MESA_SRC};
 use crate::verify_core::contents::{
     COMPILE_COMMANDS, CONFIGURED_FILES, DDX, MIN_VENDOR_KERNEL_FILES, OPT_PATCHES, VENDOR_KERNEL,
+};
+use crate::verify_core::dev_env::{
+    ASSEMBLED_MARKER, BASE_COMMIT, COMMAND_LINE, MESA_OPTIONS, OUTPUT_FOLDER, OVERLAY_FOLDERS,
+    PLUMBING_PATCH, SETUP_DIGEST, SETUP_SCRIPT, TARGETS,
 };
 use crate::verify_core::firmware::{FIRMWARE, PACKAGE};
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, INSTBITS_SIZE, OPNAMES};
@@ -23,10 +28,11 @@ use crate::verify_core::sources::{
 };
 use crate::verify_core::toolchain::{CROSS_GCC, INCLUDE_FOLDERS, SMOKE_SOURCE, SYSROOT, TBLGEN};
 use crate::verify_core::{git_output, walk_files};
+use crate::winsys_difftest::OVERLAY_DIR;
 
 const TBLGEN_TEXT: &str = "LLVM (http://llvm.org/):\n  LLVM version 8.0.1\n  Optimized build.\n  Default target: x86_64-pc-linux-gnu\n  Host CPU: goldmont\n";
 pub(super) const EM_LOONGARCH: u16 = 258;
-const LINKED_FOLDERS: [&str; 7] = [
+const LINKED_FOLDERS: [&str; 8] = [
     "src",
     "build/env",
     "build/trees",
@@ -34,11 +40,41 @@ const LINKED_FOLDERS: [&str; 7] = [
     "bridge",
     "firmware",
     "vendor/kernel-gpl",
+    "rust/crates",
 ];
 const COMPILE_COMMANDS_TEXT: &str = r#"[{"file": "../src/gallium/drivers/lg1xx/a.c"}, {"file": "../src/gallium/winsys/lg1xx/drm/b.c"}, {"directory": "."}]"#;
 pub(super) const NO_OBJECT: &str = "1111111111111111111111111111111111111111";
 const IGNORE_FILE: &str = ".gitignore";
 const GIT_SETTINGS: &str = "[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n";
+const ROOT_MARK: &str = "@ROOT@";
+pub(super) const OUTPUT: &str = "libgallium-x.so";
+pub(super) const SECOND_TARGET: &str = "src/second";
+pub(super) const ASSEMBLED: Duration = Duration::from_nanos(1_700_000_000_500_500_900);
+const ONE_HOUR: Duration = Duration::from_secs(3600);
+const MESA_FILES: [(&str, &str); 3] = [
+    (IGNORE_FILE, "*.pyc\n"),
+    ("a.txt", "one\ntwo\nthree\n"),
+    ("b.txt", "one\ntwo\nthree\n"),
+];
+const PLUMBING_TEXT: &str = "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001
+Wires the driver.\n
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++second
+ three
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,4 @@
+ one
+ two
+ three
++four
+";
 const FILES: [&str; 6] = [
     INSTBITS_TSV,
     OPNAMES,
@@ -132,7 +168,10 @@ impl Fixture {
         match &self.tree {
             Tree::Built(entries) => {
                 write_entries(root, entries)?;
-                start_repository(root)
+                name_root_in_targets(root)?;
+                start_repository(root)?;
+                assemble_mesa(root)?;
+                set_target_times(root)
             }
             Tree::Real => link_folders(root, &self.repo),
         }
@@ -172,6 +211,41 @@ impl Fixture {
             Some(Entry::File(contents) | Entry::Program(contents, _)) => Ok(contents),
             _ => Err(format!("the fixture has no file {name}").into()),
         }
+    }
+
+    pub(super) fn edit_text(
+        &mut self,
+        name: &str,
+        edit: impl FnOnce(&str) -> String,
+    ) -> Result<(), Box<dyn Error>> {
+        let bytes = self.entry_bytes(name)?;
+        *bytes = edit(std::str::from_utf8(bytes)?).into_bytes();
+        Ok(())
+    }
+
+    /// Replaces the only place of a text in an entry.
+    pub(super) fn replace(
+        &mut self,
+        name: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let bytes = self.entry_bytes(name)?;
+        let text = std::str::from_utf8(bytes)?;
+        if text.matches(from).count() != 1 {
+            return Err(format!("{name} does not have {from:?} once").into());
+        }
+        *bytes = text.replacen(from, to, 1).into_bytes();
+        Ok(())
+    }
+
+    pub(super) fn append(
+        &mut self,
+        name: &str,
+        more: impl AsRef<[u8]>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.entry_bytes(name)?.extend_from_slice(more.as_ref());
+        Ok(())
     }
 
     pub(super) fn bytes(&mut self, file: &str) -> Result<&mut Vec<u8>, Box<dyn Error>> {
@@ -395,8 +469,66 @@ fn build_tree(repo: &Path) -> Result<Entries, Box<dyn Error>> {
         let contents = fs::read(repo.join(&name))?;
         entries.insert(name, Entry::File(contents));
     }
+    entries.extend(dev_env_entries(repo)?);
     entries.extend(INCLUDE_FOLDERS.map(|folder| (format!("{SYSROOT}/{folder}"), Entry::Folder)));
     Ok(entries)
+}
+
+/// Makes the files that gates G9 and G10 read, before the Mesa source is assembled.
+fn dev_env_entries(repo: &Path) -> Result<Vec<(String, Entry)>, Box<dyn Error>> {
+    let script = fs::read(repo.join(SETUP_SCRIPT))?;
+    let options = fs::read_to_string(repo.join(MESA_OPTIONS))?;
+    let mut command_line = "[options]\n".to_owned();
+    for line in options.lines().rev() {
+        let (name, value) = line
+            .strip_prefix("-D")
+            .and_then(|option| option.split_once('='))
+            .ok_or_else(|| format!("{MESA_OPTIONS} has the line {line:?}"))?;
+        writeln!(command_line, "{name} = {value}")?;
+    }
+    command_line.push_str("\n[properties]\ncross_file = ['/cross.txt']\n\n");
+    let digest = format!(
+        "{}  {SETUP_SCRIPT}\n{}  {MESA_OPTIONS}\n",
+        sha256_hex(&script),
+        sha256_hex(options.as_bytes())
+    );
+    let targets = format!(
+        "[{}, {}, {}]",
+        target(true, &[&format!("{OUTPUT_FOLDER}/{OUTPUT}")]),
+        target(true, &[SECOND_TARGET]),
+        target(false, &["nothing"])
+    );
+    let build = |name: &str| format!("{MESA_BUILD}/{name}");
+    let overlay = |name: &str| format!("{OVERLAY_DIR}/{name}");
+    let mut files = vec![
+        (SETUP_SCRIPT.to_owned(), script),
+        (MESA_OPTIONS.to_owned(), options.into_bytes()),
+        (SETUP_DIGEST.to_owned(), digest.into_bytes()),
+        (build(COMMAND_LINE), command_line.into_bytes()),
+        (build(TARGETS), targets.into_bytes()),
+        (build(&format!("{OUTPUT_FOLDER}/{OUTPUT}")), Vec::new()),
+        (build(SECOND_TARGET), Vec::new()),
+        (overlay(PLUMBING_PATCH), PLUMBING_TEXT.into()),
+        (overlay("README.md"), Vec::new()),
+        (overlay("README.cn.md"), Vec::new()),
+    ];
+    files.extend(MESA_FILES.map(|(name, text)| (format!("{MESA_SRC}/{name}"), text.into())));
+    Ok(files
+        .into_iter()
+        .map(|(name, contents)| (name, Entry::File(contents)))
+        .collect())
+}
+
+/// Describes a meson target with files in the build folder.
+pub(super) fn target(is_default: bool, files: &[&str]) -> String {
+    let files: Vec<String> = files
+        .iter()
+        .map(|file| format!("\"{ROOT_MARK}/{MESA_BUILD}/{file}\""))
+        .collect();
+    format!(
+        r#"{{"build_by_default": {is_default}, "filename": [{}]}}"#,
+        files.join(", ")
+    )
 }
 
 pub(super) fn shell_script(code: &str) -> Entry {
@@ -460,30 +592,119 @@ fn write_entries(root: &Path, entries: &Entries) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Replaces the mark in the paths of the meson targets with the folder of the fixture.
+fn name_root_in_targets(root: &Path) -> Result<(), Box<dyn Error>> {
+    let targets = root.join(MESA_BUILD).join(TARGETS);
+    if targets.exists() {
+        let root = root.to_str().ok_or("the work folder is not UTF-8")?;
+        let text = fs::read_to_string(&targets)?.replace(ROOT_MARK, root);
+        fs::write(targets, text)?;
+    }
+    Ok(())
+}
+
 fn link_folders(root: &Path, repo: &Path) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(root.join("build"))?;
+    for folder in ["build", "rust"] {
+        fs::create_dir_all(root.join(folder))?;
+    }
     for folder in LINKED_FOLDERS {
         symlink(repo.join(folder), root.join(folder))?;
     }
     Ok(())
 }
 
-/// Makes the fixture a git repository of its own that takes no ignore or attributes file of the user.
-fn start_repository(root: &Path) -> Result<(), Box<dyn Error>> {
+/// Makes a git repository that takes no ignore or attributes file of the user.
+fn init_repository(folder: &Path) -> Result<(), Box<dyn Error>> {
     isolated_git(
-        root,
-        &["init", "-q", "--template=", "--object-format=sha1", "."],
+        folder,
+        &[
+            "init",
+            "-q",
+            "--template=",
+            "--object-format=sha1",
+            "--ref-format=files",
+            ".",
+        ],
     )?;
     OpenOptions::new()
         .append(true)
-        .open(root.join(".git/config"))?
+        .open(folder.join(".git/config"))?
         .write_all(GIT_SETTINGS.as_bytes())?;
-    for folder in [FIRMWARE, LIBDRM] {
+    Ok(())
+}
+
+fn start_repository(root: &Path) -> Result<(), Box<dyn Error>> {
+    init_repository(root)?;
+    for folder in [FIRMWARE, LIBDRM, OVERLAY_DIR] {
         if root.join(folder).exists() {
             isolated_git(root, &["add", folder])?;
         }
     }
     Ok(())
+}
+
+/// Makes the Mesa source from its base commit and the overlay, as `setup.sh` does.
+fn assemble_mesa(root: &Path) -> Result<(), Box<dyn Error>> {
+    let mesa = root.join(MESA_SRC);
+    let overlay = root.join(OVERLAY_DIR);
+    init_repository(&mesa)?;
+    isolated_git(
+        &mesa,
+        &[&["add"], &MESA_FILES.map(|(name, _)| name)[..]].concat(),
+    )?;
+    commit(&mesa)?;
+    let base = isolated_git(&mesa, &["rev-parse", "HEAD"])?;
+    fs::write(overlay.join(BASE_COMMIT), base)?;
+
+    let selection = ["--cached", "--others", "--exclude-standard", "--"];
+    let listed = isolated_git(
+        &overlay,
+        &[&["ls-files", "-z"], &selection[..], &OVERLAY_FOLDERS].concat(),
+    )?;
+    let mut copies = Entries::new();
+    for name in listed.split_terminator('\0') {
+        copies.insert(name.to_owned(), read_entry(&overlay.join(name))?);
+    }
+    write_entries(&mesa, &copies)?;
+    let patch = overlay.join(PLUMBING_PATCH);
+    let patch = patch.to_str().ok_or("the work folder is not UTF-8")?;
+    isolated_git(&mesa, &["apply", patch])?;
+
+    let marker = mesa.join(ASSEMBLED_MARKER);
+    fs::write(&marker, "")?;
+    set_time(&marker, ASSEMBLED)
+}
+
+/// Gives one default target the time of the Mesa source and the other a later time.
+fn set_target_times(root: &Path) -> Result<(), Box<dyn Error>> {
+    let build = root.join(MESA_BUILD);
+    for (file, time) in [
+        (build.join(OUTPUT_FOLDER).join(OUTPUT), ASSEMBLED),
+        (build.join(SECOND_TARGET), ASSEMBLED + ONE_HOUR),
+    ] {
+        if file.exists() {
+            set_time(&file, time)?;
+        }
+    }
+    Ok(())
+}
+
+/// Commits the index, even when it changes nothing.
+pub(super) fn commit(folder: &Path) -> Result<(), Box<dyn Error>> {
+    let identity = [
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@localhost",
+    ];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "fixture"];
+    isolated_git(folder, &[&identity[..], &commit].concat()).map(drop)
+}
+
+/// Sets the time at which a file was changed, counted from the Unix epoch.
+pub(super) fn set_time(file: &Path, time: Duration) -> Result<(), Box<dyn Error>> {
+    let file = File::options().append(true).open(file)?;
+    Ok(file.set_modified(SystemTime::UNIX_EPOCH + time)?)
 }
 
 /// Runs git without the settings of the user and the system.
