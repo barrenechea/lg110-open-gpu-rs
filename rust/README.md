@@ -408,7 +408,7 @@ Any difference not on these lists fails. Mesa's `loonggpu_drm.h` is another copy
 - Exports. The defined dynamic symbols of the Rust library must be the ported functions, and `gsgpu-symbols.txt` must hold each of them. The C compilers compare the type of each one with its prototype in `gsgpu.h`.
 - Soname. It must be the one meson derives from the `library()` name and version in the C `meson.build`.
 
-`libdrm-difftest` builds the C library and the Rust one, links the scenarios (`libdrm_scenarios.c`, `libdrm_bo_scenarios.c` for buffers and `libdrm_va_scenarios.c` for GPU addresses) and their fake kernel to each, and compares what the two programs print: results, errno, outputs, messages, every ioctl with the decoded request of those the fake kernel answers, the `dup`, `close` and `mmap` of device descriptors with the matching `munmap`, the `lseek` and `close` of dma-bufs, any `close` that fails, any `munmap` of no live map, and the memory left after repeated use. While two threads run, the fake kernel prints nothing. The scenario then prints how many calls it refused, a `munmap` of no live map included, with how many maps are left or the results of the calls. Every ported function needs a call that does not fail. `INTENDED_DIFFERENCES` in `libdrm_difftest.rs` holds the text of both sides where the Rust library differs on purpose, and `PARITY.tsv` says why.
+`libdrm-difftest` builds the C library and the Rust one, links the scenarios (`libdrm_scenarios.c`, `libdrm_bo_scenarios.c` for buffers, `libdrm_va_scenarios.c` for GPU addresses and `libdrm_cs_scenarios.c` for contexts, submits, fences and semaphores) and their fake kernel to each, and compares what the two programs print: results, errno, outputs, messages, every ioctl with the decoded request of those the fake kernel answers, the `dup`, `close` and `mmap` of device descriptors with the matching `munmap`, the `lseek` and `close` of dma-bufs, any `close` that fails, any `munmap` of no live map, and the memory left after repeated use. While two threads run, the fake kernel prints nothing. The scenario then prints how many maps are left or the results of the calls. The buffer scenarios also print how many calls the fake kernel refused, a `munmap` of no live map included. Every ported function needs a call that does not fail. `INTENDED_DIFFERENCES` in `libdrm_difftest.rs` holds the text of both sides where the Rust library differs on purpose, and `PARITY.tsv` says why.
 
 `verify-core` prints the lines and gives the exit code of `truth/rules/verify-core.py`, which stays the gate. `verify-core-difftest` runs both on the same files: the real tables, firmware files, `setup.sh` and `mesa-options.txt` with small stand-ins for the sources, the tools and the Mesa trees, then copies with one edit each. A case names the gates that must not pass in Python, and an edit that changes nothing is an error. G2 and G5 must be skipped unless a case says otherwise. The cases of G8 and the cases named "fixed records" hold the real `bridge/libdrm-gsgpu`, whose tree ID is pinned. In every other case G8 must fail with an error on both sides. Each copy with stand-ins is a git repository of its own with the firmware, the Mesa overlay, and `bridge/libdrm-gsgpu` if present, in its index. Its Mesa source is a second repository, with one small commit, the overlay copies and a small patch, made as `setup.sh` makes the real one. Python runs in the copy, and the comparison stops when a variable such as `GIT_DIR` is set. One case gives gate A2 the real closed library, and both sides must fail there without it. Every other case uses an ELF built from the tables. One case links the real `src`, `firmware`, `bridge`, `build/env`, `build/trees`, `build/recipes`, `vendor/kernel-gpl` and `rust/crates`, and a gate must fail there on both sides when the file or the git repository it needs is missing. Git only reads in the linked folders. G9 and G10 must end there as they do on the repository itself, which depends on when `setup.sh` last ran. The name of the closed library comes from `truth/rules/closed-files.tsv`, since gate H2 allows none in a Rust file.
 
@@ -453,18 +453,19 @@ cargo +nightly-2026-12-19 miri setup
 ```bash
 MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly-2026-12-19 miri test --locked --lib \
   -p lg1xx-isa -p lg1xx-compiler-core -p lg1xx-hw \
-  -p lg1xx-winsys -p lg1xx-capi -- --test-threads=1
+  -p lg1xx-winsys -p lg1xx-capi -p drm-gsgpu -- --test-threads=1
 ```
 
-Miri keeps isolation on. The device tests duplicate standard input without reading it.
+Miri keeps isolation on. The `lg1xx-*` device tests duplicate standard input without reading it.
 Under Miri the winsys ioctl wrapper returns `ENOTTY`, as on `/dev/null`.
 Run one test at a time to keep independent devices out of the Linux file comparison path.
-The context test wraps buffer handles to check that the borrowed device survives
-a fence lookup with its reference count unchanged.
+The `lg1xx-capi` context test wraps buffer handles to check that the borrowed
+device survives a fence lookup with its reference count unchanged.
 
 Native CI still runs the Linux file identity, shared VA, ioctl and post-unmap checks,
-the source scan and the C layout probes. Miri skips these tests because they require
-system calls, files or a compiler outside the isolated test environment.
+the source scan, the C layout probes and the `drm-gsgpu` test of ids read with `strtol`.
+Miri skips these tests because they require system calls, files, a C library function
+that Miri lacks or a compiler outside the isolated test environment.
 
 Three compiler stress tests take minutes each under Miri. They cover the 32,768-word
 branch offset and register pressure with 103 and 104 live values. CI runs them on

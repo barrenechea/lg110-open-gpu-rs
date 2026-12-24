@@ -2,6 +2,7 @@ use std::ffi::c_uint;
 
 use crate::bo::Bo;
 use crate::bo_list::BoList;
+use crate::context::Context;
 
 pub const GSGPU_CS_MAX_IBS_PER_SUBMIT: u32 = 4;
 pub const GSGPU_TIMEOUT_INFINITE: u64 = u64::MAX;
@@ -14,12 +15,6 @@ pub const GSGPU_BO_HANDLE_TYPE_KMS: c_uint = 1;
 pub const GSGPU_BO_HANDLE_TYPE_DMA_BUF_FD: c_uint = 2;
 pub const GSGPU_GPU_VA_RANGE_GENERAL: c_uint = 0;
 pub const GSGPU_SW_INFO_ADDRESS32_HI: c_uint = 0;
-
-#[repr(C)]
-#[derive(Debug)]
-pub struct Context {
-    _opaque: [u8; 0],
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

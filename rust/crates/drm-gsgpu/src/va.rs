@@ -224,7 +224,11 @@ pub unsafe extern "C" fn gsgpu_va_range_free(va_range_handle: *mut Va) -> c_int 
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::device::gsgpu_device_deinitialize;
 
     #[test]
     fn no_alignment_finds_nothing() {
@@ -232,5 +236,41 @@ mod tests {
 
         assert_eq!(manager.find(FOUR_GIB, 0, Wrapping(0)), INVALID_ADDRESS);
         assert_eq!(manager.find(FOUR_GIB, 1, Wrapping(0)), FOUR_GIB);
+    }
+
+    #[test]
+    fn handles_reach_the_managers_until_the_device_closes() {
+        let device = Device::without_file(&InfoDevice {
+            virtual_address_offset: 0x1000,
+            virtual_address_max: 1 << 40,
+            virtual_address_alignment: 0x1000,
+            ..InfoDevice::default()
+        });
+        let device = Arc::into_raw(Arc::new(device)).cast_mut();
+        let allocate = |flags| {
+            let (mut address, mut range) = (0, ptr::null_mut());
+            // SAFETY: the device is live and the pointers are valid for writes.
+            let code = unsafe {
+                gsgpu_va_range_alloc(device, 0, 1, 0, 0, &raw mut address, &raw mut range, flags)
+            };
+            assert_eq!(code, 0);
+            (address, range)
+        };
+        let ranges = [(0, FOUR_GIB.0), (GSGPU_VA_RANGE_32_BIT, 0x1000)].map(|(flags, start)| {
+            let (address, range) = allocate(flags);
+            assert_eq!(address, start);
+            (flags, address, range)
+        });
+
+        for (flags, address, range) in ranges {
+            // SAFETY: the range is live.
+            assert_eq!(unsafe { gsgpu_va_range_free(range) }, 0);
+            let (again, range) = allocate(flags);
+            assert_eq!(again, address);
+            // SAFETY: the range is live.
+            assert_eq!(unsafe { gsgpu_va_range_free(range) }, 0);
+        }
+        // SAFETY: the handle holds the only reference.
+        assert_eq!(unsafe { gsgpu_device_deinitialize(device) }, 0);
     }
 }

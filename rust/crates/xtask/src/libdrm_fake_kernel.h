@@ -7,6 +7,8 @@
 
 #include "gsgpu_drm.h"
 
+#define RINGS 8
+
 struct fake_kernel {
 	int version_major;
 	int version_minor;
@@ -21,6 +23,10 @@ struct fake_kernel {
 	uint32_t metadata_size;
 	uint64_t extra_domains;
 	uint32_t idle_status;
+	uint32_t reset_status;
+	uint32_t hangs;
+	uint64_t fence_status;
+	uint32_t first_fence;
 	bool is_mmap_failing;
 	bool is_munmap_failing;
 	int failing_whence;
@@ -30,7 +36,7 @@ struct fake_kernel {
 	unsigned long paused_request;
 	sem_t pause;
 	bool is_dup_awaited;
-	sem_t duplication;
+	sem_t limit_start;
 	sem_t resumption;
 	uint32_t last_handle;
 	unsigned refusal_count;

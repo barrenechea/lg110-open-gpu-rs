@@ -254,6 +254,11 @@ pub(crate) fn address<T>(pointer: *const T) -> u64 {
     pointer as u64
 }
 
+pub(crate) fn low_32_bits(value: u64) -> u32 {
+    // INFALLIBLE: the mask leaves 32 bits.
+    u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX)
+}
+
 /// Issues a core DRM ioctl and passes a failure on as the raw result, with the reason in errno.
 ///
 /// # Safety

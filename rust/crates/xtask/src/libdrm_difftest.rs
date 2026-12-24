@@ -21,7 +21,7 @@ const DEFINES: [&str; 4] = [
     "-DHAVE_LIBDRM_ATOMIC_PRIMITIVES=1",
     "-DHAVE_VISIBILITY=1",
 ];
-const HARNESS: [(&str, &str); 6] = [
+const HARNESS: [(&str, &str); 7] = [
     ("libdrm_fake_kernel.h", include_str!("libdrm_fake_kernel.h")),
     ("libdrm_fake_kernel.c", include_str!("libdrm_fake_kernel.c")),
     ("libdrm_scenarios.h", include_str!("libdrm_scenarios.h")),
@@ -33,6 +33,10 @@ const HARNESS: [(&str, &str); 6] = [
     (
         "libdrm_va_scenarios.c",
         include_str!("libdrm_va_scenarios.c"),
+    ),
+    (
+        "libdrm_cs_scenarios.c",
+        include_str!("libdrm_cs_scenarios.c"),
     ),
 ];
 
@@ -49,7 +53,7 @@ const NO_VERSION: &str = "gsgpu_device_initialize: drmGetVersion failed\n\
                           version 0xaaaaaaaa.0xbbbbbbbb, no device\n\
                           exit 0\n";
 
-const INTENDED_DIFFERENCES: [IntendedDifference; 7] = [
+const INTENDED_DIFFERENCES: [IntendedDifference; 8] = [
     IntendedDifference {
         parity_row: "libdrm-flink-fd-replaced",
         scenario: "authenticate_twice",
@@ -117,6 +121,30 @@ const INTENDED_DIFFERENCES: [IntendedDifference; 7] = [
         scenario: "replace_the_descriptor_during_a_call",
         c: "the exports give -1 and 0, the import -1, 3 refused calls\n",
         rust: "the exports give 0 and 0, the import 0, 0 refused calls\n",
+    },
+    IntendedDifference {
+        parity_row: "libdrm-instance-index",
+        scenario: "use_a_second_instance",
+        c: "gsgpu_cs_signal_semaphore = 0\n\
+            gsgpu_cs_wait_semaphore = 0\n\
+            \x20 ioctl(4, 0xc0186444) CS ctx=1 list=0 chunks=2 pad=0\n\
+            \x20   chunk 1 length=8: 0 0 0 0 4 1 1 3\n\
+            \x20   chunk 3 length=12: 2 0 3 1 1230001 1 2 0 3 1 1230001 1 = -1 errno 22\n\
+            gsgpu_cs_submit = -22 errno 22\n\
+            sequence 0x5a5a5a5a5a5a5a5a\n\
+            \x20 ioctl(4, 0xc0186444) CS ctx=1 list=0 chunks=1 pad=0\n\
+            \x20   chunk 1 length=8: 0 0 200000 0 40 2 0 3 = 0\n\
+            gsgpu_cs_submit = 0\n\
+            sequence 0x101230002\n",
+        rust: "gsgpu_cs_signal_semaphore = -22 errno 0\n\
+               gsgpu_cs_wait_semaphore = -22 errno 0\n\
+               gsgpu_cs_submit = -22 errno 0\n\
+               sequence 0x5a5a5a5a5a5a5a5a\n\
+               \x20 ioctl(4, 0xc0186444) CS ctx=1 list=0 chunks=2 pad=0\n\
+               \x20   chunk 1 length=8: 0 0 200000 0 40 2 0 3\n\
+               \x20   chunk 3 length=6: 2 0 3 1 1230001 1 = 0\n\
+               gsgpu_cs_submit = 0\n\
+               sequence 0x101230002\n",
     },
 ];
 

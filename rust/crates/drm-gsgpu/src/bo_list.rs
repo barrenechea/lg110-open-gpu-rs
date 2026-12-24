@@ -20,7 +20,7 @@ const ENTRY_SIZE: u32 = size_of::<BoListEntry>() as u32;
 #[derive(Debug)]
 pub struct BoList {
     dev: *const Device,
-    handle: u32,
+    pub(crate) handle: u32,
 }
 
 /// Builds the kernel entries of a list.

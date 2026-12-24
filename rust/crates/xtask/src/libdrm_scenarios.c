@@ -1,3 +1,6 @@
+#include <malloc.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +57,62 @@ gsgpu_device_handle initialize(int fd)
 gsgpu_device_handle open_card(void)
 {
 	return initialize(open_node(CARD, true));
+}
+
+void interrupt_each_ioctl(void (*use)(gsgpu_device_handle), gsgpu_device_handle device)
+{
+	static const int errors[] = { EINTR, EAGAIN };
+
+	for (size_t i = 0; i < COUNT(errors); i++) {
+		int success_count = 0;
+
+		do {
+			fail_ioctl(success_count++, 2, errors[i]);
+			use(device);
+		} while (!kernel.fail_count);
+	}
+}
+
+/* Reports the memory that repeated calls leave allocated after a first call. */
+void report_leftover_memory(void (*use)(void *), void *argument)
+{
+	use(argument);
+	size_t used = mallinfo2().uordblks;
+	for (int i = 0; i < 10; i++)
+		use(argument);
+	printf("%zd bytes left\n", (ssize_t)(mallinfo2().uordblks - used));
+}
+
+pthread_t start_paused_call(unsigned long request, void *(*call)(void *), void *argument)
+{
+	pthread_t thread;
+
+	require(!sem_init(&kernel.pause, 0, 0) && !sem_init(&kernel.limit_start, 0, 0) &&
+		!sem_init(&kernel.resumption, 0, 0));
+	kernel.paused_request = request;
+	kernel.is_quiet = true;
+	require(!pthread_create(&thread, NULL, call, argument));
+	require(!sem_wait(&kernel.pause));
+	return thread;
+}
+
+/* Starts the short limit after which a paused call goes on by itself. */
+void start_resumption_limit(void)
+{
+	require(!sem_post(&kernel.limit_start));
+}
+
+/* Resumes a paused call and reports whether it was still paused. */
+bool finish_paused_call(pthread_t thread)
+{
+	int unused;
+
+	require(!sem_post(&kernel.resumption) && !sem_post(&kernel.limit_start));
+	require(!pthread_join(thread, NULL));
+	require(!sem_getvalue(&kernel.resumption, &unused));
+	require(!sem_destroy(&kernel.pause) && !sem_destroy(&kernel.limit_start) &&
+		!sem_destroy(&kernel.resumption));
+	return !unused;
 }
 
 static void write_table(const char *text, size_t size)
@@ -502,5 +561,6 @@ int main(void)
 		return 1;
 	return !run_all(scenarios, COUNT(scenarios)) ||
 	       !run_all(buffer_scenarios, buffer_scenario_count) ||
-	       !run_all(va_scenarios, va_scenario_count);
+	       !run_all(va_scenarios, va_scenario_count) ||
+	       !run_all(cs_scenarios, cs_scenario_count);
 }

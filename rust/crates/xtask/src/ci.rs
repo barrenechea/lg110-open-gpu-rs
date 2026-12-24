@@ -167,6 +167,8 @@ fn miri_command(ws: &Path) -> Command {
             "lg1xx-winsys",
             "-p",
             "lg1xx-capi",
+            "-p",
+            "drm-gsgpu",
             "--",
             "--test-threads=1",
         ],

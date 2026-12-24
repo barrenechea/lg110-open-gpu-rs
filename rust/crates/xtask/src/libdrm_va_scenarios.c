@@ -1,13 +1,10 @@
 #include <inttypes.h>
-#include <malloc.h>
 #include <stdio.h>
 
 #include "gsgpu_drm.h"
 #include "libdrm_fake_kernel.h"
 #include "libdrm_scenarios.h"
 
-#define UNTOUCHED ((void *)0x5a5a5a5a5a5a5a5a)
-#define UNTOUCHED_ADDRESS UINT64_C(0x5a5a5a5a5a5a5a5a)
 #define GENERAL 0
 #define LOW_32 GSGPU_VA_RANGE_32_BIT
 #define HIGH GSGPU_VA_RANGE_HIGH
@@ -47,7 +44,7 @@ static gsgpu_va_handle allocate_type(gsgpu_device_handle device, enum gsgpu_gpu_
 				     uint64_t size, uint64_t alignment, uint64_t base,
 				     uint64_t flags)
 {
-	uint64_t address = UNTOUCHED_ADDRESS;
+	uint64_t address = UNTOUCHED_LONG;
 	gsgpu_va_handle range = UNTOUCHED;
 
 	printf("size %#" PRIx64 " alignment %#" PRIx64 " base %#" PRIx64 " flags %#" PRIx64 "\n",
@@ -596,9 +593,9 @@ static void map_ranges(void)
 	CALL(gsgpu_device_deinitialize, device);
 }
 
-static void use_and_free_ranges(int fd)
+static void use_and_free_ranges(void *fd)
 {
-	gsgpu_device_handle device = initialize(fd);
+	gsgpu_device_handle device = initialize(*(int *)fd);
 	gsgpu_va_handle ranges[] = {
 		allocate(device, PAGE, 0, 0, GENERAL),
 		allocate(device, PAGE, 0x10000, 0, GENERAL),
@@ -616,11 +613,7 @@ static void free_range_memory(void)
 {
 	int fd = open_node(CARD, true);
 
-	use_and_free_ranges(fd);
-	size_t used = mallinfo2().uordblks;
-	for (int i = 0; i < 10; i++)
-		use_and_free_ranges(fd);
-	printf("%zd bytes left\n", (ssize_t)(mallinfo2().uordblks - used));
+	report_leftover_memory(use_and_free_ranges, &fd);
 }
 
 const struct scenario va_scenarios[] = {

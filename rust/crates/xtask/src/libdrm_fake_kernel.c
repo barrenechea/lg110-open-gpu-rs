@@ -26,6 +26,8 @@
 #define MAX_HANDLES 256
 #define MAX_OBJECTS 512
 #define MAX_LISTS 8
+#define MAX_CONTEXTS 8
+#define FIRST_SEQUENCE (UINT64_C(1) << 32)
 #define MAX_MAPS 8
 #define FIRST_NAME 0x1000
 #define PAGE UINT64_C(0x4000)
@@ -45,6 +47,10 @@ struct node {
 		struct object *object;
 		bool is_registered;
 	} handles[MAX_HANDLES];
+	struct context {
+		bool is_live;
+		uint16_t submit_counts[GSGPU_HW_IP_NUM][RINGS];
+	} contexts[MAX_CONTEXTS];
 };
 
 struct object {
@@ -255,7 +261,7 @@ int dup(int fd)
 	say("  dup(%d) = %d\n", number(fd), number(result));
 	if (kernel.is_dup_awaited) {
 		kernel.is_dup_awaited = false;
-		sem_post(&kernel.duplication);
+		sem_post(&kernel.limit_start);
 	}
 	return result;
 }
@@ -665,6 +671,100 @@ static int answer_list(union drm_gsgpu_bo_list *list)
 	return 0;
 }
 
+static struct context *find_context(struct node *node, uint32_t id)
+{
+	return id < MAX_CONTEXTS && node->contexts[id].is_live ? &node->contexts[id] : NULL;
+}
+
+static int answer_context(struct node *node, union drm_gsgpu_ctx *context)
+{
+	struct drm_gsgpu_ctx_in request = context->in;
+	uint32_t id;
+
+	say(" CTX op=%u flags=%u ctx=%u priority=%d", request.op, request.flags, request.ctx_id,
+	    request.priority);
+	switch (request.op) {
+	case GSGPU_CTX_OP_ALLOC_CTX:
+		for (id = 1; id < MAX_CONTEXTS && node->contexts[id].is_live; id++)
+			;
+		if (id == MAX_CONTEXTS)
+			abort();
+		node->contexts[id] = (struct context){ .is_live = true };
+		context->out.alloc.ctx_id = id;
+		return 0;
+	case GSGPU_CTX_OP_FREE_CTX:
+		if (!find_context(node, request.ctx_id))
+			return fail(EINVAL);
+		node->contexts[request.ctx_id].is_live = false;
+		return 0;
+	case GSGPU_CTX_OP_QUERY_STATE:
+		if (!find_context(node, request.ctx_id))
+			return fail(EINVAL);
+		context->out.state.flags = 0;
+		context->out.state.hangs = kernel.hangs;
+		context->out.state.reset_status = kernel.reset_status;
+		return 0;
+	default:
+		return fail(EINVAL);
+	}
+}
+
+static int answer_submit(struct node *node, union drm_gsgpu_cs *cs)
+{
+	const uint64_t *chunks = (void *)(uintptr_t)cs->in.chunks;
+	struct context *context = find_context(node, cs->in.ctx_id);
+	uint32_t id = cs->in.ctx_id, type = 0, ring = 0;
+	bool is_refused = !context;
+
+	say(" CS ctx=%u list=%u chunks=%u pad=%u", id, cs->in.bo_list_handle, cs->in.num_chunks,
+	    cs->in._pad);
+	for (uint32_t i = 0; i < cs->in.num_chunks; i++) {
+		const struct drm_gsgpu_cs_chunk *chunk = (void *)(uintptr_t)chunks[i];
+		const uint32_t *words = (void *)(uintptr_t)chunk->chunk_data;
+		const struct drm_gsgpu_cs_chunk_ib *ib = (const void *)words;
+
+		say("\n    chunk %u length=%u:", chunk->chunk_id, chunk->length_dw);
+		for (uint32_t word = 0; word < chunk->length_dw; word++)
+			say(" %x", words[word]);
+		if (chunk->chunk_id == GSGPU_CHUNK_ID_IB) {
+			type = ib->ip_type;
+			ring = ib->ring;
+			is_refused |= ib->ip_instance || type >= GSGPU_HW_IP_NUM || ring >= RINGS;
+		}
+	}
+	if (is_refused)
+		return fail(EINVAL);
+	memset(cs, 0, sizeof(*cs));
+	cs->out.handle = FIRST_SEQUENCE + ((uint64_t)id << 24 | type << 20 | ring << 16) +
+			 ++context->submit_counts[type][ring];
+	return 0;
+}
+
+static int answer_wait(union drm_gsgpu_wait_cs *wait)
+{
+	say(" WAIT_CS handle=%#" PRIx64 " timeout=%" PRIu64 " type=%u instance=%u ring=%u ctx=%u",
+	    (uint64_t)wait->in.handle, (uint64_t)wait->in.timeout, wait->in.ip_type,
+	    wait->in.ip_instance, wait->in.ring, wait->in.ctx_id);
+	memset(wait, 0, sizeof(*wait));
+	wait->out.status = kernel.fence_status;
+	return 0;
+}
+
+static int answer_wait_fences(union drm_gsgpu_wait_fences *wait)
+{
+	const struct drm_gsgpu_fence *fences = (void *)(uintptr_t)wait->in.fences;
+
+	say(" WAIT_FENCES count=%u all=%u timeout=%" PRIu64, wait->in.fence_count, wait->in.wait_all,
+	    (uint64_t)wait->in.timeout_ns);
+	for (uint32_t i = 0; i < wait->in.fence_count; i++)
+		say(" %u:%u:%u:%u:%#" PRIx64, fences[i].ctx_id, fences[i].ip_type,
+		    fences[i].ip_instance, fences[i].ring, (uint64_t)fences[i].seq_no);
+	memset(wait, 0, sizeof(*wait));
+	wait->out.status = kernel.fence_status;
+	wait->out.first_signaled = kernel.first_fence;
+	return 0;
+}
+
 static int answer(int fd, unsigned long request, void *argument)
 {
 	struct node *node = find_node(fd);
@@ -717,6 +817,14 @@ static int answer(int fd, unsigned long request, void *argument)
 		return answer_va(node, argument);
 	case DRM_IOCTL_GSGPU_BO_LIST:
 		return answer_list(argument);
+	case DRM_IOCTL_GSGPU_CTX:
+		return answer_context(node, argument);
+	case DRM_IOCTL_GSGPU_CS:
+		return answer_submit(node, argument);
+	case DRM_IOCTL_GSGPU_WAIT_CS:
+		return answer_wait(argument);
+	case DRM_IOCTL_GSGPU_WAIT_FENCES:
+		return answer_wait_fences(argument);
 	default:
 		say(" unknown");
 		return fail(EINVAL);
@@ -745,7 +853,7 @@ static void wait_for_resumption(void)
 	kernel.paused_request = 0;
 	kernel.is_dup_awaited = true;
 	sem_post(&kernel.pause);
-	wait_up_to(&kernel.duplication, 5);
+	wait_up_to(&kernel.limit_start, 5);
 	wait_up_to(&kernel.resumption, 1);
 }
 

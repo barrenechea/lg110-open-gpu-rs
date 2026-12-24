@@ -21,7 +21,7 @@ use lg1xx_uapi::{
 
 use crate::cs::absolute_timeout;
 use crate::device::Device;
-use crate::drm::{self, errno, lock, message};
+use crate::drm::{self, errno, lock, low_32_bits, message};
 use crate::types::{
     BoAllocRequest, BoImportResult, BoInfo, BoMetadata, BufferSizeAlignments,
     GSGPU_BO_HANDLE_TYPE_DMA_BUF_FD, GSGPU_BO_HANDLE_TYPE_GEM_FLINK_NAME, GSGPU_BO_HANDLE_TYPE_KMS,
@@ -267,22 +267,13 @@ pub unsafe extern "C" fn gsgpu_bo_query_info(bo: *mut Bo, info: *mut BoInfo) -> 
     let info = unsafe { &mut *info };
     info.alloc_size = created.bo_size;
     info.phys_alignment = created.alignment;
-    info.preferred_heap = low_word(created.domains);
+    info.preferred_heap = low_32_bits(created.domains);
     info.alloc_flags = created.domain_flags;
     info.metadata.flags = metadata.data.flags;
     info.metadata.tiling_info = metadata.data.tiling_info;
     info.metadata.size_metadata = size_metadata;
     info.metadata.umd_metadata = umd_metadata;
     0
-}
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "the C struct has 32 bits for the 64-bit kernel value"
-)]
-fn low_word(value: u64) -> u32 {
-    value as u32
 }
 
 /// Shares a buffer as a name, a GEM handle or a dma-buf.
@@ -640,14 +631,12 @@ pub unsafe extern "C" fn gsgpu_bo_va_op_raw(
     ) {
         return -libc::EINVAL;
     }
-    // INFALLIBLE: the mask leaves 32 bits.
-    let flags = u32::try_from(flags & u64::from(u32::MAX)).unwrap_or(u32::MAX);
     let mut va = GemVa {
         // SAFETY: the caller passes null or a live handle.
         handle: unsafe { bo.as_ref() }.map_or(0, |bo| bo.handle),
         pad: 0,
         operation: ops,
-        flags,
+        flags: low_32_bits(flags),
         va_address: addr,
         offset_in_bo: offset,
         map_size: size,

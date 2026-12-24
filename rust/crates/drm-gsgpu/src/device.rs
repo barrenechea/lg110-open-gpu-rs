@@ -221,3 +221,23 @@ pub unsafe extern "C" fn gsgpu_va_range_query(
     unsafe { *end = dev_info.virtual_address_max };
     0
 }
+
+#[cfg(test)]
+impl Device {
+    /// Makes a device that has no file.
+    pub(crate) fn without_file(dev_info: &InfoDevice) -> Self {
+        Self {
+            c_prefix: [0; C_PREFIX_WORDS],
+            va_managers: VaManagers::new(dev_info),
+            info: GpuInfo::from(dev_info),
+            dev_info: *dev_info,
+            marketing_name: None,
+            fd: DeviceFd(-1),
+            flink_fd: Mutex::new(None),
+            major_version: 0,
+            minor_version: 0,
+            primary_node_name: None,
+            bo_table: Mutex::default(),
+        }
+    }
+}

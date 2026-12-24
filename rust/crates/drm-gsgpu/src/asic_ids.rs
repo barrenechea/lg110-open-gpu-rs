@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::ptr;
 
-use crate::drm::{debug_message, message, strerror};
+use crate::drm::{debug_message, low_32_bits, message, strerror};
 
 const TABLE: &str = match option_env!("GSGPU_ASIC_ID_TABLE") {
     Some(path) => path,
@@ -95,9 +95,7 @@ fn parse_hex(field: &[u8]) -> Option<u32> {
     let value: c_long = unsafe { libc::strtol(field.as_ptr(), &raw mut end, HEXADECIMAL) };
     // SAFETY: strtol points `end` into `field`, at its terminator at the latest.
     let rest = unsafe { CStr::from_ptr(end) };
-    // INFALLIBLE: the mask leaves 32 bits.
-    rest.is_empty()
-        .then(|| u32::try_from(value & 0xffff_ffff).unwrap_or(u32::MAX))
+    rest.is_empty().then(|| low_32_bits(value.cast_unsigned()))
 }
 
 const HEXADECIMAL: c_int = 16;
@@ -111,6 +109,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no strtol")]
     fn parse_line_reads_ids_as_strtol_does() {
         let name = || Line::Name(CString::from(c"LG110"));
 

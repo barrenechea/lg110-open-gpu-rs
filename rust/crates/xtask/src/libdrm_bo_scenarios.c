@@ -1,7 +1,5 @@
 #include <inttypes.h>
-#include <malloc.h>
 #include <pthread.h>
-#include <semaphore.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -12,8 +10,6 @@
 #include "libdrm_fake_kernel.h"
 #include "libdrm_scenarios.h"
 
-#define UNTOUCHED ((void *)0x5a5a5a5a5a5a5a5a)
-#define UNTOUCHED_WORD 0x5a5a5a5a
 #define SIZE 0x12345
 #define LARGE_SIZE UINT64_C(0x100012345)
 #define FLINK gsgpu_bo_handle_type_gem_flink_name
@@ -646,22 +642,21 @@ static void use_buffers_beside_a_second_descriptor(void)
 
 static void interrupt_every_command(void)
 {
-	static const int errors[] = { EINTR, EAGAIN };
 	gsgpu_device_handle device = open_card();
 
-	for (size_t i = 0; i < COUNT(errors); i++) {
-		int success_count = 0;
-
-		do {
-			fail_ioctl(success_count++, 2, errors[i]);
-			use_every_command(device);
-		} while (!kernel.fail_count);
-	}
+	interrupt_each_ioctl(use_every_command, device);
 	CALL(gsgpu_device_deinitialize, device);
 }
 
-static void use_and_free_buffers(gsgpu_device_handle device, uint32_t peer_name)
+struct device_and_name {
+	gsgpu_device_handle device;
+	uint32_t name;
+};
+
+static void use_and_free_buffers(void *argument)
 {
+	const struct device_and_name *peer = argument;
+	gsgpu_device_handle device = peer->device;
 	gsgpu_bo_handle buffers[] = { allocate(device), UNTOUCHED };
 	gsgpu_bo_list_handle list;
 
@@ -675,12 +670,12 @@ static void use_and_free_buffers(gsgpu_device_handle device, uint32_t peer_name)
 	CALL(gsgpu_bo_list_create, device, 2, buffers, NULL, &list);
 	CALL(gsgpu_bo_list_update, list, 1, buffers, NULL);
 	CALL(gsgpu_bo_list_destroy, list);
-	CALL(gsgpu_bo_free, import(device, FLINK, peer_name));
+	CALL(gsgpu_bo_free, import(device, FLINK, peer->name));
 
 	fail_ioctl(0, 1, EACCES);
 	allocate(device);
 	fail_ioctl(0, 1, EACCES);
-	import(device, FLINK, peer_name);
+	import(device, FLINK, peer->name);
 	fail_ioctl(0, 1, EACCES);
 	CALL(gsgpu_bo_list_create, device, 2, buffers, NULL, &list);
 	CALL(gsgpu_bo_free, buffers[1]);
@@ -691,13 +686,9 @@ static void free_all_memory(void)
 {
 	gsgpu_device_handle device = open_card();
 	int peer = open_node(CARD, true);
-	uint32_t peer_name = name_object(peer, create_object(peer));
+	struct device_and_name argument = { device, name_object(peer, create_object(peer)) };
 
-	use_and_free_buffers(device, peer_name);
-	size_t used = mallinfo2().uordblks;
-	for (int i = 0; i < 10; i++)
-		use_and_free_buffers(device, peer_name);
-	printf("%zd bytes left\n", (ssize_t)(mallinfo2().uordblks - used));
+	report_leftover_memory(use_and_free_buffers, &argument);
 	CALL(gsgpu_device_deinitialize, device);
 }
 
@@ -854,33 +845,6 @@ static void *wait_for_one_buffer(void *argument)
 	return NULL;
 }
 
-static pthread_t start_paused_call(unsigned long request, void *(*call)(void *),
-				   struct shared_device *shared)
-{
-	pthread_t thread;
-
-	require(!sem_init(&kernel.pause, 0, 0) && !sem_init(&kernel.duplication, 0, 0) &&
-		!sem_init(&kernel.resumption, 0, 0));
-	kernel.paused_request = request;
-	kernel.is_quiet = true;
-	require(!pthread_create(&thread, NULL, call, shared));
-	require(!sem_wait(&kernel.pause));
-	return thread;
-}
-
-/* Resumes a paused call and reports whether it was still paused. */
-static bool finish_paused_call(pthread_t thread)
-{
-	int unused;
-
-	require(!sem_post(&kernel.resumption));
-	require(!pthread_join(thread, NULL));
-	require(!sem_getvalue(&kernel.resumption, &unused));
-	require(!sem_destroy(&kernel.pause) && !sem_destroy(&kernel.duplication) &&
-		!sem_destroy(&kernel.resumption));
-	return !unused;
-}
-
 static int replace_the_descriptor_at(unsigned long request, int fd, void *(*call)(void *),
 				     struct shared_device *shared)
 {
@@ -908,7 +872,6 @@ static void use_a_buffer_during_a_wait(void)
 	require(!gsgpu_bo_export(shared.buffer, FLINK, &shared.name));
 	require(!gsgpu_bo_import(shared.device, FLINK, shared.name, &result));
 	require(!gsgpu_bo_free(result.buf_handle));
-	require(!sem_post(&kernel.duplication));
 	bool is_waiting = finish_paused_call(thread);
 	printf("the wait gives %d %s the other calls, %u refused calls\n", shared.result,
 	       is_waiting ? "after" : "before", kernel.refusal_count);
@@ -927,7 +890,7 @@ static void use_a_buffer_during_an_import(void)
 	for (int i = 0; i < 2; i++) {
 		shared.name = names[i];
 		pthread_t thread = start_paused_call(DRM_IOCTL_GEM_OPEN, import_one_name, &shared);
-		require(!sem_post(&kernel.duplication));
+		start_resumption_limit();
 		int result = i ? gsgpu_bo_free(shared.buffer) :
 				 gsgpu_bo_export(shared.buffer, FLINK, &name);
 		finish_paused_call(thread);
