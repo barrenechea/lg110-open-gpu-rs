@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use super::{Outcome, Record, Verdict, python_list, run_text};
+use super::{Outcome, Record, Verdict, in_work_folder, python_list, run_text};
 
 pub(crate) const TBLGEN: &str = "build/env/bin/llvm-tblgen";
 pub(crate) const SYSROOT: &str = "build/env/sysroot";
@@ -10,14 +10,16 @@ pub(crate) const INCLUDE_FOLDERS: [&str; 2] = ["usr/include", "usr/include/loong
 pub(crate) const CROSS_GCC: &str = "build/env/bin/loongarch64-linux-gnu-gcc";
 pub(crate) const SMOKE_SOURCE: &str = "#include <stdio.h>\nint main(void){return 0;}\n";
 pub(crate) const FILE_TEXT_LIMIT: usize = 70;
-pub(crate) const WORK_DIR: &str = "rust/target/verify-core";
 
 /// Runs gates D1 to D3.
 pub(super) fn gates(repo: &Path) -> Vec<Record> {
     [
         ("D1-tblgen-801", tblgen_version(repo)),
         ("D2-sysroot-shape", Ok(sysroot_shape(repo))),
-        ("D3-cross-smoke", cross_smoke(repo)),
+        (
+            "D3-cross-smoke",
+            in_work_folder(repo, |work| compile_smoke(repo, work)),
+        ),
     ]
     .map(|(id, outcome)| Record { id, outcome })
     .into()
@@ -41,19 +43,6 @@ fn sysroot_shape(repo: &Path) -> (Verdict, String) {
         Verdict::pass_if(!found.is_empty()),
         format!("found={}", python_list(found)),
     )
-}
-
-fn cross_smoke(repo: &Path) -> Outcome {
-    let work = repo
-        .join(WORK_DIR)
-        .join(format!("work-{}", std::process::id()));
-    if work.exists() {
-        fs::remove_dir_all(&work)?;
-    }
-    fs::create_dir_all(&work)?;
-    let outcome = compile_smoke(repo, &work);
-    fs::remove_dir_all(&work)?;
-    outcome
 }
 
 fn compile_smoke(repo: &Path, work: &Path) -> Outcome {

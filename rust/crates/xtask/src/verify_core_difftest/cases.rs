@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::Path;
 
 use super::fixture::{ClosedFile, Fixture};
-use super::{contents_cases, firmware_cases, tree_cases};
+use super::{contents_cases, firmware_cases, libdrm_cases, tree_cases};
 use crate::closed_files::CLOSED_FILES_TSV;
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV, OPCODE_COUNT};
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, OPNAMES};
@@ -35,6 +35,7 @@ pub(super) struct Case {
     pub(super) change: Change,
     pub(super) required: &'static [&'static str],
     pub(super) has_fixed_records: bool,
+    pub(super) has_libdrm: bool,
 }
 
 const LAST: usize = OPCODE_COUNT - 1;
@@ -56,13 +57,14 @@ fn unedited(name: &'static str) -> Case {
     changed_case(name, ALL_PASS, Change::None)
 }
 
-fn changed_case(name: &'static str, expected: Verdicts, change: Change) -> Case {
+pub(super) fn changed_case(name: &'static str, expected: Verdicts, change: Change) -> Case {
     Case {
         name,
         expected: expected.to_vec(),
         change,
         required: &[],
         has_fixed_records: false,
+        has_libdrm: false,
     }
 }
 
@@ -95,6 +97,7 @@ pub(super) fn all(original: &Fixture) -> Vec<Case> {
     cases.extend(tree_cases::all(original));
     cases.extend(firmware_cases::all());
     cases.extend(contents_cases::all());
+    cases.extend(libdrm_cases::all());
     cases.extend(required_gates());
     cases
 }
@@ -472,7 +475,7 @@ fn required_gates() -> Vec<Case> {
             .map(|required| Case {
                 required,
                 has_fixed_records: true,
-                ..unedited("fixed records")
+                ..libdrm_cases::libdrm_case("fixed records", ALL_PASS, Change::None)
             }),
     );
     cases.push(Case {

@@ -84,13 +84,13 @@ fn file_counts() -> Vec<Case> {
             fixture.remove_folder(KERNEL)
         }),
         case("driver: link to a folder for a file", C1, |fixture| {
-            fixture.set(&format!("{DRIVER}/1"), Entry::Link("inner"))
+            fixture.set(&format!("{DRIVER}/1"), Entry::Link("inner".to_owned()))
         }),
         case("driver: broken link for a file", ALL_PASS, |fixture| {
-            fixture.set(&format!("{DRIVER}/1"), Entry::Link("nothing"))
+            fixture.set(&format!("{DRIVER}/1"), Entry::Link("nothing".to_owned()))
         }),
         case("driver: link to a file for a file", ALL_PASS, |fixture| {
-            fixture.set(&format!("{DRIVER}/1"), Entry::Link("2"))
+            fixture.set(&format!("{DRIVER}/1"), Entry::Link("2".to_owned()))
         }),
         case("driver: the folder is a link", ALL_PASS, |fixture| {
             fixture.entries(|entries| {
@@ -100,7 +100,7 @@ fn file_counts() -> Vec<Case> {
                 for (name, entry) in moved {
                     entries.insert(name.replacen(DRIVER, &format!("{DRIVER}-moved"), 1), entry);
                 }
-                entries.insert(DRIVER.to_owned(), Entry::Link("lg1xx-moved"));
+                entries.insert(DRIVER.to_owned(), Entry::Link("lg1xx-moved".to_owned()));
             })
         }),
     ]

@@ -9,7 +9,7 @@ use crate::libdrm_abi;
 use crate::winsys_difftest::Target;
 use crate::{Paths, capture_stdout, run_command};
 
-const LIBDRM: &str = "bridge/libdrm-gsgpu";
+pub(crate) const LIBDRM: &str = "bridge/libdrm-gsgpu";
 const WORK_DIR: &str = "target/libdrm-difftest";
 const ID_TABLE_VARIABLE: &str = "GSGPU_ASIC_ID_TABLE";
 const ID_TABLE: &str = "gsgpu.ids";

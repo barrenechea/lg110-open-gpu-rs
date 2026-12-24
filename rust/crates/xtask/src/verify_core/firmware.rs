@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use super::git_objects::git_mode;
 use super::{Outcome, Record, Verdict, git, python_list, split_git_list};
 use crate::gen_isa::sha256_hex;
 
@@ -83,21 +83,11 @@ fn working_tree_states(folder: &Path) -> Result<FileStates, Box<dyn Error>> {
 
 /// Reads the git mode and the sha256 of a file, or nothing when the file is gone.
 fn file_state(path: &Path) -> Result<Option<FileState>, Box<dyn Error>> {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+    if fs::symlink_metadata(path).is_err() {
         return Ok(None);
-    };
-    let mode = if metadata.is_symlink() {
-        if fs::read_link(path)?.to_str().is_none() {
-            return Err("a link target is not UTF-8".into());
-        }
-        "120000"
-    } else if metadata.permissions().mode() & 0o100 != 0 {
-        "100755"
-    } else {
-        "100644"
-    };
+    }
     Ok(Some(FileState {
-        mode: mode.to_owned(),
+        mode: git_mode(path)?.to_owned(),
         sha256: sha256_hex(&fs::read(path)?),
     }))
 }

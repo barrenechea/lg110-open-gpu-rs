@@ -2,6 +2,7 @@ mod cases;
 mod contents_cases;
 mod firmware_cases;
 mod fixture;
+mod libdrm_cases;
 mod tree_cases;
 
 use std::collections::BTreeSet;
@@ -11,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use crate::Paths;
-use crate::verify_core::toolchain::{self, FILE_TEXT_LIMIT};
+use crate::verify_core::toolchain::FILE_TEXT_LIMIT;
 use crate::verify_core::{self, Record, Verdict};
 use cases::{Case, Change, Expected};
 use fixture::{EM_LOONGARCH, Fixture, executable_header};
@@ -21,8 +22,11 @@ const SCRIPT: &str = "truth/rules/verify-core.py";
 const HELPERS: &str = "truth/rules/gate_hashes.py";
 const GATE_START: &str = "\ntry:\n";
 const SUMMARY_START: &str = "print('\\n' + '='*68)\n";
-const PUBLIC_TREE_VERDICTS: [(&str, Expected); 2] =
-    [("G2", Expected::Skips), ("G5", Expected::Skips)];
+const DEFAULT_VERDICTS: [(&str, Expected); 3] = [
+    ("G2", Expected::Skips),
+    ("G5", Expected::Skips),
+    ("G8", Expected::Raises),
+];
 const FIXED_RECORDS: [(&str, Verdict, &str); 3] = [
     ("X1-skipped", Verdict::Skip, "a fixed skip"),
     ("X2-warned", Verdict::Warn, "a fixed warning"),
@@ -63,6 +67,7 @@ fn run_in(paths: &Paths, work: &Path, records: &[Record]) -> Result<usize, Box<d
     let ported: BTreeSet<&str> = records.iter().map(|record| record.id).collect();
     let (gates, summary) = cut_script(&source, &ported)?;
     let original = Fixture::load(paths)?;
+    let with_libdrm = original.with_libdrm()?;
     let cases = cases::all(&original);
     let root = work.join("repo");
     check_smoke_description(work)?;
@@ -72,7 +77,12 @@ fn run_in(paths: &Paths, work: &Path, records: &[Record]) -> Result<usize, Box<d
         } else {
             String::new()
         };
-        prepare(case, &original, &root)
+        let base = if case.has_libdrm {
+            &with_libdrm
+        } else {
+            &original
+        };
+        prepare(case, base, &root)
             .and_then(|()| {
                 fs::copy(paths.repo.join(HELPERS), root.join(HELPERS))?;
                 fs::write(root.join(SCRIPT), [gates, &fixed_records, summary].concat())?;
@@ -98,20 +108,25 @@ fn check_smoke_description(work: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Writes the fixture of a case, runs its step and fails when its edit changes nothing.
-fn prepare(case: &Case, original: &Fixture, root: &Path) -> Result<(), Box<dyn Error>> {
+fn prepare(case: &Case, base: &Fixture, root: &Path) -> Result<(), Box<dyn Error>> {
     if root.exists() {
         fs::remove_dir_all(root)?;
     }
-    let mut fixture = original.clone();
+    let mut fixture = base.clone();
     if let Change::Edit(edit) = case.change {
         edit(&mut fixture)?;
-        if fixture == *original {
+        if fixture == *base {
             return Err("the edit changes nothing".into());
         }
     }
     fixture.write(root)?;
     match case.change {
-        Change::Step(_) if case.expected.is_empty() => {
+        Change::Step(_)
+            if case
+                .expected
+                .iter()
+                .all(|(_, expected)| *expected == Expected::Passes) =>
+        {
             Err("nothing shows that the step changes anything".into())
         }
         Change::Step(step) => step(root),
@@ -155,11 +170,11 @@ fn compare(case: &Case, root: &Path) -> Result<(), Box<dyn Error>> {
         .output()?;
     let mut records = verify_core::gates(root);
     let gate_count = records.len();
-    if fs::read_dir(root.join(toolchain::WORK_DIR))?
+    if fs::read_dir(root.join(verify_core::WORK_DIR))?
         .next()
         .is_some()
     {
-        return Err("gate D3 leaves its work folder".into());
+        return Err("gate D3 or G8 leaves its work folder".into());
     }
     if let Some((gate, _)) = case
         .expected
@@ -224,7 +239,7 @@ fn check_expected(case: &Case, id: &str, line: &str) -> Result<bool, Box<dyn Err
     let expected = case
         .expected
         .iter()
-        .chain(&PUBLIC_TREE_VERDICTS)
+        .chain(&DEFAULT_VERDICTS)
         .find(|(name, _)| *name == gate)
         .map_or(Expected::Passes, |(_, expected)| *expected);
     let actual = match verdict {

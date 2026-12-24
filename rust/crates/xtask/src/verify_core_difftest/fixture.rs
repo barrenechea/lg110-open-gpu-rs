@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -10,18 +10,19 @@ use std::process::Command;
 use crate::Paths;
 use crate::closed_files::{self, CLOSED_DIR, CLOSED_FILES_TSV};
 use crate::gen_isa::{FORMULAS_TSV, INSTBITS_TSV};
+use crate::libdrm_difftest::LIBDRM;
 use crate::parity::MESA_BUILD;
 use crate::verify_core::contents::{
     COMPILE_COMMANDS, CONFIGURED_FILES, DDX, MIN_VENDOR_KERNEL_FILES, OPT_PATCHES, VENDOR_KERNEL,
 };
 use crate::verify_core::firmware::{FIRMWARE, PACKAGE};
-use crate::verify_core::git_output;
 use crate::verify_core::isa::{BODY_MAP, BSTRINS_PROOF, INSTBITS_ADDRESS, INSTBITS_SIZE, OPNAMES};
 use crate::verify_core::sources::{
     DRIVER, INTEGRATION_PATCH, KERNEL, KERNEL_MAIN, MESON_OPTIONS, MIN_DRIVER_FILES,
     MIN_KERNEL_FILES, MIN_VULKAN_FILES, MIN_WINSYS_FILES, VULKAN, WINSYS,
 };
 use crate::verify_core::toolchain::{CROSS_GCC, INCLUDE_FOLDERS, SMOKE_SOURCE, SYSROOT, TBLGEN};
+use crate::verify_core::{git_output, walk_files};
 
 const TBLGEN_TEXT: &str = "LLVM (http://llvm.org/):\n  LLVM version 8.0.1\n  Optimized build.\n  Default target: x86_64-pc-linux-gnu\n  Host CPU: goldmont\n";
 pub(super) const EM_LOONGARCH: u16 = 258;
@@ -35,6 +36,8 @@ const LINKED_FOLDERS: [&str; 7] = [
     "vendor/kernel-gpl",
 ];
 const COMPILE_COMMANDS_TEXT: &str = r#"[{"file": "../src/gallium/drivers/lg1xx/a.c"}, {"file": "../src/gallium/winsys/lg1xx/drm/b.c"}, {"directory": "."}]"#;
+pub(super) const NO_OBJECT: &str = "1111111111111111111111111111111111111111";
+const IGNORE_FILE: &str = ".gitignore";
 const GIT_SETTINGS: &str = "[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n";
 const FILES: [&str; 6] = [
     INSTBITS_TSV,
@@ -62,7 +65,7 @@ pub(super) enum Entry {
     File(Vec<u8>),
     Program(Vec<u8>, u32),
     Folder,
-    Link(&'static str),
+    Link(String),
 }
 
 pub(super) type Entries = BTreeMap<String, Entry>;
@@ -96,6 +99,18 @@ impl Fixture {
             closed: ClosedFile::Built(Box::new(Elf::new()?)),
             closed_name,
         })
+    }
+
+    /// Adds the real libdrm folder and the ignore file of the repository.
+    pub(super) fn with_libdrm(&self) -> Result<Self, Box<dyn Error>> {
+        let mut fixture = self.clone();
+        for path in walk_files(&self.repo.join(LIBDRM)) {
+            let name = path.strip_prefix(&self.repo)?;
+            let name = name.to_str().ok_or("a libdrm file name is not UTF-8")?;
+            fixture.set(name, read_entry(&path)?)?;
+        }
+        fixture.set(IGNORE_FILE, read_entry(&self.repo.join(IGNORE_FILE))?)?;
+        Ok(fixture)
     }
 
     pub(super) fn real_closed(&self) -> PathBuf {
@@ -147,6 +162,16 @@ impl Fixture {
     pub(super) fn remove_folder(&mut self, folder: &str) -> Result<(), Box<dyn Error>> {
         let prefix = format!("{folder}/");
         self.entries(|entries| entries.retain(|name, _| !name.starts_with(&prefix)))
+    }
+
+    pub(super) fn entry_bytes(&mut self, name: &str) -> Result<&mut Vec<u8>, Box<dyn Error>> {
+        let Tree::Built(entries) = &mut self.tree else {
+            return Err("the tree is not a built one".into());
+        };
+        match entries.get_mut(name) {
+            Some(Entry::File(contents) | Entry::Program(contents, _)) => Ok(contents),
+            _ => Err(format!("the fixture has no file {name}").into()),
+        }
     }
 
     pub(super) fn bytes(&mut self, file: &str) -> Result<&mut Vec<u8>, Box<dyn Error>> {
@@ -402,6 +427,22 @@ pub(super) fn executable_header(machine: u16) -> Vec<u8> {
     file
 }
 
+fn read_entry(path: &Path) -> Result<Entry, Box<dyn Error>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        let target = fs::read_link(path)?;
+        let target = target.to_str().ok_or("a link target is not UTF-8")?;
+        return Ok(Entry::Link(target.to_owned()));
+    }
+    let contents = fs::read(path)?;
+    let mode = metadata.permissions().mode() & 0o777;
+    Ok(if mode & 0o111 == 0 {
+        Entry::File(contents)
+    } else {
+        Entry::Program(contents, mode)
+    })
+}
+
 fn write_entries(root: &Path, entries: &Entries) -> Result<(), Box<dyn Error>> {
     for (name, entry) in entries {
         let path = root.join(name);
@@ -437,7 +478,12 @@ fn start_repository(root: &Path) -> Result<(), Box<dyn Error>> {
         .append(true)
         .open(root.join(".git/config"))?
         .write_all(GIT_SETTINGS.as_bytes())?;
-    isolated_git(root, &["add", FIRMWARE]).map(drop)
+    for folder in [FIRMWARE, LIBDRM] {
+        if root.join(folder).exists() {
+            isolated_git(root, &["add", folder])?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs git without the settings of the user and the system.
@@ -446,7 +492,19 @@ pub(super) fn isolated_git(folder: &Path, arguments: &[&str]) -> Result<String, 
     Ok(String::from_utf8(output)?)
 }
 
-pub(super) fn isolated_git_command(folder: &Path) -> Command {
+/// Changes the git index with lines that `git update-index --index-info` reads.
+pub(super) fn set_index_entries(root: &Path, entries: &str) -> Result<(), Box<dyn Error>> {
+    let file = root.join("index-entries");
+    fs::write(&file, entries)?;
+    git_output(
+        isolated_git_command(root)
+            .args(["update-index", "--index-info"])
+            .stdin(File::open(file)?),
+    )
+    .map(drop)
+}
+
+fn isolated_git_command(folder: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(folder)

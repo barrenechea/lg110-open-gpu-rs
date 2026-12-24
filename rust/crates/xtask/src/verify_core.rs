@@ -1,6 +1,8 @@
 pub(crate) mod contents;
 pub(crate) mod firmware;
+mod git_objects;
 pub(crate) mod isa;
+pub(crate) mod libdrm;
 pub(crate) mod sources;
 pub(crate) mod toolchain;
 
@@ -15,6 +17,8 @@ use std::process::Command;
 use std::str::Utf8Error;
 
 use crate::Paths;
+
+pub(crate) const WORK_DIR: &str = "rust/target/verify-core";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -71,6 +75,7 @@ pub(crate) fn gates(repo: &Path) -> Vec<Record> {
     records.extend(toolchain::gates(repo));
     records.extend(firmware::gates(repo));
     records.extend(contents::gates(repo));
+    records.extend(libdrm::gates(repo));
     records
 }
 
@@ -168,6 +173,20 @@ pub(crate) fn git_output(command: &mut Command) -> Result<Vec<u8>, Box<dyn Error
     Err(format!("{command:?}: {line}").into())
 }
 
+/// Runs a check in an empty work folder and removes the folder.
+fn in_work_folder(repo: &Path, check: impl FnOnce(&Path) -> Outcome) -> Outcome {
+    let work = repo
+        .join(WORK_DIR)
+        .join(format!("work-{}", std::process::id()));
+    if work.exists() {
+        fs::remove_dir_all(&work)?;
+    }
+    fs::create_dir_all(&work)?;
+    let outcome = check(&work);
+    fs::remove_dir_all(&work)?;
+    outcome
+}
+
 /// Splits a list that git prints with `-z`.
 fn split_git_list(list: &[u8]) -> Result<Vec<&str>, Utf8Error> {
     let list = std::str::from_utf8(list)?;
@@ -175,7 +194,7 @@ fn split_git_list(list: &[u8]) -> Result<Vec<&str>, Utf8Error> {
 }
 
 /// Lists the files below a folder as a walk with Python's `os.walk` does.
-fn walk_files(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn walk_files(folder: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let Ok(entries) = fs::read_dir(folder) else {
         return files;
@@ -198,4 +217,15 @@ const fn python_bool(value: bool) -> &'static str {
 fn python_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     let items: Vec<String> = items.into_iter().map(|item| format!("'{item}'")).collect();
     format!("[{}]", items.join(", "))
+}
+
+fn python_dict(entries: &[(&str, Vec<String>)]) -> String {
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|(key, items)| {
+            let items = python_list(items.iter().map(String::as_str));
+            format!("'{key}': {items}")
+        })
+        .collect();
+    format!("{{{}}}", entries.join(", "))
 }

@@ -1,19 +1,17 @@
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 use super::cases::Expected::{Fails, Raises};
 use super::cases::{ALL_PASS, Case, Verdicts, case, step_case};
-use super::fixture::{Entry, isolated_git, isolated_git_command};
+use super::fixture::{Entry, NO_OBJECT, isolated_git, set_index_entries};
 use crate::verify_core::firmware::FIRMWARE;
-use crate::verify_core::git_output;
 
 const CP_FIRMWARE: &str = "firmware/lg100_cp.bin";
 const LICENSE_TEXT: &str = "firmware/LOONGGPU-firmware-EULA.txt";
 const EXTRA: &str = "firmware/extra";
-const NO_OBJECT: &str = "1111111111111111111111111111111111111111";
 const FAILS: Verdicts = &[("G1", Fails)];
 const RAISES: Verdicts = &[("G1", Raises)];
 
@@ -90,7 +88,7 @@ fn modes() -> Vec<Case> {
         case("firmware: link to a copy", FAILS, |fixture| {
             let contents = fs::read(fixture.repo.join(CP_FIRMWARE))?;
             fixture.set("copy.bin", Entry::File(contents))?;
-            fixture.set(CP_FIRMWARE, Entry::Link("../copy.bin"))
+            fixture.set(CP_FIRMWARE, Entry::Link("../copy.bin".to_owned()))
         }),
     ]
 }
@@ -100,21 +98,14 @@ fn index_entries() -> Vec<Case> {
         step_case("firmware: unmerged in the index", FAILS, |root| {
             let right = isolated_git(root, &["rev-parse", &format!(":{CP_FIRMWARE}")])?;
             let wrong = isolated_git(root, &["rev-parse", &format!(":{LICENSE_TEXT}")])?;
-            let entries = root.join("index-entries");
-            fs::write(
-                &entries,
-                format!(
+            set_index_entries(
+                root,
+                &format!(
                     "0 {NO_OBJECT}\t{CP_FIRMWARE}\n100644 {} 1\t{CP_FIRMWARE}\n100644 {} 3\t{CP_FIRMWARE}\n",
                     right.trim_end(),
                     wrong.trim_end()
                 ),
-            )?;
-            git_output(
-                isolated_git_command(root)
-                    .args(["update-index", "--index-info"])
-                    .stdin(File::open(entries)?),
             )
-            .map(drop)
         }),
         step_case("firmware: submodule in the index", RAISES, |root| {
             let entry = format!("160000,{NO_OBJECT},firmware/module");
@@ -126,7 +117,7 @@ fn index_entries() -> Vec<Case> {
 fn unreadable() -> Vec<Case> {
     vec![
         case("firmware: broken link", RAISES, |fixture| {
-            fixture.set(CP_FIRMWARE, Entry::Link("nothing"))
+            fixture.set(CP_FIRMWARE, Entry::Link("nothing".to_owned()))
         }),
         step_case("firmware: link target not UTF-8", RAISES, |root| {
             let path = root.join(CP_FIRMWARE);
