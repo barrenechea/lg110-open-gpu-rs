@@ -2533,10 +2533,9 @@ impl Isel {
     /// vectors, as `v_mul_f32(a[2], b[2])`, `v_fma_f32(a[1], b[1], t0)` and
     /// `v_fma_f32(a[0], b[0], t1)`, the C++ `emit_alu` fdot3 case
     /// (`lg1xx_aco_isel.cpp:2684`). Each component resolves through
-    /// [`Isel::resolve_vgpr_operand`], which materializes to a VGPR, the C++ reads
-    /// `alu->src[i].swizzle[k]` per component because `resolve_src` takes only
-    /// `swizzle[0]`, so the resolved `src` array is unused here as it is in the
-    /// C++ case.
+    /// [`Isel::resolve_vgpr_operand`]. The C++ reads `alu->src[i].swizzle[k]` per
+    /// component because `resolve_src` takes only `swizzle[0]`, so the resolved
+    /// `src` array is unused here as it is in the C++ case.
     ///
     /// # Errors
     ///
@@ -2772,18 +2771,17 @@ impl Isel {
         }
     }
 
-    /// Resolve component `comp` of `def` to a semantic VGPR operand, materializing
-    /// the owning instruction (an interpolation or a `load_input`) when the value
-    /// table does not hold it yet, the C++ `resolve_vgpr_operand`
-    /// (`lg1xx_aco_isel.cpp:1450`). A constant folds to its bits then to a
-    /// materialized VGPR, the R1 Form 2 on-demand materialization of a constant
-    /// the pool misses. The intrinsic interp/fetch/vertex-id case registers the
-    /// dest, runs the FS interpolation flush consumer, and reads the entry back.
-    /// The vecN ALU recurses per component, a tex result reads its Fixed RGBA
-    /// tuple base, and a phi reads its registered temp. A `load_uniform` def
-    /// resolves to `None`, since turning a uniform def into an operand is
-    /// `resolve_uniform_operand`'s job. A `None` is "cannot resolve". The caller
-    /// maps it to its reject reason.
+    /// Resolve component `comp` of `def` to a semantic operand, a VGPR or the SGPR
+    /// the value lives in, materializing the owning instruction (an interpolation,
+    /// a `load_input` or a `load_uniform`) when the value table does not hold it
+    /// yet, the C++ `resolve_vgpr_operand` (`lg1xx_aco_isel.cpp:1450`). A constant
+    /// folds to its bits then to a materialized VGPR, the R1 Form 2 on-demand
+    /// materialization of a constant the pool misses. The intrinsic
+    /// interp/fetch/vertex-id case registers the dest, runs the FS interpolation
+    /// flush consumer, and reads the entry back. The vecN ALU recurses per
+    /// component, a tex result reads its Fixed RGBA tuple base, and a phi reads its
+    /// registered temp. A `None` is "cannot resolve". The caller maps it to its
+    /// reject reason.
     ///
     /// The vecN component bound is [`vecn_num_inputs`], the enum-position
     /// count. The C++ `resolve_interp_def` and `resolve_fetch_scalar` read
@@ -2878,10 +2876,13 @@ impl Isel {
                         let entry = *self.ctx_val(def)?;
                         Some(val_entry_operand(&entry, 0))
                     }
-                    // A load_uniform resolves to None here. emit_uniform_load has
-                    // landed in select_intrinsic, but turning a uniform def into an
-                    // operand is resolve_uniform_operand's job. Every other intrinsic
-                    // this resolver does not handle also resolves to None.
+                    nir_intrinsic_op_nir_intrinsic_load_uniform => {
+                        if self.ctx_val(def).is_none() {
+                            self.emit_uniform_load(lintr);
+                        }
+                        let entry = *self.ctx_val(def)?;
+                        Some(val_entry_operand(&entry, comp))
+                    }
                     _ => None,
                 }
             }
@@ -3143,8 +3144,8 @@ impl Isel {
     }
 
     /// Emit a texture sample (`nir_tex`) as MIMG `image_sample`, the C++
-    /// `emit_tex` (`lg1xx_aco_isel.cpp:1748`). The coord is a vec2 (u,v) resolved
-    /// from interpolated inputs. This is the FS single-unit path: the VS-VTF
+    /// `emit_tex` (`lg1xx_aco_isel.cpp:1748`). The coord is a vec2 (u,v) in
+    /// registers. This is the FS single-unit path: the VS-VTF
     /// branch rejects under `vs_vtf_on` until the VS-VTF slice lands it, a VS
     /// texture sample would otherwise fall through to this FS path, wrong for a
     /// vertex stage. The G-MultiTex branch (`fs_multi_tex`) lands with its slice.
@@ -3219,9 +3220,9 @@ impl Isel {
         // v0/v1 for the diffuse, otherwise the result lands on v0 (the m3q
         // single-texture uv green path, 3attr FS interpolation issue A).
         let has_deferred = self.pending_interps.iter().any(|pi| !pi.p1_emitted);
-        // The coord base must be a physical register, the MIMG vaddr and the
-        // result base read it as a number. A None or an immediate coord
-        // rejects, the C++ false return.
+        // The result base is the register or the temp id of the coord, as in the
+        // C++ (lg1xx_aco_isel.cpp:1867). A None or an immediate coord rejects,
+        // the C++ false return.
         let (Operand::Fixed { phys: uop_base, .. } | Operand::Temp { id: uop_base, .. }) = uop
         else {
             return Err(Select::UnsupportedTexOp(tex.op));
@@ -3925,7 +3926,7 @@ pub fn select_nir(nir: &mut nir_shader, attr_src_formats: &[u32]) -> Result<Prog
     // (:3791), the textured/interp prologue (:3826). They emit the whole-quad
     // exec save, m0 and the unit-0 SRD content load ahead of the interp, and set
     // fs_has_tex and the texture-coord defs the walk's emit_interp reads. The
-    // load_uniform pre-scan (:3903) lands with the uniform slice.
+    // load_uniform pre-scan (:3903) is not ported, nothing reads its has_uniform.
     if c.is_fs {
         c.fs_wqm_prologue(func_impl);
         // The C++ textured/interp prologue scans the start block (:3830), the
@@ -4361,15 +4362,16 @@ fn if_cond_skippable(b: &nir_block, iff: &nir_if) -> bool {
 }
 
 /// The canonical loop exit `if`, the C++ `canonical_exit_if`
-/// (`lg1xx_aco_isel.cpp:3107`). It returns the single `if` in the loop body when
-/// that `if` is the canonical exit shape: a non-null condition, a then leg of
-/// exactly one block holding exactly one instruction, a `nir_jump_break`, and an
-/// else leg the C++ accepts with at most one block node. The C++ comment says
-/// the else is empty but the code never checks it, and [`select_loop`] never
-/// emits the else leg, so a non-empty else block would silently drop its
-/// instructions. The port keeps that C++ behavior, a known gap it does not
-/// close. Any other shape, a second `if`, a nested loop, or a
-/// non-block body node, returns `None` and [`select_loop`] rejects.
+/// (`lg1xx_aco_isel.cpp:3107`). It returns the single `if` in the loop body
+/// when that `if` is the canonical exit shape: a non-null condition, a then leg
+/// of exactly one block holding exactly one instruction, a `nir_jump_break`,
+/// and an else leg the C++ accepts with at most one block node. The C++ comment
+/// says the else is empty but the code never checks it, and [`select_loop`]
+/// never emits the else leg, so a non-empty else block drops its instructions,
+/// except a load that a later use emits. The port keeps that C++
+/// behavior, a known gap it does not close. Any other shape, a second `if`, a
+/// nested loop, or a non-block body node, returns `None` and [`select_loop`]
+/// rejects.
 fn canonical_exit_if(loop_: &nir_loop) -> Option<&nir_if> {
     let mut exit_if: Option<&nir_if> = None;
     for node in nir::iter_cf_nodes_of(&loop_.body) {
@@ -4420,8 +4422,7 @@ fn canonical_exit_if(loop_: &nir_loop) -> Option<&nir_if> {
             }
             // else: the C++ check (:3134) only requires each else node to be a
             // block and at most one. The C++ comment (:3132) says the else is
-            // empty, but the check never verifies it. Ported as is, so a
-            // non-empty else block would drop its instructions.
+            // empty, but the check never verifies it. Ported as is.
             let mut ec = 0usize;
             for e in nir::iter_cf_nodes_of(&iff.else_list) {
                 if e.type_ != nir_cf_node_type_nir_cf_node_block {
@@ -12768,6 +12769,47 @@ mod tests {
         unsafe {
             std::env::remove_var("LG1XX_UNIFORM_OFF_FIX");
         }
+    }
+
+    #[test]
+    fn resolve_vgpr_operand_reads_a_component_of_a_registered_uniform() {
+        let _lock = lock_env_knobs();
+        let mut c = ctx_with_block();
+        c.next_sgpr = 8;
+        let intr = load_uniform_fixture(2, std::ptr::null_mut());
+        c.emit_uniform_load(intr);
+        for comp in 0..4 {
+            assert_eq!(
+                c.resolve_vgpr_operand(&intr.def, comp),
+                Some(Operand::Temp {
+                    id: 8 + comp,
+                    class: RegClass::Sgpr
+                })
+            );
+        }
+        assert_eq!(c.prog.blocks[0].instructions.len(), 2);
+    }
+
+    #[test]
+    fn resolve_vgpr_operand_loads_an_unregistered_uniform_once() {
+        let _lock = lock_env_knobs();
+        let mut c = ctx_with_block();
+        let intr = load_uniform_fixture(2, std::ptr::null_mut());
+        for _ in 0..2 {
+            assert_eq!(
+                c.resolve_vgpr_operand(&intr.def, 1),
+                Some(Operand::Temp {
+                    id: 1,
+                    class: RegClass::Sgpr
+                })
+            );
+        }
+        let opcodes: Vec<Opcode> = c.prog.blocks[0]
+            .instructions
+            .iter()
+            .map(|ins| ins.opcode)
+            .collect();
+        assert_eq!(opcodes, [Opcode::SLoadDwordx4, Opcode::SWaitcnt]);
     }
 
     #[test]

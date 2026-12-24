@@ -154,6 +154,72 @@
       "knobs": [],
       "name": "spill-tex-fs",
       "sha256": "c9793a27caab523d04e8992d9372ac8e080a5c8ffc8e2bdb951ef8fd8ddc7115"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-mvp-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-mvp-vs",
+      "sha256": "342beee7c71aa0cfa73d312940e54d200a5573097fb495fa2f5ac2f6ce29578f"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-ops-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-ops-vs",
+      "sha256": "98a59f8664be5b2f462780f2aa01b2b74c687f2cc8ee8f594a36d4a3efb317d1"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-fdot3-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-fdot3-vs",
+      "sha256": "d8008cda5cfc20dbbfc006a61ae5955493700590179a88017f23e2538e6b1839"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-phi-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-phi-vs",
+      "sha256": "a0032c3a6ccb5f1a192d146417cc993a97dd50a07c08994a76b3b7a7ec78abaa"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-loop-leg-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-loop-leg-vs",
+      "sha256": "62c7033b5e67883e122cba77cbcd002fd6495c2c692ed46621ef261c0dc70e6c"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-coord-fs.nirbin",
+      "knobs": [],
+      "name": "uniform-coord-fs",
+      "sha256": "8a48ffbd9b38d8c98b4b59e114002bbd5d2060e34e03fa6597c8e861305bb745"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-coord-varying-fs.nirbin",
+      "knobs": [],
+      "name": "uniform-coord-varying-fs",
+      "sha256": "6376869240eaa37443bbf291bb1382ef3dbe61a35ea02c234421ee89f20ff547"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-reuse-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-reuse-vs",
+      "sha256": "cf4d9972de319e4d037f9f7f6d26f4d15a59fefaa1969536877ea1d722c48e45"
     }
   ],
   "version": 1

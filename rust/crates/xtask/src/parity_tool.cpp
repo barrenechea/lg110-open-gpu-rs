@@ -217,10 +217,15 @@ static struct nir_shader *make_bcsel_undef_cond_vs(const Fixture &fixture)
    return finish_shader(b);
 }
 
-static void load_uniform(nir_builder *b, int base, nir_def *offset)
+static nir_def *load_uniform_at(nir_builder *b, unsigned components, int base, nir_def *offset)
 {
-   nir_load_uniform(b, 4, 32, offset, .base = base, .range = 16,
-                    .dest_type = nir_type_float32);
+   return nir_load_uniform(b, components, 32, offset, .base = base, .range = 16,
+                           .dest_type = nir_type_float32);
+}
+
+static nir_def *load_uniform(nir_builder *b, unsigned components, int base)
+{
+   return load_uniform_at(b, components, base, nir_imm_int(b, 0));
 }
 
 static struct nir_shader *make_sgpr_temps_vs(const Fixture &fixture)
@@ -229,7 +234,7 @@ static struct nir_shader *make_sgpr_temps_vs(const Fixture &fixture)
    nir_def *x = position_x(&b);
    nir_def *zero = nir_imm_int(&b, 0);
    for (int i = 0; i < 1024; i++)
-      load_uniform(&b, 0, zero);
+      load_uniform_at(&b, 4, 0, zero);
    store_position(&b, nir_fadd(&b, x, nir_imm_float(&b, 0.3f)));
    return finish_shader(b);
 }
@@ -264,8 +269,8 @@ static struct nir_shader *make_dynamic_uniform_vs(const Fixture &fixture)
 {
    nir_builder b = start_shader(fixture);
    nir_def *x = position_x(&b);
-   load_uniform(&b, 3, x);
-   load_uniform(&b, 7, x);
+   load_uniform_at(&b, 4, 3, x);
+   load_uniform_at(&b, 4, 7, x);
    store_position(&b, x);
    return finish_shader(b);
 }
@@ -376,6 +381,151 @@ static struct nir_shader *make_spill_both_vs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+/* nir_channel and nir_swizzle copy a component to a VGPR first, so the uniform
+ * shaders read later components through vector ALU, nir_vec_scalars or the
+ * swizzle of an ALU source. */
+static struct nir_shader *make_uniform_mvp_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *pos = load_attribute(&b, 0, 3);
+   nir_def *columns[4];
+   for (int i = 0; i < 4; i++)
+      columns[i] = load_uniform_at(&b, 4, 0, nir_imm_int(&b, i));
+   nir_def *tint = load_uniform(&b, 4, 4);
+   nir_def *sum = nir_fmul(&b, columns[0], nir_channel(&b, pos, 0));
+   sum = nir_ffma(&b, columns[1], nir_channel(&b, pos, 1), sum);
+   sum = nir_ffma(&b, columns[2], nir_channel(&b, pos, 2), sum);
+   store_vec4(&b, nir_fadd(&b, sum, columns[3]), VARYING_SLOT_POS);
+   store_vec4(&b, tint, VARYING_SLOT_VAR0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_uniform_ops_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *pos = load_attribute(&b, 0, 3);
+   nir_def *x = nir_channel(&b, pos, 0);
+   nir_def *u = load_uniform(&b, 4, 0);
+   nir_def *v = load_uniform(&b, 4, 1);
+   nir_def *w = load_uniform(&b, 3, 2);
+   nir_def *s = load_uniform(&b, 1, 3);
+   nir_def *t = load_uniform(&b, 1, 4);
+   nir_def *diff = nir_fsub(&b, w, pos);
+   nir_def *top = nir_fmax(&b, w, nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f));
+   nir_def *less = nir_bcsel(&b, nir_flt(&b, s, x), s, t);
+   nir_def *more = nir_bcsel(&b, nir_flt(&b, x, t), t, s);
+   nir_def *equal = nir_feq(&b, s, t);
+   nir_scalar first = nir_get_scalar(nir_bcsel(&b, equal, x, s), 0);
+   nir_scalar second = nir_get_scalar(nir_bcsel(&b, equal, t, x), 0);
+   store_vec4(&b, nir_fadd(&b, u, v), VARYING_SLOT_POS);
+   store_vec4(&b, nir_iand(&b, u, v), VARYING_SLOT_VAR0);
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(diff, 0), nir_get_scalar(diff, 1),
+                      nir_get_scalar(diff, 2), nir_get_scalar(less, 0)),
+              VARYING_SLOT_VAR1);
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(top, 0), nir_get_scalar(top, 1),
+                      nir_get_scalar(top, 2), nir_get_scalar(more, 0)),
+              VARYING_SLOT_VAR2);
+   store_vec4(&b, vec4_of(&b, first, second, first, second), VARYING_SLOT_VAR3);
+   return finish_shader(b);
+}
+
+/* Skips nir_lower_alu_to_scalar, which splits fdot3 into fmul and fadd. */
+static struct nir_shader *make_uniform_fdot3_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *pos = load_attribute(&b, 0, 3);
+   nir_def *u = load_uniform(&b, 3, 0);
+   nir_scalar zxy[] = { nir_get_scalar(u, 2), nir_get_scalar(u, 0), nir_get_scalar(u, 1) };
+   nir_def *direct = nir_fdot3(&b, u, pos);
+   nir_def *reordered = nir_fdot3(&b, pos, nir_vec_scalars(&b, zxy, 3));
+   nir_def *swizzled = nir_fdot3(&b, u, pos);
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(swizzled));
+   for (unsigned i = 0; i < 3; i++)
+      alu->src[0].swizzle[i] = (i + 1) % 3;
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(direct, 0), nir_get_scalar(reordered, 0),
+                      nir_get_scalar(swizzled, 0), nir_get_scalar(direct, 0)),
+              VARYING_SLOT_POS);
+   nir_lower_io_to_scalar(b.shader, nir_var_shader_in, NULL, NULL);
+   return b.shader;
+}
+
+static struct nir_shader *make_uniform_phi_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *before = load_uniform(&b, 1, 0);
+   nir_push_if(&b, nir_ilt(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1)));
+   nir_def *inside = load_uniform(&b, 1, 1);
+   nir_pop_if(&b, NULL);
+   nir_scalar first = nir_get_scalar(nir_if_phi(&b, inside, x), 0);
+   nir_scalar second = nir_get_scalar(nir_if_phi(&b, x, before), 0);
+   store_vec4(&b, vec4_of(&b, first, second, first, second), VARYING_SLOT_POS);
+   return finish_shader(b);
+}
+
+/* select_loop never walks the else leg of the exit if, so the uniform is loaded
+ * at its use in the latch. nir_lower_vars_to_ssa reads the phis through movs,
+ * which the counter of a loop may not have. */
+static struct nir_shader *make_uniform_loop_leg_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_variable *count = nir_local_variable_create(b.impl, glsl_int_type(), "count");
+   nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+   nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+   nir_store_var(&b, sum, position_x(&b), 0x1);
+   nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, count);
+   nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, 3)));
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, NULL);
+   nir_def *step = load_uniform(&b, 1, 0);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, sum, nir_fadd(&b, nir_load_var(&b, sum), step), 0x1);
+   nir_store_var(&b, count, nir_iadd(&b, i, nir_imm_int(&b, 1)), 0x1);
+   nir_pop_loop(&b, NULL);
+   store_position(&b, nir_load_var(&b, sum));
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_uniform_coord_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *color = sample(&b, nir_texop_tex, load_uniform(&b, 2, 0));
+   store_vec4(&b, nir_fmul(&b, color, load_uniform(&b, 4, 1)), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+/* The varying waits until after the sample, so emit_tex bases the result on the
+ * coord (result_base, lg1xx_aco_isel.cpp:1867). */
+static struct nir_shader *make_uniform_coord_varying_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *varying = load_varying(&b, bary, 0, 0, 4);
+   nir_def *tint = load_uniform(&b, 4, 0);
+   nir_def *color = sample(&b, nir_texop_tex, load_uniform(&b, 2, 1));
+   store_vec4(&b, nir_fmul(&b, nir_fmul(&b, color, tint), varying), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+/* The register allocator frees a wide load after the last read of its first
+ * component (scan_class, lg1xx_aco_ra.cpp:383). The constants are not inline, so
+ * each takes an SGPR, and those of the second channel take registers of u. */
+static struct nir_shader *make_uniform_reuse_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *u = load_uniform(&b, 4, 0);
+   nir_def *scale = nir_imm_vec4(&b, 0.1f, 0.2f, 0.3f, 0.4f);
+   nir_def *bias = nir_imm_vec4(&b, 0.6f, 0.7f, 0.8f, 0.9f);
+   store_vec4(&b, nir_ffma(&b, u, scale, bias), VARYING_SLOT_POS);
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
@@ -400,6 +550,14 @@ static const Fixture FIXTURES[] = {
    { "spill-vgpr-vs", MESA_SHADER_VERTEX, make_spill_vgpr_vs },
    { "spill-both-vs", MESA_SHADER_VERTEX, make_spill_both_vs },
    { "spill-tex-fs", MESA_SHADER_FRAGMENT, make_spill_tex_fs },
+   { "uniform-mvp-vs", MESA_SHADER_VERTEX, make_uniform_mvp_vs },
+   { "uniform-ops-vs", MESA_SHADER_VERTEX, make_uniform_ops_vs },
+   { "uniform-fdot3-vs", MESA_SHADER_VERTEX, make_uniform_fdot3_vs },
+   { "uniform-phi-vs", MESA_SHADER_VERTEX, make_uniform_phi_vs },
+   { "uniform-loop-leg-vs", MESA_SHADER_VERTEX, make_uniform_loop_leg_vs },
+   { "uniform-coord-fs", MESA_SHADER_FRAGMENT, make_uniform_coord_fs },
+   { "uniform-coord-varying-fs", MESA_SHADER_FRAGMENT, make_uniform_coord_varying_fs },
+   { "uniform-reuse-vs", MESA_SHADER_VERTEX, make_uniform_reuse_vs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

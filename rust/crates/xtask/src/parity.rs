@@ -197,6 +197,62 @@ const FIXTURES: &[Fixture] = &[
         Some("Ra"),
         include_str!("../../../corpus/spill-tex-fs.stderr"),
     ),
+    Fixture {
+        name: "uniform-mvp-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-ops-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-fdot3-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-phi-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-loop-leg-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-coord-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-coord-varying-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-reuse-vs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
 ];
 
 /// The dev env Mesa source and build trees, relative to the repo root.
@@ -721,6 +777,14 @@ mod tests {
                 ("spill-vgpr-vs", "MESA_SHADER_VERTEX"),
                 ("spill-both-vs", "MESA_SHADER_VERTEX"),
                 ("spill-tex-fs", "MESA_SHADER_FRAGMENT"),
+                ("uniform-mvp-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-ops-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-fdot3-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-phi-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-loop-leg-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-coord-fs", "MESA_SHADER_FRAGMENT"),
+                ("uniform-coord-varying-fs", "MESA_SHADER_FRAGMENT"),
+                ("uniform-reuse-vs", "MESA_SHADER_VERTEX"),
             ]
         );
     }

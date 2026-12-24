@@ -4,12 +4,11 @@
 //! The analysis marks each SSA definition and control-flow node divergent when
 //! some SIMD invocations may compute a different value. The `lg1xx_aco_isel`
 //! consumer uses it as the sole basis for uniformity and rejects every divergent
-//! branch condition, so the analysis must over-approximate divergence. Marking
-//! too many definitions divergent is safe, the consumer only rejects, but
-//! marking a truly divergent condition uniform is not safe, it would emit a
-//! whole-wave branch the invocations do not actually agree on. Where this port
-//! is unclear it therefore rejects, and the tests pin that conservative
-//! direction.
+//! branch condition, so the analysis must never mark a divergent value uniform:
+//! that would emit a whole-wave branch the invocations do not agree on. Marking
+//! too many definitions divergent never gives a wrong branch, but it can give
+//! other words than the C++ (gap G3 in `RUST_PORT.md`). Where this port is
+//! unclear it marks the value divergent, and the tests pin that direction.
 //!
 //! The port mirrors the upstream C at the default options, the value the C++
 //! consumer reads through `divergence_analysis_options`, which the LG110 driver
@@ -26,7 +25,7 @@
 //! This module is slice 9c-i of the Rust port. The full options-driven and
 //! stage-driven intrinsic switch is not ported, intrinsics outside the
 //! always-uniform set below are conservatively marked divergent, which
-//! over-approximates and is safe. `RUST_PORT.md` owns the watch item.
+//! over-approximates. `RUST_PORT.md` owns the watch item.
 
 use crate::nir::{
     as_alu, as_deref, as_jump, as_loop, as_phi, as_tex, block_cf_tree_prev, block_num_preds,
@@ -866,15 +865,15 @@ fn visit_alu(instr: *mut nir_alu_instr, state: &DivergenceState) -> bool {
 
 /// Whether an intrinsic is divergent, the port of `visit_intrinsic` at default
 /// options. An intrinsic without a destination has nothing to mark, and an
-/// already-divergent def stays divergent. The always-uniform set is uniform, and
-/// every other intrinsic is conservatively marked divergent, which over-approximates
-/// and is safe for the rejecting consumer. The `ACCESS_SKIP_HELPERS` and
-/// `ACCESS_SMEM_AMD` post-processing is dropped because both clauses only
-/// ever affect an intrinsic carrying an access slot, and no always-uniform
-/// intrinsic declares one in this Mesa, so neither can change a uniform
-/// result. `ACCESS_SKIP_HELPERS` adds divergence and `ACCESS_SMEM_AMD`
-/// removes it, and the port marks every non-uniform intrinsic divergent and
-/// never clears a mark, covering both directions.
+/// already-divergent def stays divergent. The always-uniform set is uniform,
+/// and every other intrinsic is conservatively marked divergent, which
+/// over-approximates. The `ACCESS_SKIP_HELPERS` and `ACCESS_SMEM_AMD`
+/// post-processing is dropped because both clauses only ever affect an
+/// intrinsic carrying an access slot, and no always-uniform intrinsic declares
+/// one in this Mesa, so neither can change a uniform result.
+/// `ACCESS_SKIP_HELPERS` adds divergence and `ACCESS_SMEM_AMD` removes it, and
+/// the port marks every non-uniform intrinsic divergent and never clears a
+/// mark, covering both directions.
 fn visit_intrinsic(instr: *mut nir_intrinsic_instr, _state: &DivergenceState) -> bool {
     // SAFETY: instr is a valid intrinsic instruction the analysis owns.
     let intrinsic = unsafe { (*instr).intrinsic };
@@ -1849,7 +1848,7 @@ mod tests {
         assert!(!visit_intrinsic(std::ptr::from_mut(base_vertex), &state));
         assert!(!base_vertex.def.divergent);
         // load_input writes a def and is not in the set, so it is conservatively
-        // divergent, the over-approximation the rejecting consumer needs.
+        // divergent.
         let load_input = intrinsic_fixture(nir_intrinsic_op_nir_intrinsic_load_input);
         assert!(visit_intrinsic(std::ptr::from_mut(load_input), &state));
         assert!(load_input.def.divergent);
