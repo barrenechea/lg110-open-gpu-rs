@@ -29,8 +29,7 @@
 //! SIMULTANEOUS live set is <= 103. Only genuine simultaneous pressure > 103 is
 //! a hard error. Tier-0 spill (live-range reuse) is therefore already
 //! implemented. Tier-1 spill (memory) is unsupported. The decision half of the
-//! spill plan is carried in [`RaError::live_at_peak`]. The emission prose is a
-//! deferred watch item (there is no `no_std` stderr sink here).
+//! spill plan is carried in [`RaError::spill_plans`].
 //!
 //! The C++ env-gated diagnostics (`LG1XX_RA_FALLBACK`, `LG1XX_RA_TRACE`,
 //! `LG1XX_RA_WIDE_ALIAS_FIX`, the fingerprint and trace lines) have no `no_std`
@@ -41,6 +40,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::ir::{Instruction, Opcode, Operand, Program, RegClass, Term};
 
@@ -65,22 +65,68 @@ pub struct AllocResult {
     pub num_sgprs: u32,
     /// Peak VGPR count.
     pub num_vgprs: u32,
+    /// The SGPR and VGPR peaks of the linear scan when it overflowed and the
+    /// colouring fallback made this map.
+    pub linear_peaks: Option<(u32, u32)>,
+}
+
+/// One class whose peak stays over the ISA register bound, the arguments of the
+/// C++ `report_spill_plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpillPlan {
+    pub class: RegClass,
+    pub peak: u32,
+    /// The temps live at the pressure peak.
+    pub live: Vec<u32>,
+}
+
+impl fmt::Display for SpillPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let class = self.class.letter();
+        write!(
+            f,
+            "lg1xx aco: spill plan: {class}-class peak={} > max {MAX_REGS}, need >= {} spill slot(s); widest live set:",
+            self.peak,
+            self.peak.saturating_sub(MAX_REGS_U32)
+        )?;
+        for temp in &self.live {
+            write!(f, " {class}{temp}")?;
+        }
+        f.write_str(
+            " -- spill emission unsupported (no verified scratch/LDS path; RA cannot insert memory ops)",
+        )
+    }
 }
 
 /// Register allocation failed: the peak exceeds the ISA register bound and
-/// spill is unsupported. Carries the offending class and peak, plus the temps
-/// live at the pressure peak when a scan recorded them, so a caller can produce
-/// an actionable message (the C++ `report_spill_plan` stderr line) through a
-/// different channel than stderr.
+/// spill is unsupported. Its `Display` is the C++ stderr text without the last
+/// newline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RaError {
     /// The register file that overflowed.
     pub class: RegClass,
     /// The peak register count that exceeded `MAX_REGS`.
     pub peak: u32,
-    /// The temps live at the pressure peak, the candidate list a spill plan
-    /// would break. Empty when no scan recorded one (the identity allocator).
-    pub live_at_peak: Vec<u32>,
+    /// One plan for each class over the bound, SGPR first. Empty for the identity
+    /// allocator, where the C++ prints none.
+    pub spill_plans: Vec<SpillPlan>,
+}
+
+impl fmt::Display for RaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for plan in &self.spill_plans {
+            writeln!(f, "{plan}")?;
+        }
+        let file = match self.class {
+            RegClass::Sgpr => "SGPRs",
+            RegClass::Vgpr => "VGPRs",
+        };
+        write!(
+            f,
+            "lg1xx aco: register allocation failed: {} {file} required (max {MAX_REGS}) -- spill unsupported",
+            self.peak
+        )
+    }
 }
 
 /// Why [`verify_map`] rejected a register map. Carries the temps and physical
@@ -180,7 +226,7 @@ fn usz(v: u32) -> usize {
 /// # Errors
 ///
 /// Returns `Err` naming the first overflowing class when a peak exceeds
-/// `MAX_REGS`. The identity allocator records no live set, so `live_at_peak` is
+/// `MAX_REGS`. The identity allocator records no live set, so `spill_plans` is
 /// empty.
 #[expect(
     clippy::similar_names,
@@ -240,6 +286,7 @@ pub fn allocate_registers(prog: &Program) -> Result<AllocResult, RaError> {
         vgpr: vec![0u32; max_vgpr],
         num_sgprs: 0,
         num_vgprs: 0,
+        linear_peaks: None,
     };
     let mut num_sgprs = 0usize;
     for (i, slot) in out.sgpr.iter_mut().enumerate() {
@@ -256,31 +303,23 @@ pub fn allocate_registers(prog: &Program) -> Result<AllocResult, RaError> {
     out.num_sgprs = to_u32(num_sgprs);
     out.num_vgprs = to_u32(num_vgprs);
 
-    check_overflow(out, &[], &[])
+    check_overflow(out, Vec::new())
 }
 
-/// The shared overflow check. SGPR is checked first, matching the C++
-/// `check_spill` order. On success it returns the map unchanged. On overflow it
-/// names the first overflowing class and fills `RaError::live_at_peak` from the
-/// live set recorded for that class.
-fn check_overflow(
-    out: AllocResult,
-    sgpr_live: &[u32],
-    vgpr_live: &[u32],
-) -> Result<AllocResult, RaError> {
-    if out.num_sgprs > MAX_REGS_U32 {
-        return Err(RaError {
-            class: RegClass::Sgpr,
-            peak: out.num_sgprs,
-            live_at_peak: sgpr_live.to_vec(),
-        });
-    }
-    if out.num_vgprs > MAX_REGS_U32 {
-        return Err(RaError {
-            class: RegClass::Vgpr,
-            peak: out.num_vgprs,
-            live_at_peak: vgpr_live.to_vec(),
-        });
+/// The shared overflow check, the C++ `check_spill`. SGPR is checked first. On
+/// success it returns the map unchanged.
+fn check_overflow(out: AllocResult, spill_plans: Vec<SpillPlan>) -> Result<AllocResult, RaError> {
+    for (class, peak) in [
+        (RegClass::Sgpr, out.num_sgprs),
+        (RegClass::Vgpr, out.num_vgprs),
+    ] {
+        if peak > MAX_REGS_U32 {
+            return Err(RaError {
+                class,
+                peak,
+                spill_plans,
+            });
+        }
     }
     Ok(out)
 }
@@ -538,20 +577,11 @@ fn scan_class(
     let mut used: Vec<bool> = Vec::new();
     // Pre-colour the fixed physical registers (hardware ABI inputs) so no temp
     // is allocated onto them. Floor the peak at max(fixed)+1 so the config
-    // reports enough registers even when a fixed register is the highest. A
-    // fixed register at or above MAX_REGS is unencodable, so it is skipped in
-    // the bitmap to avoid a huge Vec<bool> resize, and the peak floor rejects
-    // it. The C++ marks every fixed register instead, so for such a register
-    // the allocation and the spill-plan live set differ from the C++. Both
-    // reject the program, so only the failure text differs.
+    // reports enough registers even when a fixed register is the highest.
     let mut peak = 0usize;
     for &f in fixed {
-        if f < MAX_REGS {
-            if f >= used.len() {
-                used.resize(f + 1, false);
-            }
-            used[f] = true;
-        }
+        grow(&mut used, f, false);
+        used[f] = true;
         peak = peak.max(f + 1);
     }
     let mut active: Vec<usize> = Vec::new();
@@ -1392,7 +1422,9 @@ pub fn verify_map(
 /// The linear-scan liveness allocator (production, NIR path): reuses dead
 /// temps' registers. Returns the map and peak counts, or [`RaError`] on register
 /// exhaustion (spill unsupported). Callers must run [`crate::ir::validate`]
-/// first: it caps temp ids so the per-temp tables stay bounded.
+/// first: it caps temp ids so the per-temp tables stay bounded. It does not cap
+/// the numbers of fixed registers, which come from the isel and size the
+/// register bitmap of the scan.
 ///
 /// The C++ fast path returns the linear result unchanged when both class peaks
 /// fit. Otherwise the CFG-liveness interference-graph colouring fallback runs
@@ -1403,8 +1435,8 @@ pub fn verify_map(
 ///
 /// # Errors
 ///
-/// Returns `Err` naming the first overflowing class and, where a scan recorded
-/// it, the widest live set, when a peak exceeds `MAX_REGS` after the fallback.
+/// Returns `Err` naming the first overflowing class, with a [`SpillPlan`] for each
+/// class over the bound, when a peak exceeds `MAX_REGS` after the fallback.
 #[expect(
     clippy::similar_names,
     reason = "SGPR and VGPR are parallel register files, the paired sgpr_/vgpr_ locals mirror the C++ two-namespace structure"
@@ -1540,6 +1572,7 @@ pub fn allocate_registers_liveness(prog: &Program) -> Result<AllocResult, RaErro
         vgpr: to_u32_vec(&vgpr_map),
         num_sgprs: to_u32(sgpr_peak),
         num_vgprs: to_u32(vgpr_peak),
+        linear_peaks: None,
     };
 
     // Fast path: the historical linear scan fits, return it unchanged.
@@ -1598,15 +1631,23 @@ pub fn allocate_registers_liveness(prog: &Program) -> Result<AllocResult, RaErro
     out.num_vgprs = to_u32(best_vgpr);
 
     if best_sgpr <= MAX_REGS && best_vgpr <= MAX_REGS {
+        out.linear_peaks = Some((to_u32(sgpr_peak), to_u32(vgpr_peak)));
         return Ok(out);
     }
 
-    // Still over the ISA bound: fail with the tightest plan known.
-    check_overflow(
-        out,
-        &to_u32_vec(&best_sgpr_live),
-        &to_u32_vec(&best_vgpr_live),
-    )
+    let spill_plans = [
+        (RegClass::Sgpr, best_sgpr, best_sgpr_live),
+        (RegClass::Vgpr, best_vgpr, best_vgpr_live),
+    ]
+    .into_iter()
+    .filter(|&(_, peak, _)| peak > MAX_REGS)
+    .map(|(class, peak, live)| SpillPlan {
+        class,
+        peak: to_u32(peak),
+        live: to_u32_vec(&live),
+    })
+    .collect();
+    check_overflow(out, spill_plans)
 }
 
 /// Convert an internal `usize` physical/temp table to the `u32` the
@@ -1732,6 +1773,7 @@ pub fn init_undef_temps(prog: &mut Program) -> u32 {
 mod tests {
     use super::*;
     use crate::ir::Instruction;
+    use alloc::string::ToString;
 
     fn temp(id: u32, class: RegClass) -> Operand {
         Operand::Temp { id, class }
@@ -2078,6 +2120,7 @@ mod tests {
         // The fallback must land exactly on the cap, not over it.
         assert_eq!(r.num_vgprs, 103, "the fallback peak is the cap");
         assert_eq!(r.num_sgprs, 0);
+        assert_eq!(r.linear_peaks, Some((0, 104)));
         // Every temp is a 32-bit result or source, so width is 1.
         let width = vec![1; r.vgpr.len()];
         assert!(
@@ -2123,7 +2166,39 @@ mod tests {
         let err = allocate_registers(&prog).expect_err("104 VGPRs overflow the bound");
         assert_eq!(err.class, RegClass::Vgpr);
         assert_eq!(err.peak, 104);
-        assert!(err.live_at_peak.is_empty(), "{:?}", err.live_at_peak);
+        assert!(err.spill_plans.is_empty(), "{:?}", err.spill_plans);
+    }
+
+    #[test]
+    fn ra_error_displays_the_cpp_text() {
+        let plan = |class, peak, live: &[u32]| SpillPlan {
+            class,
+            peak,
+            live: live.to_vec(),
+        };
+        let both = RaError {
+            class: RegClass::Sgpr,
+            peak: 111,
+            spill_plans: vec![
+                plan(RegClass::Sgpr, 111, &[4, 9]),
+                plan(RegClass::Vgpr, 105, &[7]),
+            ],
+        };
+        assert_eq!(
+            both.to_string(),
+            "lg1xx aco: spill plan: s-class peak=111 > max 103, need >= 8 spill slot(s); widest live set: s4 s9 -- spill emission unsupported (no verified scratch/LDS path; RA cannot insert memory ops)\n\
+             lg1xx aco: spill plan: v-class peak=105 > max 103, need >= 2 spill slot(s); widest live set: v7 -- spill emission unsupported (no verified scratch/LDS path; RA cannot insert memory ops)\n\
+             lg1xx aco: register allocation failed: 111 SGPRs required (max 103) -- spill unsupported"
+        );
+        let identity = RaError {
+            class: RegClass::Vgpr,
+            peak: 104,
+            spill_plans: Vec::new(),
+        };
+        assert_eq!(
+            identity.to_string(),
+            "lg1xx aco: register allocation failed: 104 VGPRs required (max 103) -- spill unsupported"
+        );
     }
 
     // The liveness allocator rejects a 104-temp simultaneous-live clique, and
@@ -2166,9 +2241,14 @@ mod tests {
             allocate_registers_liveness(&prog).expect_err("104 live VGPRs overflow the bound");
         assert_eq!(err.class, RegClass::Vgpr);
         assert_eq!(err.peak, 104);
-        // The widest live set is the spill-plan candidate list, non-empty here
-        // while the identity allocator records none.
-        assert!(!err.live_at_peak.is_empty(), "{:?}", err.live_at_peak);
+        assert_eq!(
+            err.spill_plans,
+            [SpillPlan {
+                class: RegClass::Vgpr,
+                peak: 104,
+                live: (0..104).collect(),
+            }]
+        );
     }
 
     // A fitting program's liveness-allocated map passes the independent check.

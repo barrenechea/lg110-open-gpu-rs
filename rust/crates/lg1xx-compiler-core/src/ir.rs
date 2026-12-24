@@ -16,6 +16,16 @@ pub enum RegClass {
     Vgpr,
 }
 
+impl RegClass {
+    /// The letter the C++ diagnostics put before a temp id.
+    pub(crate) const fn letter(self) -> char {
+        match self {
+            RegClass::Sgpr => 's',
+            RegClass::Vgpr => 'v',
+        }
+    }
+}
+
 /// A semantic opcode: what an instruction does. These are not the `LG1xx` encoded
 /// opcode numbers, which live in `lg1xx-isa`. The assembler maps each semantic
 /// opcode to the right encoder call.

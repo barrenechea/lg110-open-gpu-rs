@@ -1,4 +1,4 @@
-//! `cargo xtask gen-nir` generates the two checked-in files of
+//! `cargo xtask gen-nir` generates the three checked-in files of
 //! `lg1xx-nir-bindings` from the dev env Mesa trees, and checks that they match a
 //! fresh regeneration.
 //!
@@ -12,7 +12,8 @@
 //! The `index_map` table holds what the generated C accessors read from
 //! `nir_intrinsic_infos`. The body of each accessor is
 //! `instr->const_index[nir_intrinsic_infos[instr->intrinsic].index_map[FLAG] - 1]`.
-//! The bindings only declare that array and the cargo tests link no C library.
+//! The bindings only declare that array and the cargo tests link no C library. The
+//! opcode names come from `nir_op_infos` for the same reason.
 
 use std::error::Error;
 use std::fmt::Write;
@@ -39,6 +40,13 @@ const NIR_INTRINSICS_H: &str = "src/compiler/nir/nir_intrinsics.h";
 /// The generated module in the bindings crate, relative to the rust workspace.
 const GENERATED_MODULE: &str = "crates/lg1xx-nir-bindings/src/nir_intrinsics_meta.rs";
 
+const NIR_OPCODES_C: &str = "src/compiler/nir/nir_opcodes.c";
+
+const OP_NAMES_MODULE: &str = "crates/lg1xx-nir-bindings/src/nir_opcodes_meta.rs";
+
+/// `nir_num_opcodes`.
+const OP_COUNT: usize = 452;
+
 /// `nir_num_intrinsics`, the number of `nir_intrinsic_infos` entries and rows of
 /// the generated table. A source whose entry count differs fails generation so a
 /// drifted Mesa tree cannot emit a short or misaligned table.
@@ -56,7 +64,7 @@ const MAX_CONST_INDEX: u8 = 9;
 /// a flag itself. The parser skips it.
 const NUM_INDEX_FLAGS_SENTINEL: &str = "NIR_INTRINSIC_NUM_INDEX_FLAGS";
 
-/// Regenerates both files, or with `check` compares them with the checked-in ones.
+/// Regenerates the files, or with `check` compares them with the checked-in ones.
 pub(crate) fn run(paths: &Paths, check: bool) -> Result<(), Box<dyn Error>> {
     let dir = paths
         .workspace
@@ -65,8 +73,13 @@ pub(crate) fn run(paths: &Paths, check: bool) -> Result<(), Box<dyn Error>> {
     let bindings = generate_bindings(paths, &dir)?;
     nir_layout::check(paths, &bindings_header(paths), &bindings, &dir)?;
     let index_map = generate_index_map(paths)?;
+    let op_names = generate_op_names(&parse_op_names(
+        &read_build_file(paths, NIR_OPCODES_C)?,
+        OP_COUNT,
+    )?);
     publish(paths, BINDINGS_MODULE, &bindings, check)?;
     publish(paths, GENERATED_MODULE, &index_map, check)?;
+    publish(paths, OP_NAMES_MODULE, &op_names, check)?;
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -142,14 +155,58 @@ fn generate_bindings(paths: &Paths, dir: &Path) -> Result<String, Box<dyn Error>
     Ok(fs::read_to_string(output)?)
 }
 
+fn read_build_file(paths: &Paths, file: &str) -> Result<String, String> {
+    let path = paths.repo.join(MESA_BUILD).join(file);
+    fs::read_to_string(&path).map_err(|err| format!("{}: {err}. Run setup.sh", path.display()))
+}
+
 fn generate_index_map(paths: &Paths) -> Result<String, Box<dyn Error>> {
-    let read = |file: &str| {
-        let path = paths.repo.join(MESA_BUILD).join(file);
-        fs::read_to_string(&path).map_err(|err| format!("{}: {err}. Run setup.sh", path.display()))
-    };
-    let flags = parse_index_flags(&read(NIR_INTRINSICS_H)?)?;
-    let table = parse_infos(&read(NIR_INTRINSICS_C)?, &flags, INTRINSIC_COUNT)?;
+    let flags = parse_index_flags(&read_build_file(paths, NIR_INTRINSICS_H)?)?;
+    let table = parse_infos(
+        &read_build_file(paths, NIR_INTRINSICS_C)?,
+        &flags,
+        INTRINSIC_COUNT,
+    )?;
     Ok(generate(&table))
+}
+
+/// The `.name` of every `nir_op_infos` entry in array order, the order of the
+/// `nir_op` enum.
+fn parse_op_names(c_source: &str, expected_count: usize) -> Result<Vec<&str>, Box<dyn Error>> {
+    let array = "\nconst nir_op_info nir_op_infos[nir_num_opcodes] = {\n";
+    let (_, body) = c_source
+        .split_once(array)
+        .ok_or_else(|| format!("{NIR_OPCODES_C} lacks {:?}", array.trim()))?;
+    let (body, _) = body
+        .split_once("\n};")
+        .ok_or_else(|| format!("{NIR_OPCODES_C} does not close nir_op_infos"))?;
+    let names: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(".name = \"")?.strip_suffix("\","))
+        .collect();
+    if names.len() != expected_count {
+        return Err(format!(
+            "expected {expected_count} nir_op_infos names, found {}",
+            names.len()
+        )
+        .into());
+    }
+    Ok(names)
+}
+
+fn generate_op_names(names: &[&str]) -> String {
+    let mut out = format!(
+        "//! Generated NIR opcode metadata. `cargo xtask gen-nir` writes this file from\n\
+         //! the dev env Mesa build tree's `nir_opcodes.c`. Do not edit it by hand.\n\n\
+         /// `nir_op_infos[op].name` of each NIR opcode, indexed by the `nir_op` value.\n\
+         pub static NIR_OP_NAMES: [&str; {}] = [\n",
+        names.len()
+    );
+    for name in names {
+        let _ = writeln!(out, "    \"{name}\",");
+    }
+    out.push_str("];\n");
+    out
 }
 
 /// The `nir_intrinsic_index_flag` names in enum order, `NIR_INTRINSIC_BASE`
@@ -342,9 +399,50 @@ mod tests {
     use std::fmt::Write;
 
     use super::{
-        INDEX_FLAG_COUNT, bindgen_install, generate, parse_index_flags, parse_index_map_entry,
-        parse_infos,
+        INDEX_FLAG_COUNT, bindgen_install, generate, generate_op_names, parse_index_flags,
+        parse_index_map_entry, parse_infos, parse_op_names,
     };
+
+    const OPCODES_C: &str = "\
+const nir_other_info others[1] = {
+{
+   .name = \"before\",
+},
+};
+
+const nir_op_info nir_op_infos[nir_num_opcodes] = {
+{
+   .name = \"fadd\",
+   .num_inputs = 2,
+},
+{
+   .name = \"bcsel\",
+   .num_inputs = 3,
+},
+};
+
+   .name = \"after\",
+";
+
+    #[test]
+    fn op_name_parser_reads_the_infos_in_array_order() {
+        let names = parse_op_names(OPCODES_C, 2).unwrap();
+        assert_eq!(names, ["fadd", "bcsel"]);
+        assert!(generate_op_names(&names).ends_with(
+            "pub static NIR_OP_NAMES: [&str; 2] = [\n    \"fadd\",\n    \"bcsel\",\n];\n"
+        ));
+    }
+
+    #[test]
+    fn op_name_parser_rejects_a_wrong_count_and_a_missing_array() {
+        let err = parse_op_names(OPCODES_C, 3).unwrap_err().to_string();
+        assert!(
+            err.contains("expected 3 nir_op_infos names, found 2"),
+            "{err}"
+        );
+        let err = parse_op_names("no array", 2).unwrap_err().to_string();
+        assert!(err.contains("lacks"), "{err}");
+    }
 
     #[test]
     fn readme_and_workflow_install_the_checked_bindgen() {

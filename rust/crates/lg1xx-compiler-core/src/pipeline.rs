@@ -5,7 +5,7 @@
 //! The C++ `compile_program` chains four stages: `select_program` (the isel M2a
 //! validating pass-through), `schedule`, `allocate_registers` (the identity
 //! allocator), and `assemble`. Instruction selection itself lives in
-//! `lg1xx-compiler-nir` (the NIR path, a later phase), so this crate cannot call
+//! `lg1xx-compiler-nir` (the NIR path), so this crate cannot call
 //! the C++ `select_program`. The pipeline performs the same validate-and-copy
 //! itself: it validates the input and clones it to a working copy, so the
 //! caller's `Program` is never scheduled, matching the C++ where `select_program`
@@ -14,17 +14,15 @@
 //! The identity allocator is deliberate. The C++ `compile_program` is the M2a
 //! standalone scaffold and calls `allocate_registers` (temp N maps to phys N),
 //! not the production liveness allocator. The liveness path is `compile_nir`,
-//! the NIR pipeline, which is not ported here.
+//! the NIR pipeline in `lg1xx-compiler-nir`.
 //!
 //! The C++ returns `bool` and reports failures on stderr. This crate is `no_std`
-//! with no stderr sink, so `compile_program` returns a [`Result`] whose error
-//! names the failing stage, the unit 9/10/11 precedent.
+//! and prints nothing, so `compile_program` returns a [`Result`] whose error
+//! names the failing stage. The scheduler and register allocation errors carry
+//! the C++ text as their `Display`, and `compile_nir` prints it.
 //!
-//! Deferred, recorded as watch items. The C++ `compile_nir`, the `extern "C"`
-//! `lg1xx_aco_compile_nir` bridge and the `LG1XX_DUMP_IR` dump helpers
-//! (`dump_program`, `dump_operand`, `opcode_name`) need the NIR instruction
-//! selection and a stderr sink, so they are not ported here. They belong to the
-//! `lg1xx-compiler-nir` phase.
+//! Deferred, recorded as a watch item: the `LG1XX_DUMP_IR` dump helpers
+//! (`dump_program`, `dump_operand`, `opcode_name`).
 
 use alloc::vec::Vec;
 
@@ -34,8 +32,7 @@ use crate::ra::{AllocResult, RaError, allocate_registers};
 use crate::sched::{TempUseBeforeDef, schedule};
 
 /// The pipeline failed. Each variant names one of the C++ `compile_program`
-/// false returns, so a caller can tell which stage went wrong without a stderr
-/// channel.
+/// false returns, so a caller can tell which stage went wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {
     /// The input `Program` failed the structural validation, the C++
@@ -194,7 +191,7 @@ mod tests {
             Err(CompileError::Ra(RaError {
                 class: RegClass::Vgpr,
                 peak: 201,
-                live_at_peak: Vec::new(),
+                spill_plans: Vec::new(),
             }))
         );
     }

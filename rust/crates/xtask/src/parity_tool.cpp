@@ -137,6 +137,245 @@ static struct nir_shader *make_frag_coord_fs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+static nir_def *position_x(nir_builder *b)
+{
+   return nir_channel(b, load_attribute(b, 0, 1), 0);
+}
+
+static void store_position(nir_builder *b, nir_def *x)
+{
+   nir_scalar s = nir_get_scalar(x, 0);
+   store_vec4(b, vec4_of(b, s, s, s, s), VARYING_SLOT_POS);
+}
+
+static nir_def *sample(nir_builder *b, nir_texop op, nir_def *coord)
+{
+   bool has_lod_source = op == nir_texop_txb || op == nir_texop_txl;
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, has_lod_source ? 2 : 1);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (has_lod_source)
+      tex->src[1] = nir_tex_src_for_ssa(
+         op == nir_texop_txb ? nir_tex_src_bias : nir_tex_src_lod, nir_imm_float(b, 1.0f));
+   nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+static struct nir_shader *make_tex(const Fixture &fixture, nir_texop op)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *r = sample(&b, op, load_varying(&b, bary, 0, 0, 2));
+   nir_scalar s = nir_get_scalar(r, 0);
+   store_vec4(&b, vec4_of(&b, s, s, s, s), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_txb_fs(const Fixture &fixture)
+{
+   return make_tex(fixture, nir_texop_txb);
+}
+
+static struct nir_shader *make_txl_fs(const Fixture &fixture)
+{
+   return make_tex(fixture, nir_texop_txl);
+}
+
+static struct nir_shader *make_tg4_fs(const Fixture &fixture)
+{
+   return make_tex(fixture, nir_texop_tg4);
+}
+
+static struct nir_shader *make_unsupported_alu_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_position(&b, nir_bitfield_reverse(&b, position_x(&b)));
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_bcsel_alu_cond_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *inner = nir_bcsel(&b, nir_flt(&b, x, nir_imm_float(&b, 0.5f)), nir_imm_true(&b),
+                              nir_imm_false(&b));
+   store_position(&b, nir_bcsel(&b, inner, x, nir_imm_float(&b, 1.0f)));
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_bcsel_undef_cond_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *pair = nir_bcsel(&b, nir_undef(&b, 2, 1), nir_vec2(&b, x, x),
+                             nir_imm_vec2(&b, 1.0f, 2.0f));
+   store_position(&b, nir_channel(&b, pair, 0));
+   return finish_shader(b);
+}
+
+static void load_uniform(nir_builder *b, int base, nir_def *offset)
+{
+   nir_load_uniform(b, 4, 32, offset, .base = base, .range = 16,
+                    .dest_type = nir_type_float32);
+}
+
+static struct nir_shader *make_sgpr_temps_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   for (int i = 0; i < 1024; i++)
+      load_uniform(&b, 0, zero);
+   store_position(&b, nir_fadd(&b, x, nir_imm_float(&b, 0.3f)));
+   return finish_shader(b);
+}
+
+/* Takes all 4096 VGPR ids: 2 for the fadd of the constants, 5 for each fmod, 1 for
+ * each other fadd. */
+static struct nir_shader *make_vgpr_temps_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = nir_fadd(&b, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 2.0f));
+   for (int i = 0; i < 818; i++)
+      x = nir_fmod(&b, x, x);
+   for (int i = 0; i < 4; i++)
+      x = nir_fadd(&b, x, x);
+   nir_def *r = sample(&b, nir_texop_tex, nir_imm_vec2(&b, 0.5f, 0.25f));
+   store_vec4(&b, r, FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_interp_regs_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *v = NULL;
+   for (unsigned i = 0; i < 26; i++)
+      v = load_varying(&b, bary, i, 0, 4);
+   store_vec4(&b, v, FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_dynamic_uniform_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   load_uniform(&b, 3, x);
+   load_uniform(&b, 7, x);
+   store_position(&b, x);
+   return finish_shader(b);
+}
+
+/* The mask leaves out channel 0: count_constants reads value component
+ * ch - component, and with channel 0 it reads far outside the constant. */
+static struct nir_shader *make_const_component_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_io_semantics sem = {};
+   sem.location = VARYING_SLOT_POS;
+   sem.num_slots = 1;
+   nir_store_output(&b, nir_imm_vec3(&b, 0.5f, 1.0f, 2.0f), nir_imm_int(&b, 0), .base = 0,
+                    .write_mask = 0x6, .component = 1, .src_type = nir_type_float32,
+                    .io_semantics = sem);
+   return finish_shader(b);
+}
+
+static nir_def *sum_of(nir_builder *b, nir_def **v, unsigned n)
+{
+   nir_def *s = v[0];
+   for (unsigned i = 1; i < n; i++)
+      s = nir_fadd(b, s, v[i]);
+   return s;
+}
+
+static void add_literals(nir_builder *b, nir_def **values, nir_def **literals, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++)
+      values[i] = nir_fadd(b, values[i], literals[i]);
+}
+
+static struct nir_shader *branch_pressure(const Fixture &fixture, unsigned across_count)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *across[50], *outer[60], *outer_literals[60], *inner[50], *inner_literals[50];
+   for (unsigned i = 0; i < across_count; i++)
+      across[i] = nir_fadd(&b, x, x);
+   for (unsigned i = 0; i < 60; i++) {
+      outer[i] = x;
+      outer_literals[i] = nir_imm_float(&b, 100.5f + i);
+   }
+   add_literals(&b, outer, outer_literals, 60);
+   nir_push_if(&b, nir_ilt(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1)));
+   for (unsigned i = 0; i < 50; i++) {
+      inner[i] = x;
+      inner_literals[i] = nir_imm_float(&b, 200.5f + i);
+   }
+   add_literals(&b, inner, inner_literals, 50);
+   add_literals(&b, inner, inner_literals, 50);
+   nir_def *then_sum = sum_of(&b, inner, 50);
+   nir_push_else(&b, NULL);
+   add_literals(&b, outer, outer_literals, 60);
+   nir_def *else_sum = sum_of(&b, outer, 60);
+   nir_pop_if(&b, NULL);
+   nir_def *result = nir_if_phi(&b, then_sum, else_sum);
+   if (across_count)
+      result = nir_fadd(&b, result, sum_of(&b, across, across_count));
+   store_position(&b, result);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_ra_recovered_vs(const Fixture &fixture)
+{
+   return branch_pressure(fixture, 0);
+}
+
+static struct nir_shader *make_spill_vgpr_vs(const Fixture &fixture)
+{
+   return branch_pressure(fixture, 50);
+}
+
+/* emit_tex takes the VGPR id of the computed coord as the fixed base of its
+ * result, here a register above 102. */
+static struct nir_shader *make_spill_tex_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *uv = load_varying(&b, bary, 0, 0, 2);
+   nir_def *color = load_varying(&b, bary, 1, 0, 1);
+   nir_def *u = nir_channel(&b, uv, 0);
+   for (unsigned i = 0; i < 104; i++)
+      u = nir_fadd(&b, u, u);
+   nir_def *texel = sample(&b, nir_texop_tex, nir_vec2(&b, u, nir_channel(&b, uv, 1)));
+   nir_def *live[110];
+   for (nir_def *&value : live)
+      value = nir_fadd(&b, color, color);
+   nir_def *sum = nir_fadd(&b, sum_of(&b, live, 110), nir_channel(&b, texel, 3));
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(sum, 0), nir_get_scalar(texel, 0),
+                      nir_get_scalar(texel, 1), nir_get_scalar(texel, 2)),
+              FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_spill_both_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *live[104], *literals[104];
+   for (unsigned i = 0; i < 104; i++) {
+      literals[i] = nir_imm_float(&b, 100.5f + i);
+      live[i] = nir_fadd(&b, x, literals[i]);
+   }
+   add_literals(&b, live, literals, 104);
+   store_position(&b, sum_of(&b, live, 104));
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
@@ -145,6 +384,22 @@ static const Fixture FIXTURES[] = {
    { "alu-vs", MESA_SHADER_VERTEX, make_alu_vs },
    { "alu-fs", MESA_SHADER_FRAGMENT, make_alu_fs },
    { "frag-coord-fs", MESA_SHADER_FRAGMENT, make_frag_coord_fs },
+   { "txb-fs", MESA_SHADER_FRAGMENT, make_txb_fs },
+   { "txl-fs", MESA_SHADER_FRAGMENT, make_txl_fs },
+   { "tg4-fs", MESA_SHADER_FRAGMENT, make_tg4_fs },
+   { "unsupported-alu-vs", MESA_SHADER_VERTEX, make_unsupported_alu_vs },
+   { "bcsel-alu-cond-vs", MESA_SHADER_VERTEX, make_bcsel_alu_cond_vs },
+   { "bcsel-undef-cond-vs", MESA_SHADER_VERTEX, make_bcsel_undef_cond_vs },
+   { "sgpr-temps-vs", MESA_SHADER_VERTEX, make_sgpr_temps_vs },
+   { "vgpr-temps-fs", MESA_SHADER_FRAGMENT, make_vgpr_temps_fs },
+   { "interp-regs-fs", MESA_SHADER_FRAGMENT, make_interp_regs_fs },
+   { "dynamic-uniform-vs", MESA_SHADER_VERTEX, make_dynamic_uniform_vs },
+   { "dynamic-uniform-no-fix-vs", MESA_SHADER_VERTEX, make_dynamic_uniform_vs },
+   { "const-component-vs", MESA_SHADER_VERTEX, make_const_component_vs },
+   { "ra-recovered-vs", MESA_SHADER_VERTEX, make_ra_recovered_vs },
+   { "spill-vgpr-vs", MESA_SHADER_VERTEX, make_spill_vgpr_vs },
+   { "spill-both-vs", MESA_SHADER_VERTEX, make_spill_both_vs },
+   { "spill-tex-fs", MESA_SHADER_FRAGMENT, make_spill_tex_fs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

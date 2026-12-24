@@ -1,4 +1,5 @@
-//! Generated Rust bindings for the Mesa NIR C surface.
+//! Generated Rust bindings for the Mesa NIR C surface, with the intrinsic index
+//! map and the ALU op names.
 //!
 //! `cargo xtask gen-nir` generates these bindings with bindgen from Mesa's
 //! upstream `src/compiler/rust/bindings.h` umbrella header (which pulls in
@@ -40,3 +41,7 @@ pub mod generated;
 /// The generated NIR intrinsic `index_map` table, written by `cargo xtask
 /// gen-nir` from the dev env Mesa build tree, not bindgen output.
 pub mod nir_intrinsics_meta;
+
+/// The generated NIR opcode names, written by `cargo xtask gen-nir` from the dev
+/// env Mesa build tree, not bindgen output.
+pub mod nir_opcodes_meta;

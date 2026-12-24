@@ -37,6 +37,123 @@
       "knobs": [],
       "name": "frag-coord-fs",
       "sha256": "625df3c69a7e8819431ccca125068b8e550c8e93400de61d6aeb177310e75c32"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "txb-fs.nirbin",
+      "knobs": [],
+      "name": "txb-fs",
+      "sha256": "e808526e655e45380deea57dc92bc38679f4b116cd2a025f6fbab64a93fddf94"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "txl-fs.nirbin",
+      "knobs": [],
+      "name": "txl-fs",
+      "sha256": "e4f9000cc0392edf61417da0a92b116d0598d163a9b60d01d1dc5ffb1d1bd89a"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "tg4-fs.nirbin",
+      "knobs": [],
+      "name": "tg4-fs",
+      "sha256": "a974244d101d6824cc10588b0ad36ce37fe059c3445a7c524974f9be3e5305fc"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "unsupported-alu-vs.nirbin",
+      "knobs": [],
+      "name": "unsupported-alu-vs",
+      "sha256": "af3e766d4ecaa0317aede28696e92a5d9a810e176b6182363b4daefbf48d55ca"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "bcsel-alu-cond-vs.nirbin",
+      "knobs": [],
+      "name": "bcsel-alu-cond-vs",
+      "sha256": "f1ba6aacf6b239f1217b8d720b656d836dc6f73cfff6dc6e15b3cbf8d14dcb63"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "bcsel-undef-cond-vs.nirbin",
+      "knobs": [],
+      "name": "bcsel-undef-cond-vs",
+      "sha256": "375aabda42c35efc953702705fa9c234fbc6a7c95d706d3dd25b78c71dca1e04"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "sgpr-temps-vs.nirbin",
+      "knobs": [],
+      "name": "sgpr-temps-vs",
+      "sha256": "9974f5a24e19595ec9100a4f2c2343092fbec7b2bc71f882071cd80d5eb2f7d5"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "vgpr-temps-fs.nirbin",
+      "knobs": [],
+      "name": "vgpr-temps-fs",
+      "sha256": "867e2d03671b2c70b1b5f3bd697fd4c343aded2cd039ba5dd1e19ed30317c3b3"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "interp-regs-fs.nirbin",
+      "knobs": [],
+      "name": "interp-regs-fs",
+      "sha256": "258b26b5a3f97da074db960576f359a38e6de8791219a3c9101c7b17e1e77715"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "dynamic-uniform-vs.nirbin",
+      "knobs": [],
+      "name": "dynamic-uniform-vs",
+      "sha256": "3d7606eb8968da4120dd585bd0a94eebe5fdfcc515f22d9a3fa1a9d0eae0110d"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "dynamic-uniform-no-fix-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_UNIFORM_OFF_FIX",
+          "0"
+        ]
+      ],
+      "name": "dynamic-uniform-no-fix-vs",
+      "sha256": "768bece91b98544acca63141c6504b16352286a60685d46ff2675a83c3e35b91"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "const-component-vs.nirbin",
+      "knobs": [],
+      "name": "const-component-vs",
+      "sha256": "3b640f8b78fb5cce3e5f15cce5bfe33e327a6fe40a80fbc568df4168f899a157"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "ra-recovered-vs.nirbin",
+      "knobs": [],
+      "name": "ra-recovered-vs",
+      "sha256": "3577ae25bfb86d46a1d651b41f65dcca21bb4733f9264ac0c6177363986fb992"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "spill-vgpr-vs.nirbin",
+      "knobs": [],
+      "name": "spill-vgpr-vs",
+      "sha256": "6665e70d91b56c22b422221ef906d65aaa65cbf7787610d5e6e57ea937dd6b96"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "spill-both-vs.nirbin",
+      "knobs": [],
+      "name": "spill-both-vs",
+      "sha256": "f13cd51c999f5986f493c01a57b7f7934ab59f57bcb02aff3d1d32d933a2dabc"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "spill-tex-fs.nirbin",
+      "knobs": [],
+      "name": "spill-tex-fs",
+      "sha256": "c9793a27caab523d04e8992d9372ac8e080a5c8ffc8e2bdb951ef8fd8ddc7115"
     }
   ],
   "version": 1

@@ -2,19 +2,30 @@
 //! `v_mad_f32`, and reject a program that reads a temp before its definition.
 
 use alloc::collections::BTreeMap;
+use core::fmt;
 
 use crate::ir::{Block, Opcode, Operand, Program, RegClass};
 
 /// A temp the program defines exactly once, read before that definition in the
-/// same block. Carries the offending temp so a caller can report it. This is
-/// the `no_std` counterpart of the C++ `schedule` stderr diagnostic, which has
-/// no `no_std` sink.
+/// same block. Its `Display` is the C++ `schedule` stderr text without the
+/// newline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TempUseBeforeDef {
     /// The register file of the offending temp.
     pub class: RegClass,
     /// The temp id of the offending temp.
     pub id: u32,
+}
+
+impl fmt::Display for TempUseBeforeDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "lg1xx aco: schedule: temp ({}{}) used before its definition",
+            self.class.letter(),
+            self.id
+        )
+    }
 }
 
 /// The scheduler's map key, the `(register file, temp id)` pair the C++ keys its
@@ -159,6 +170,7 @@ pub fn schedule(prog: &mut Program) -> Result<(), TempUseBeforeDef> {
 mod tests {
     use super::*;
     use crate::ir::Instruction;
+    use alloc::string::ToString;
 
     fn temp(id: u32, class: RegClass) -> Operand {
         Operand::Temp { id, class }
@@ -170,6 +182,24 @@ mod tests {
             src,
             dst,
             aux: [0; 4],
+        }
+    }
+
+    #[test]
+    fn use_before_def_displays_the_cpp_text() {
+        for (class, id, text) in [
+            (
+                RegClass::Sgpr,
+                12,
+                "lg1xx aco: schedule: temp (s12) used before its definition",
+            ),
+            (
+                RegClass::Vgpr,
+                2,
+                "lg1xx aco: schedule: temp (v2) used before its definition",
+            ),
+        ] {
+            assert_eq!(TempUseBeforeDef { class, id }.to_string(), text);
         }
     }
 

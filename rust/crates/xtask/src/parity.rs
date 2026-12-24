@@ -6,7 +6,8 @@
 //! through `lg1xx_aco_compile_nir`, builds the Rust replay (`rust/parity`, which
 //! deserializes and compiles through `pipeline::compile_nir`), runs both under
 //! `QEMU` on every entry and fails unless the dwords, the register counts, the
-//! rejects and stderr agree on 100% of the corpus. `cargo xtask corpus-capture`
+//! rejects and stderr agree on 100% of the corpus. Stderr must also equal the text
+//! each fixture pins. `cargo xtask corpus-capture`
 //! regenerates the blobs and the manifest from the seed fixtures.
 //!
 //! Both halves deserialize the same checked-in blob with the zeroed-options form
@@ -43,9 +44,25 @@ struct Fixture {
     attr_src_formats: &'static [u32],
     knobs: &'static [(&'static str, &'static str)],
     reject_reason: Option<&'static str>,
+    stderr: &'static str,
 }
 
 impl Fixture {
+    /// A fixture without vertex formats or knobs that prints `stderr`.
+    const fn printing(
+        name: &'static str,
+        reject_reason: Option<&'static str>,
+        stderr: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            attr_src_formats: &[],
+            knobs: &[],
+            reject_reason,
+            stderr,
+        }
+    }
+
     fn blob(&self) -> String {
         format!("{}{BLOB_EXT}", self.name)
     }
@@ -68,31 +85,118 @@ const FIXTURES: &[Fixture] = &[
         attr_src_formats: &[],
         knobs: &[],
         reject_reason: None,
+        stderr: "",
     },
     Fixture {
         name: "p4-trivial-fs",
         attr_src_formats: &[],
         knobs: &[],
         reject_reason: None,
+        stderr: "",
     },
     Fixture {
         name: "alu-vs",
         attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
         knobs: &[],
         reject_reason: None,
+        stderr: "",
     },
     Fixture {
         name: "alu-fs",
         attr_src_formats: &[],
         knobs: &[],
         reject_reason: None,
+        stderr: "",
     },
     Fixture {
         name: "frag-coord-fs",
         attr_src_formats: &[],
         knobs: &[],
         reject_reason: Some("Select(UnsupportedIntrinsic(393))"),
+        stderr: "",
     },
+    Fixture::printing(
+        "txb-fs",
+        Some("Select(UnsupportedTexOp(1))"),
+        "[lg1xx-aco] unsupported tex op txb (LG1XX_TEXBIAS_REJECT: bias/lod sampling not implemented; set LG1XX_ACO_TEXBIAS=degrade to sample at implicit lod)\n",
+    ),
+    Fixture::printing(
+        "txl-fs",
+        Some("Select(UnsupportedTexOp(2))"),
+        "[lg1xx-aco] unsupported tex op txl (LG1XX_TEXBIAS_REJECT: bias/lod sampling not implemented; set LG1XX_ACO_TEXBIAS=degrade to sample at implicit lod)\n",
+    ),
+    Fixture::printing(
+        "tg4-fs",
+        Some("Select(UnsupportedTexOp(10))"),
+        "[lg1xx-aco] unsupported tex op 0xa (LG1XX_TEXOP_REJECT)\n",
+    ),
+    Fixture::printing(
+        "unsupported-alu-vs",
+        Some("Select(UnsupportedAluOp(86))"),
+        "[lg1xx-aco] unsupported ALU op: bitfield_reverse\n",
+    ),
+    Fixture::printing(
+        "bcsel-alu-cond-vs",
+        Some("Select(UnsupportedAluOp(66))"),
+        "[lg1xx-aco] bcsel cond unsupported: bcsel (1 comps)\n",
+    ),
+    Fixture::printing(
+        "bcsel-undef-cond-vs",
+        Some("Select(UnsupportedAluOp(66))"),
+        "[lg1xx-aco] bcsel cond unsupported: non-alu (2 comps)\n",
+    ),
+    Fixture::printing(
+        "sgpr-temps-vs",
+        Some("Select(UnsupportedAluOp(141))"),
+        "lg1xx aco: spill unsupported\n",
+    ),
+    Fixture::printing(
+        "vgpr-temps-fs",
+        Some("Select(UnsupportedTexOp(0))"),
+        "lg1xx aco: spill unsupported\nlg1xx aco: spill unsupported\n",
+    ),
+    Fixture::printing(
+        "interp-regs-fs",
+        Some("Select(UnsupportedIntrinsic(468))"),
+        "lg1xx aco: spill unsupported\n",
+    ),
+    Fixture::printing(
+        "dynamic-uniform-vs",
+        None,
+        "lg1xx aco: T-UNIFORM-OFFSET-FIX: dynamic load_uniform offset (base=3) has no immediate; falling back to base*16 (column offset dropped)\n",
+    ),
+    Fixture {
+        name: "dynamic-uniform-no-fix-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_UNIFORM_OFF_FIX", "0")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture::printing(
+        "const-component-vs",
+        Some("Sched(TempUseBeforeDef { class: Vgpr, id: 2 })"),
+        "lg1xx aco: schedule: temp (v2) used before its definition\n",
+    ),
+    Fixture::printing(
+        "ra-recovered-vs",
+        None,
+        "lg1xx aco: RA recovered by CFG liveness/coloring (linear s/v peak 117/111 -> 67/61)\n",
+    ),
+    Fixture::printing(
+        "spill-vgpr-vs",
+        Some("Ra"),
+        include_str!("../../../corpus/spill-vgpr-vs.stderr"),
+    ),
+    Fixture::printing(
+        "spill-both-vs",
+        Some("Ra"),
+        include_str!("../../../corpus/spill-both-vs.stderr"),
+    ),
+    Fixture::printing(
+        "spill-tex-fs",
+        Some("Ra"),
+        include_str!("../../../corpus/spill-tex-fs.stderr"),
+    ),
 ];
 
 /// The dev env Mesa source and build trees, relative to the repo root.
@@ -339,9 +443,15 @@ pub(crate) fn run(paths: &Paths) -> Result<(), Box<dyn Error>> {
         } else {
             mismatches += 1;
             eprintln!(
-                "  MISMATCH {name}: expected reject reason {:?}",
-                fixture.reject_reason
+                "  MISMATCH {name}: expected reject reason {:?}\n      stderr {:?}",
+                fixture.reject_reason, fixture.stderr
             );
+            let raw = paths
+                .workspace
+                .join(PARITY_TOOL_DIR)
+                .join(format!("{name}.stderr"));
+            std::fs::write(&raw, &cxx.stderr)?;
+            eprintln!("    C++ stderr written to {}", raw.display());
             for (side, output) in [("cxx ", &cxx), ("rust", &rust)] {
                 eprintln!(
                     "    {side} {}\n      stdout {:?}\n      stderr {:?}",
@@ -458,7 +568,11 @@ fn decimal(field: &str) -> Option<u32> {
 }
 
 fn replays_agree(fixture: &Fixture, cxx: &Output, rust: &Output) -> bool {
-    if !cxx.status.success() || !rust.status.success() || cxx.stderr != rust.stderr {
+    if !cxx.status.success()
+        || !rust.status.success()
+        || cxx.stderr != rust.stderr
+        || cxx.stderr != fixture.stderr.as_bytes()
+    {
         return false;
     }
     match fixture.reject_reason {
@@ -591,6 +705,22 @@ mod tests {
                 ("alu-vs", "MESA_SHADER_VERTEX"),
                 ("alu-fs", "MESA_SHADER_FRAGMENT"),
                 ("frag-coord-fs", "MESA_SHADER_FRAGMENT"),
+                ("txb-fs", "MESA_SHADER_FRAGMENT"),
+                ("txl-fs", "MESA_SHADER_FRAGMENT"),
+                ("tg4-fs", "MESA_SHADER_FRAGMENT"),
+                ("unsupported-alu-vs", "MESA_SHADER_VERTEX"),
+                ("bcsel-alu-cond-vs", "MESA_SHADER_VERTEX"),
+                ("bcsel-undef-cond-vs", "MESA_SHADER_VERTEX"),
+                ("sgpr-temps-vs", "MESA_SHADER_VERTEX"),
+                ("vgpr-temps-fs", "MESA_SHADER_FRAGMENT"),
+                ("interp-regs-fs", "MESA_SHADER_FRAGMENT"),
+                ("dynamic-uniform-vs", "MESA_SHADER_VERTEX"),
+                ("dynamic-uniform-no-fix-vs", "MESA_SHADER_VERTEX"),
+                ("const-component-vs", "MESA_SHADER_VERTEX"),
+                ("ra-recovered-vs", "MESA_SHADER_VERTEX"),
+                ("spill-vgpr-vs", "MESA_SHADER_VERTEX"),
+                ("spill-both-vs", "MESA_SHADER_VERTEX"),
+                ("spill-tex-fs", "MESA_SHADER_FRAGMENT"),
             ]
         );
     }
@@ -627,6 +757,7 @@ mod tests {
             attr_src_formats: &[],
             knobs: &[("LG1XX_VTF", "1")],
             reject_reason: None,
+            stderr: "",
         };
         let mut command = Command::new("env");
         command.arg("-0").env("LG1XX_FS_UBO_FIX", "0");
@@ -658,13 +789,8 @@ mod tests {
     const EXIT_1: i32 = 1 << 8;
     const SIGABRT: i32 = 6;
 
-    fn expecting(reject_reason: Option<&'static str>) -> Fixture {
-        Fixture {
-            name: "x",
-            attr_src_formats: &[],
-            knobs: &[],
-            reject_reason,
-        }
+    fn expecting(reject_reason: Option<&'static str>, stderr: &'static str) -> Fixture {
+        Fixture::printing("x", reject_reason, stderr)
     }
 
     fn output(wait_status: i32, stdout: impl AsRef<[u8]>, stderr: &str) -> Output {
@@ -677,30 +803,31 @@ mod tests {
 
     #[test]
     fn replays_agree_compares_status_and_stderr_of_every_fixture() {
-        for (fixture, cxx, rust) in [
-            (expecting(None), COMPILES, COMPILES),
-            (expecting(Some("Reason(1)")), CXX_REJECT, RUST_REJECT),
+        for (reject_reason, cxx, rust) in [
+            (None, COMPILES, COMPILES),
+            (Some("Reason(1)"), CXX_REJECT, RUST_REJECT),
         ] {
-            for (cxx_status, rust_status, cxx_stderr, rust_stderr, agree) in [
-                (EXIT_0, EXIT_0, "", "", true),
-                (EXIT_0, EXIT_0, "line\n", "line\n", true),
-                (EXIT_0, EXIT_0, "line\n", "", false),
-                (EXIT_0, EXIT_0, "", "line\n", false),
-                (EXIT_1, EXIT_0, "", "", false),
-                (EXIT_0, EXIT_1, "", "", false),
-                (SIGABRT, EXIT_0, "", "", false),
-                (EXIT_0, SIGABRT, "", "", false),
-                (EXIT_1, EXIT_1, "", "", false),
+            for (cxx_status, rust_status, cxx_stderr, rust_stderr, pinned, agree) in [
+                (EXIT_0, EXIT_0, "", "", "", true),
+                (EXIT_0, EXIT_0, "line\n", "line\n", "line\n", true),
+                (EXIT_0, EXIT_0, "line\n", "line\n", "other\n", false),
+                (EXIT_0, EXIT_0, "", "", "line\n", false),
+                (EXIT_0, EXIT_0, "line\n", "", "line\n", false),
+                (EXIT_0, EXIT_0, "", "line\n", "line\n", false),
+                (EXIT_1, EXIT_0, "", "", "", false),
+                (EXIT_0, EXIT_1, "", "", "", false),
+                (SIGABRT, EXIT_0, "", "", "", false),
+                (EXIT_0, SIGABRT, "", "", "", false),
+                (EXIT_1, EXIT_1, "", "", "", false),
             ] {
                 assert_eq!(
                     replays_agree(
-                        &fixture,
+                        &expecting(reject_reason, pinned),
                         &output(cxx_status, cxx, cxx_stderr),
                         &output(rust_status, rust, rust_stderr)
                     ),
                     agree,
-                    "{:?} {cxx_status} {rust_status} {cxx_stderr:?} {rust_stderr:?}",
-                    fixture.reject_reason
+                    "{reject_reason:?} {cxx_status} {rust_status} {cxx_stderr:?} {rust_stderr:?} {pinned:?}"
                 );
             }
         }
@@ -723,7 +850,7 @@ mod tests {
         ] {
             assert!(
                 !replays_agree(
-                    &expecting(reject_reason),
+                    &expecting(reject_reason, ""),
                     &output(EXIT_0, cxx, ""),
                     &output(EXIT_0, rust, "")
                 ),
@@ -751,7 +878,7 @@ mod tests {
             b"words 1 00000000\nregs 0 0\n\n",
         ] {
             let bad = output(EXIT_0, bad, "");
-            assert!(!replays_agree(&expecting(None), &bad, &bad), "{bad:?}");
+            assert!(!replays_agree(&expecting(None, ""), &bad, &bad), "{bad:?}");
         }
     }
 
@@ -772,6 +899,7 @@ mod tests {
             attr_src_formats: FORMATS,
             knobs: KNOBS,
             reject_reason: None,
+            stderr: "",
         };
         let good = json!({
             "name": "x",

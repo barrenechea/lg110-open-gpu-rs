@@ -599,6 +599,7 @@ mod tests {
             vgpr: Vec::new(),
             num_sgprs: 0,
             num_vgprs: 0,
+            linear_peaks: None,
         }
     }
 
@@ -665,6 +666,7 @@ mod tests {
             vgpr: vec![3],
             num_sgprs: 2,
             num_vgprs: 1,
+            linear_peaks: None,
         };
         assert_eq!(
             resolve_reg(

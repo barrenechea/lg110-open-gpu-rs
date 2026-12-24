@@ -40,10 +40,11 @@ use lg1xx_nir_bindings::generated::{
     nir_intrinsic_index_flag_NIR_INTRINSIC_BASE, nir_intrinsic_index_flag_NIR_INTRINSIC_COMPONENT,
     nir_intrinsic_index_flag_NIR_INTRINSIC_IO_SEMANTICS,
     nir_intrinsic_index_flag_NIR_INTRINSIC_WRITE_MASK, nir_intrinsic_instr, nir_jump_instr,
-    nir_load_const_instr, nir_loop, nir_phi_instr, nir_phi_src, nir_shader, nir_src, nir_tex_instr,
-    nir_undef_instr,
+    nir_load_const_instr, nir_loop, nir_op, nir_phi_instr, nir_phi_src, nir_shader, nir_src,
+    nir_tex_instr, nir_undef_instr,
 };
 use lg1xx_nir_bindings::nir_intrinsics_meta::NIR_INTRINSIC_INDEX_MAP;
+use lg1xx_nir_bindings::nir_opcodes_meta::NIR_OP_NAMES;
 
 /// Iterator over an `exec_list` whose containers each start with an `exec_node`.
 ///
@@ -231,6 +232,16 @@ pub(crate) fn def_instr(def: &nir_def) -> &nir_instr {
     // nir_instr within the instruction's allocation, so this dereference yields
     // the instruction reference.
     unsafe { &*base.cast::<nir_instr>() }
+}
+
+/// The name of an op, `nir_op_infos[op].name` in C.
+pub(crate) fn op_name(op: nir_op) -> &'static str {
+    // INFALLIBLE: valid NIR has no op at or above nir_num_opcodes.
+    usize::try_from(op)
+        .ok()
+        .and_then(|op| NIR_OP_NAMES.get(op))
+        .copied()
+        .unwrap_or("")
 }
 
 /// Read one `const_index` slot of an intrinsic through the generated

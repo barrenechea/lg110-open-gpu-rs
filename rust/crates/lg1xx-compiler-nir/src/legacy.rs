@@ -862,8 +862,8 @@ mod tests {
     }
 
     /// Pin the register and emit bounds to the C values and to the crate's one
-    /// owner of the per-class register bound, `isel::MAX_REGS` (`isel.rs:81`,
-    /// pinned to 103 there), so a drifted copy fails here.
+    /// owner of the per-class register bound, `isel::MAX_REGS` (pinned to
+    /// 103 there), so a drifted copy fails here.
     #[test]
     fn register_and_emit_bounds_pin_the_c_values() {
         // lg1xx_compiler.c:225-226 LG1XX_MAX_VGPRS / LG1XX_MAX_SGPRS, :229

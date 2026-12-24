@@ -22,6 +22,8 @@
 //! `s_endpgm`, and the pipeline and the C bridge remain provable end to end.
 //! The NIR traversal and cast helpers live in the crate-private `nir` module.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use lg1xx_compiler_core::ir::{
     Instruction, Opcode, Operand, Program, RegClass, SpecialReg, Term, Terminator,
 };
@@ -263,8 +265,8 @@ pub enum Select {
     /// them, the branch lands with the VS-VTF slice.
     VsVtfNotLanded,
     /// A register ran out, the C++ `materialize_constants` returns false and
-    /// `select_nir` returns false for the "spill unsupported" case the C++ prints
-    /// to stderr, this port has no spill so the reason rides the variant. Raised
+    /// `select_nir` returns false. An exhausted temp id space prints "spill
+    /// unsupported" first, an exhausted mask-pair pool prints nothing. Raised
     /// for example by `Isel::constants_pass` when [`Isel::materialize_constants`]
     /// returns false, which `alloc_vgpr` or its `emit_const_body` causes when the
     /// virtual space runs out, by `Isel::emit_alu` when the mask-pair pool for a
@@ -732,14 +734,20 @@ fn op_src0_is_register_only(op: Opcode) -> bool {
     )
 }
 
+/// Print the C++ line for an exhausted temp or fixed VGPR space.
+fn report_spill_unsupported() {
+    lg1xx_log::stderr(format_args!("lg1xx aco: spill unsupported\n"));
+}
+
 impl Isel {
     /// Hand out the next virtual VGPR temp id, or `None` when the virtual id
-    /// space is exhausted, a case where the C++ prints "spill unsupported" to
-    /// stderr and returns false. Ported from `lg1xx_aco_isel.cpp` `alloc_vgpr`
+    /// space is exhausted, which prints "spill unsupported" to stderr like the
+    /// C++. Ported from `lg1xx_aco_isel.cpp` `alloc_vgpr`
     /// (`:305`).
     #[must_use]
     pub fn alloc_vgpr(&mut self) -> Option<u32> {
         if self.next_vgpr >= MAX_VIRTUAL_REGS {
+            report_spill_unsupported();
             return None;
         }
         let id = self.next_vgpr;
@@ -748,12 +756,13 @@ impl Isel {
     }
 
     /// Hand out the next virtual SGPR temp id, or `None` when the virtual id
-    /// space is exhausted, a case where the C++ prints "spill unsupported" to
-    /// stderr and returns false. Ported from `lg1xx_aco_isel.cpp` `alloc_sgpr`
+    /// space is exhausted, which prints "spill unsupported" to stderr like the
+    /// C++. Ported from `lg1xx_aco_isel.cpp` `alloc_sgpr`
     /// (`:315`).
     #[must_use]
     pub fn alloc_sgpr(&mut self) -> Option<u32> {
         if self.next_sgpr >= MAX_VIRTUAL_REGS {
+            report_spill_unsupported();
             return None;
         }
         let id = self.next_sgpr;
@@ -1495,6 +1504,7 @@ impl Isel {
             let phys = self.next_vgpr;
             self.next_vgpr += 1;
             if phys >= MAX_REGS {
+                report_spill_unsupported();
                 return Err(Select::UnsupportedIntrinsic(intr.intrinsic));
             }
             (phys, true)
@@ -1559,13 +1569,13 @@ impl Isel {
     /// The byte offset is `base * 16`, and under the default-on `LG1XX_UNIFORM_OFF_FIX`
     /// it adds the src[0] column offset as `(base + col) * 16`, falling back to
     /// `base * 16` for a dynamic (non-const) offset, the T-UNIFORM-OFFSET-FIX fix.
-    /// The C++ warns once to stderr on the dynamic path, this crate has no stderr
-    /// sink so it just falls back. The dest is a fresh SGPR temp quad handed out by
-    /// `next_sgpr`, the register allocator keeps it off the FIXED registers. The
-    /// def registers as an SGPR `ValEntry`. Infallible, the C++ returns true
-    /// unconditionally, so this returns `()` like the other infallible emit
-    /// helpers.
+    /// The dynamic path warns on stderr once per process, like the C++. The dest is
+    /// a fresh SGPR temp quad handed out by `next_sgpr`, the register allocator
+    /// keeps it off the FIXED registers. The def registers as an SGPR `ValEntry`.
+    /// Infallible, the C++ returns true unconditionally, so this returns `()` like
+    /// the other infallible emit helpers.
     fn emit_uniform_load(&mut self, intr: &nir_intrinsic_instr) {
+        static WARNED_DYNAMIC_OFFSET: AtomicBool = AtomicBool::new(false);
         // The C++ reads base unchecked and assigns it to uint32_t, a wrapping
         // conversion (lg1xx_aco_isel.cpp:1372). The accessor carries the u32 bit
         // pattern, so a negative const_index reads as its pattern and this wraps
@@ -1581,9 +1591,11 @@ impl Isel {
             let src0 = unsafe { intr.src.as_slice(1) }.first();
             if let Some(col) = src0.and_then(nir::src_const_u32) {
                 byte_off = base.wrapping_add(col).wrapping_mul(16);
+            } else if !WARNED_DYNAMIC_OFFSET.swap(true, Ordering::Relaxed) {
+                lg1xx_log::stderr(format_args!(
+                    "lg1xx aco: T-UNIFORM-OFFSET-FIX: dynamic load_uniform offset (base={base}) has no immediate; falling back to base*16 (column offset dropped)\n"
+                ));
             }
-            // else: a dynamic offset, the C++ falls back to base * 16 (and warns
-            // once to stderr, this crate has no stderr sink).
         }
         let sidx = self.next_sgpr;
         self.next_sgpr += 4;
@@ -2013,7 +2025,13 @@ impl Isel {
             nir_op_nir_op_f2i32 => Opcode::VCvtI32F32,
             nir_op_nir_op_f2u32 => Opcode::VCvtU32F32,
             nir_op_nir_op_iadd => Opcode::VAddU32,
-            _ => return Err(Select::UnsupportedAluOp(alu.op)),
+            _ => {
+                lg1xx_log::stderr(format_args!(
+                    "[lg1xx-aco] unsupported ALU op: {}\n",
+                    nir::op_name(alu.op)
+                ));
+                return Err(Select::UnsupportedAluOp(alu.op));
+            }
         };
         // fneg lowers to v_mul_f32 with src1 = -1.0, the C++ fneg case
         // (lg1xx_aco_isel.cpp:2757). The override rides after the op match and
@@ -2056,9 +2074,8 @@ impl Isel {
     /// compare or a cached SGPR, or this rejects. NIR `bcsel(cond, a, b)` is
     /// `cond ? a : b`, so the false value `b` (src[2]) lands in the cndmask src0
     /// and the true value `a` (src[1]) in src1, the `LG1xx` cndmask
-    /// `dst = vcc ? src1 : src0`. The C++ prints a bcsel cond unsupported
-    /// diagnostic to stderr and returns false for a non-mask condition, this
-    /// crate has no stderr sink, so the reason rides the variant.
+    /// `dst = vcc ? src1 : src0`. A non-mask condition prints its construct to
+    /// stderr, like the C++.
     fn emit_bcsel(&mut self, alu: &nir_alu_instr) -> Result<(), Select> {
         // SAFETY: a bcsel carries three sources, so as_slice(3) reads three
         // nir_alu_src from the flexible array at the alu source offset, within the
@@ -2072,6 +2089,12 @@ impl Isel {
             return Err(Select::UnsupportedAluOp(alu.op));
         };
         if !self.cond_is_mask(cond_def) {
+            let construct = nir::as_alu(nir::def_instr(cond_def))
+                .map_or("non-alu", |cond| nir::op_name(cond.op));
+            lg1xx_log::stderr(format_args!(
+                "[lg1xx-aco] bcsel cond unsupported: {construct} ({} comps)\n",
+                cond_def.num_components
+            ));
             return Err(Select::UnsupportedAluOp(alu.op));
         }
         let a = self
@@ -2738,11 +2761,8 @@ impl Isel {
         if !self.is_fs {
             return self.emit_buffer_load(intr);
         }
-        // The C++ REJECT diagnostic and the LEGACY one-shot trace label are
-        // fprintf to stderr, and this crate has no stderr sink, so the reject
-        // reason rides the Select variant and the legacy label is dropped. The
-        // LEGACY fetch still runs, the pre-scan computes the attribute table for
-        // every stage, so an FS LEGACY fetch has a populated table.
+        // The pre-scan computes the attribute table for every stage, so an FS
+        // LEGACY fetch has a populated table.
         match fs_flat_mode() {
             FlatMode::Reject => Err(Select::UnsupportedIntrinsic(
                 nir_intrinsic_op_nir_intrinsic_load_input,
@@ -2922,6 +2942,7 @@ impl Isel {
         let base = self.next_vgpr;
         self.next_vgpr += 2;
         if base + 1 >= MAX_REGS {
+            report_spill_unsupported();
             return None;
         }
         let bits = [bu, bv];
@@ -3136,8 +3157,7 @@ impl Isel {
     /// [`Select::VsVtfNotLanded`] under `vs_vtf_on`, the VTF branch not landed.
     /// [`Select::UnsupportedTexOp`] for a bias/lod or other unsupported texop, and
     /// for a coord neither [`Isel::resolve_tex_coord`] nor the constant fallback
-    /// resolves, the C++ false returns, the stderr trace tags dropped because this
-    /// crate has no stderr sink.
+    /// resolves, the C++ false returns.
     fn emit_tex(&mut self, tex: &nir_tex_instr) -> Result<(), Select> {
         // R3-B: txb (bias) and txl (explicit lod) have no isel path, the default
         // rejects them. The degrade policy (sample at the implicit lod, dropping
@@ -3147,9 +3167,21 @@ impl Isel {
         // policy lands in, both branches reject until then.
         let bias_like = tex.op == nir_texop_nir_texop_txb || tex.op == nir_texop_nir_texop_txl;
         if !bias_like && tex.op != nir_texop_nir_texop_tex && tex.op != nir_texop_nir_texop_txf {
+            lg1xx_log::stderr(format_args!(
+                "[lg1xx-aco] unsupported tex op 0x{:x} (LG1XX_TEXOP_REJECT)\n",
+                tex.op
+            ));
             return Err(Select::UnsupportedTexOp(tex.op));
         }
         if bias_like {
+            let name = if tex.op == nir_texop_nir_texop_txb {
+                "txb"
+            } else {
+                "txl"
+            };
+            lg1xx_log::stderr(format_args!(
+                "[lg1xx-aco] unsupported tex op {name} (LG1XX_TEXBIAS_REJECT: bias/lod sampling not implemented; set LG1XX_ACO_TEXBIAS=degrade to sample at implicit lod)\n"
+            ));
             return Err(Select::UnsupportedTexOp(tex.op));
         }
         // VS-VTF: the C++ takes the VTF MIMG path under vs_vtf_on
@@ -5440,12 +5472,9 @@ fn fs_flat_mode_from_value(raw: Option<&[u8]>) -> FlatMode {
 /// The FS flat-varying dispatch mode for this compile, the C++
 /// `lg1xx_fs_flat_mode` (`:856`). The default is `Interp`. `Interp` routes the
 /// flat varying through `v_interp_p1`/`p2`, `Legacy` through the VS vertex
-/// fetch, the old behavior, and `Reject` fails the compile. The C++ legacy
-/// one-shot trace label and the reject stderr diagnostic are dropped because
-/// this crate has no stderr sink, the legacy fetch still runs, and the reject
-/// reason rides the [`Select`] variant. The `var_os` read hands the parse the
-/// raw bytes the C++ `getenv` sees, and the value semantics live in
-/// [`fs_flat_mode_from_value`].
+/// fetch, the old behavior, and `Reject` fails the compile. The `var_os` read
+/// hands the parse the raw bytes the C++ `getenv` sees, and the value semantics
+/// live in [`fs_flat_mode_from_value`].
 fn fs_flat_mode() -> FlatMode {
     let raw = std::env::var_os("LG1XX_FS_FLAT_INTERP");
     fs_flat_mode_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))

@@ -28,6 +28,8 @@
 //! `config` encodes the `.LoongGPU.config` state words from the RA peaks. Its
 //! module docs record the `lg1xx_nir_prepare` boundary.
 
+#![deny(clippy::print_stderr)]
+
 pub mod config;
 pub(crate) mod divergence;
 pub mod isel;

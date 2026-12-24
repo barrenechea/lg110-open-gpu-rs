@@ -29,7 +29,8 @@
 //! ```
 //!
 //! or, when the compiler rejects the shader, one line with the debug form of the
-//! `NirCompileError`:
+//! `NirCompileError`, or `Ra` alone for a register allocation failure, whose lists
+//! are on stderr already:
 //!
 //! ```text
 //! rejected <reason>
@@ -39,7 +40,7 @@
 
 use std::ffi::c_void;
 
-use lg1xx_compiler_nir::pipeline;
+use lg1xx_compiler_nir::pipeline::{self, NirCompileError};
 use lg1xx_nir_bindings::generated::{nir_shader, nir_shader_compiler_options};
 use lg1xx_parity::parse_formats;
 
@@ -113,6 +114,7 @@ fn run() -> Result<(), String> {
             println!();
             println!("regs {} {}", alloc.num_sgprs, alloc.num_vgprs);
         }
+        Err(NirCompileError::Ra(_)) => println!("rejected Ra"),
         Err(err) => println!("rejected {err:?}"),
     }
     Ok(())
