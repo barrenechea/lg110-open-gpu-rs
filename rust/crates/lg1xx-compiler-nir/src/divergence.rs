@@ -7,8 +7,8 @@
 //! branch condition, so the analysis must never mark a divergent value uniform:
 //! that would emit a whole-wave branch the invocations do not agree on. Marking
 //! too many definitions divergent never gives a wrong branch, but it can give
-//! other words than the C++ (gap G3 in `RUST_PORT.md`). Where this port is
-//! unclear it marks the value divergent, and the tests pin that direction.
+//! other words than the C++. Where this port is unclear it marks the value
+//! divergent, and the tests pin that direction.
 //!
 //! The port mirrors the upstream C at the default options, the value the C++
 //! consumer reads through `divergence_analysis_options`, which the LG110 driver
@@ -23,17 +23,19 @@
 //! check.
 //!
 //! This module is slice 9c-i of the Rust port. The full options-driven and
-//! stage-driven intrinsic switch is not ported, intrinsics outside the
-//! always-uniform set below are conservatively marked divergent, which
-//! over-approximates. `RUST_PORT.md` owns the watch item.
+//! stage-driven intrinsic switch is not ported. `load_uniform` follows its
+//! offset, and every other intrinsic outside the always-uniform set below is
+//! conservatively marked divergent, which over-approximates. `RUST_PORT.md` owns
+//! the watch item.
 
 use crate::nir::{
     as_alu, as_deref, as_jump, as_loop, as_phi, as_tex, block_cf_tree_prev, block_num_preds,
-    cf_node_cf_tree_next, def_block, def_instr, iter_phi_srcs, loop_first_block,
+    cf_node_cf_tree_next, def_block, def_instr, intrinsic_index, iter_phi_srcs, loop_first_block,
     loop_has_continue_construct, src_get_block,
 };
 use lg1xx_nir_bindings::generated::{
-    exec_list, exec_node, nir_alu_instr, nir_block, nir_cf_node,
+    exec_list, exec_node, gl_access_qualifier_ACCESS_SKIP_HELPERS,
+    gl_access_qualifier_ACCESS_SMEM_AMD, nir_alu_instr, nir_block, nir_cf_node,
     nir_cf_node_type_nir_cf_node_block, nir_cf_node_type_nir_cf_node_if,
     nir_cf_node_type_nir_cf_node_loop, nir_def, nir_deref_instr,
     nir_deref_type_nir_deref_type_array, nir_deref_type_nir_deref_type_array_wildcard,
@@ -42,8 +44,9 @@ use lg1xx_nir_bindings::generated::{
     nir_if, nir_instr, nir_instr_type_nir_instr_type_alu, nir_instr_type_nir_instr_type_deref,
     nir_instr_type_nir_instr_type_intrinsic, nir_instr_type_nir_instr_type_jump,
     nir_instr_type_nir_instr_type_load_const, nir_instr_type_nir_instr_type_phi,
-    nir_instr_type_nir_instr_type_tex, nir_instr_type_nir_instr_type_undef, nir_intrinsic_instr,
-    nir_intrinsic_op, nir_jump_instr, nir_jump_type_nir_jump_break,
+    nir_instr_type_nir_instr_type_tex, nir_instr_type_nir_instr_type_undef,
+    nir_intrinsic_index_flag_NIR_INTRINSIC_ACCESS, nir_intrinsic_instr, nir_intrinsic_op,
+    nir_intrinsic_op_nir_intrinsic_load_uniform, nir_jump_instr, nir_jump_type_nir_jump_break,
     nir_jump_type_nir_jump_continue, nir_load_const_instr, nir_loop, nir_phi_instr, nir_src,
     nir_tex_instr, nir_tex_src_type_nir_tex_src_sampler_2_deref,
     nir_tex_src_type_nir_tex_src_sampler_deref, nir_tex_src_type_nir_tex_src_sampler_handle,
@@ -807,7 +810,9 @@ fn visit_jump(jump: &nir_jump_instr, state: &mut DivergenceState) -> bool {
 /// invariant when all its sources are. `nir_intrinsic_can_reorder` is an
 /// un-linkable extern, so intrinsics are conservatively treated as not
 /// invariant, and `call` and `cmat_call` are not invariant. The catch-all arm
-/// returns false for all of them.
+/// returns false for all of them. For a `load_uniform` upstream can answer
+/// invariant, which matters only after a loop with a divergent break, and
+/// `select_loop` rejects every such loop.
 #[must_use]
 #[expect(
     non_upper_case_globals,
@@ -863,18 +868,36 @@ fn visit_alu(instr: *mut nir_alu_instr, state: &DivergenceState) -> bool {
     false
 }
 
+/// Whether a `load_uniform` is divergent, the port of its case in
+/// `visit_intrinsic` and of the access clauses after the switch.
+fn load_uniform_is_divergent(instr: *mut nir_intrinsic_instr, state: &DivergenceState) -> bool {
+    // SAFETY: instr is a valid load_uniform the analysis owns for the pass, so
+    // reading its src field head is within the instruction.
+    let src_ptr = unsafe { (*instr).src.as_ptr() };
+    // SAFETY: a load_uniform has one source, the offset, so the array holds one
+    // element.
+    let offset = unsafe { &*src_ptr };
+    // SAFETY: instr is a valid load_uniform the analysis owns for the pass.
+    let access = intrinsic_index(
+        unsafe { &*instr },
+        nir_intrinsic_index_flag_NIR_INTRINSIC_ACCESS,
+    )
+    .unwrap_or(0);
+    if access & gl_access_qualifier_ACCESS_SMEM_AMD != 0 {
+        return false;
+    }
+    access & gl_access_qualifier_ACCESS_SKIP_HELPERS != 0 || src_divergent(offset, state)
+}
+
 /// Whether an intrinsic is divergent, the port of `visit_intrinsic` at default
 /// options. An intrinsic without a destination has nothing to mark, and an
-/// already-divergent def stays divergent. The always-uniform set is uniform,
-/// and every other intrinsic is conservatively marked divergent, which
-/// over-approximates. The `ACCESS_SKIP_HELPERS` and `ACCESS_SMEM_AMD`
-/// post-processing is dropped because both clauses only ever affect an
-/// intrinsic carrying an access slot, and no always-uniform intrinsic declares
-/// one in this Mesa, so neither can change a uniform result.
-/// `ACCESS_SKIP_HELPERS` adds divergence and `ACCESS_SMEM_AMD` removes it, and
-/// the port marks every non-uniform intrinsic divergent and never clears a
-/// mark, covering both directions.
-fn visit_intrinsic(instr: *mut nir_intrinsic_instr, _state: &DivergenceState) -> bool {
+/// already-divergent def stays divergent. The always-uniform set is uniform, a
+/// `load_uniform` follows its offset, and every other intrinsic is
+/// conservatively marked divergent, which over-approximates. The
+/// `ACCESS_SKIP_HELPERS` and `ACCESS_SMEM_AMD` clauses are ported for
+/// `load_uniform` only: no always-uniform intrinsic declares an access slot in
+/// this Mesa, and the rest are marked divergent whatever their access.
+fn visit_intrinsic(instr: *mut nir_intrinsic_instr, state: &DivergenceState) -> bool {
     // SAFETY: instr is a valid intrinsic instruction the analysis owns.
     let intrinsic = unsafe { (*instr).intrinsic };
     let Ok(idx) = usize::try_from(intrinsic) else {
@@ -890,7 +913,11 @@ fn visit_intrinsic(instr: *mut nir_intrinsic_instr, _state: &DivergenceState) ->
     if unsafe { (*instr).def.divergent } {
         return false;
     }
-    let is_divergent = !INTRINSIC_ALWAYS_UNIFORM.contains(&intrinsic);
+    let is_divergent = if intrinsic == nir_intrinsic_op_nir_intrinsic_load_uniform {
+        load_uniform_is_divergent(instr, state)
+    } else {
+        !INTRINSIC_ALWAYS_UNIFORM.contains(&intrinsic)
+    };
     // SAFETY: instr is the intrinsic being visited, this is the analysis's
     // in-place divergence write.
     unsafe { (*instr).def.divergent = is_divergent };
@@ -1547,9 +1574,10 @@ mod tests {
     use crate::nir::body_is_empty;
     use crate::testutil::{
         alu_fixture, alu_vec_fixture, block, instr_parent, intrinsic_fixture, leak_with,
-        leak_with_tail, load_const_fixture, wire_doubly, wire_empty,
+        leak_with_tail, load_const_fixture, load_uniform_fixture, wire_doubly, wire_empty,
     };
     use lg1xx_nir_bindings::generated::{
+        gl_access_qualifier_ACCESS_SKIP_HELPERS, gl_access_qualifier_ACCESS_SMEM_AMD,
         nir_cf_node_type_nir_cf_node_function, nir_cf_node_type_nir_cf_node_if,
         nir_cf_node_type_nir_cf_node_loop, nir_def, nir_deref_instr,
         nir_deref_type_nir_deref_type_cast, nir_deref_type_nir_deref_type_var, nir_function_impl,
@@ -1619,8 +1647,7 @@ mod tests {
         // two invariants that justify the conservative intrinsic handling:
         // every always-uniform intrinsic writes a destination, which lets
         // visit_intrinsic treat the set as uniform, and none declares an access
-        // slot, which keeps the dropped ACCESS post-processing from flipping a
-        // member to divergent.
+        // slot, which visit_intrinsic relies on for the ACCESS clauses.
         assert_eq!(ALU_NUM_INPUTS.len(), 452);
         assert_eq!(NIR_INTRINSIC_HAS_DEST.len(), 965);
         assert_eq!(INTRINSIC_ALWAYS_UNIFORM.len(), 172);
@@ -1652,11 +1679,8 @@ mod tests {
                 NIR_INTRINSIC_HAS_DEST[idx], 1,
                 "every always-uniform intrinsic writes a destination"
             );
-            // The ACCESS_SKIP_HELPERS and ACCESS_SMEM_AMD post-processing the
-            // port drops only ever affects an intrinsic carrying an access
-            // slot, so the drop stays safe only while no always-uniform
-            // intrinsic declares one. The index map row holds the 1-based slot,
-            // 0 when the intrinsic does not map the flag.
+            // The index map row holds the 1-based slot, 0 when the intrinsic
+            // does not map the flag.
             let row = NIR_INTRINSIC_INDEX_MAP
                 .get(idx)
                 .expect("the index map has a row");
@@ -1852,6 +1876,36 @@ mod tests {
         let load_input = intrinsic_fixture(nir_intrinsic_op_nir_intrinsic_load_input);
         assert!(visit_intrinsic(std::ptr::from_mut(load_input), &state));
         assert!(load_input.def.divergent);
+    }
+
+    #[test]
+    fn visit_intrinsic_marks_a_load_uniform_by_its_offset_and_access() {
+        let state = DivergenceState::new();
+        let skip = gl_access_qualifier_ACCESS_SKIP_HELPERS;
+        let smem = gl_access_qualifier_ACCESS_SMEM_AMD;
+        let constant = std::ptr::from_mut(&mut load_const_fixture(&[0]).def);
+        let base_vertex = intrinsic_fixture(nir_intrinsic_op_nir_intrinsic_load_base_vertex);
+        let uniform = std::ptr::from_mut(&mut base_vertex.def);
+        let load_input = intrinsic_fixture(nir_intrinsic_op_nir_intrinsic_load_input);
+        load_input.def.divergent = true;
+        let divergent = std::ptr::from_mut(&mut load_input.def);
+        for (name, offset, access, expected) in [
+            ("constant offset", constant, 0, false),
+            ("uniform offset", uniform, 0, false),
+            ("divergent offset", divergent, 0, true),
+            ("constant offset, SKIP_HELPERS", constant, skip, true),
+            ("divergent offset, SMEM_AMD", divergent, smem, false),
+            ("constant offset, both bits", constant, skip | smem, false),
+        ] {
+            let load = load_uniform_fixture(0, offset);
+            load.const_index[0] = i32::try_from(access).expect("the access bits fit an i32");
+            assert_eq!(
+                visit_intrinsic(std::ptr::from_mut(load), &state),
+                expected,
+                "{name}"
+            );
+            assert_eq!(load.def.divergent, expected, "{name}");
+        }
     }
 
     #[test]

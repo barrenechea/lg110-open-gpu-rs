@@ -253,6 +253,53 @@ const FIXTURES: &[Fixture] = &[
         reject_reason: None,
         stderr: "",
     },
+    Fixture {
+        name: "uniform-if-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-loop-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-loop-nested-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-phi-iadd-vs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: Some("Select(ControlFlow)"),
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-loop-iadd-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[],
+        reject_reason: Some("Select(ControlFlow)"),
+        stderr: "",
+    },
+    Fixture {
+        name: "uniform-tex-phi-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture::printing(
+        "uniform-dynamic-if-vs",
+        Some("Select(ControlFlow)"),
+        "lg1xx aco: T-UNIFORM-OFFSET-FIX: dynamic load_uniform offset (base=3) has no immediate; falling back to base*16 (column offset dropped)\n",
+    ),
 ];
 
 /// The dev env Mesa source and build trees, relative to the repo root.
@@ -785,6 +832,13 @@ mod tests {
                 ("uniform-coord-fs", "MESA_SHADER_FRAGMENT"),
                 ("uniform-coord-varying-fs", "MESA_SHADER_FRAGMENT"),
                 ("uniform-reuse-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-if-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-loop-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-loop-nested-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-phi-iadd-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-loop-iadd-vs", "MESA_SHADER_VERTEX"),
+                ("uniform-tex-phi-fs", "MESA_SHADER_FRAGMENT"),
+                ("uniform-dynamic-if-vs", "MESA_SHADER_VERTEX"),
             ]
         );
     }

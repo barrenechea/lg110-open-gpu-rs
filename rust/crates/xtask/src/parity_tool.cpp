@@ -383,7 +383,7 @@ static struct nir_shader *make_spill_both_vs(const Fixture &fixture)
 
 /* nir_channel and nir_swizzle copy a component to a VGPR first, so the uniform
  * shaders read later components through vector ALU, nir_vec_scalars or the
- * swizzle of an ALU source. */
+ * swizzle of an ALU source, or run nir_opt_copy_prop, which folds the copy. */
 static struct nir_shader *make_uniform_mvp_vs(const Fixture &fixture)
 {
    nir_builder b = start_shader(fixture);
@@ -526,6 +526,137 @@ static struct nir_shader *make_uniform_reuse_vs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+static struct nir_shader *make_uniform_if_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *limit = load_uniform(&b, 4, 0);
+   nir_def *u = load_uniform(&b, 1, 1);
+   nir_def *v = load_uniform(&b, 1, 2);
+   nir_def *three = nir_imm_int(&b, 3);
+   nir_def *early = nir_imm_float(&b, 0.3f);
+   nir_def *late = nir_imm_float(&b, 0.7f);
+   nir_push_if(&b, nir_ilt(&b, nir_channel(&b, limit, 1), three));
+   nir_def *square = nir_fmul(&b, u, u);
+   nir_pop_if(&b, NULL);
+   nir_def *scalar = nir_if_phi(&b, u, v);
+   nir_def *vector = nir_if_phi(&b, u, x);
+   nir_def *product = nir_if_phi(&b, square, early);
+   nir_push_if(&b, nir_ilt(&b, u, three));
+   nir_pop_if(&b, NULL);
+   nir_def *chained = nir_if_phi(&b, scalar, late);
+   nir_def *r = nir_fadd(&b, x, scalar);
+   nir_def *g = nir_fadd(&b, x, vector);
+   nir_def *blue = nir_fadd(&b, x, product);
+   nir_def *a = nir_fadd(&b, x, chained);
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(r, 0), nir_get_scalar(g, 0), nir_get_scalar(blue, 0),
+                      nir_get_scalar(a, 0)),
+              VARYING_SLOT_POS);
+   nir_opt_copy_prop(b.shader);
+   return finish_shader(b);
+}
+
+/* The two iadds of the nested step stay separate: select_loop marks the one
+ * that feeds sum as uniform (lg1xx_aco_isel.cpp:3432), and a shared one would
+ * mark the step of count too. */
+static struct nir_shader *uniform_loop(const Fixture &fixture, bool nested_step)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *step = load_uniform(&b, 1, 0);
+   nir_def *start = load_uniform(&b, 1, 1);
+   nir_def *limit = nir_channel(&b, load_uniform(&b, 4, 2), 1);
+   nir_variable *count = nir_local_variable_create(b.impl, glsl_int_type(), "count");
+   nir_variable *sum = nir_local_variable_create(b.impl, glsl_int_type(), "sum");
+   nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+   nir_store_var(&b, sum, start, 0x1);
+   nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, count);
+   nir_push_if(&b, nir_ige(&b, i, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_def *total = nested_step ? nir_iadd(&b, step, nir_imm_int(&b, 1))
+                                : nir_iadd(&b, nir_load_var(&b, sum), step);
+   nir_store_var(&b, sum, total, 0x1);
+   nir_def *advance = nested_step ? nir_iadd(&b, step, nir_imm_int(&b, 1)) : step;
+   nir_store_var(&b, count, nir_iadd(&b, i, advance), 0x1);
+   nir_pop_loop(&b, NULL);
+   store_position(&b, nir_fadd(&b, x, nir_load_var(&b, sum)));
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_uniform_loop_vs(const Fixture &fixture)
+{
+   return uniform_loop(fixture, false);
+}
+
+static struct nir_shader *make_uniform_loop_nested_vs(const Fixture &fixture)
+{
+   return uniform_loop(fixture, true);
+}
+
+static struct nir_shader *make_uniform_loop_iadd_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *step = load_uniform(&b, 1, 0);
+   nir_variable *count = nir_local_variable_create(b.impl, glsl_int_type(), "count");
+   nir_variable *sum = nir_local_variable_create(b.impl, glsl_int_type(), "sum");
+   nir_store_var(&b, count, nir_imm_int(&b, 0), 0x1);
+   nir_store_var(&b, sum, nir_iadd(&b, step, nir_imm_int(&b, 1)), 0x1);
+   nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, count);
+   nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, 3)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_store_var(&b, sum, nir_iadd(&b, nir_load_var(&b, sum), nir_imm_int(&b, 1)), 0x1);
+   nir_store_var(&b, count, nir_iadd(&b, i, nir_imm_int(&b, 1)), 0x1);
+   nir_pop_loop(&b, NULL);
+   store_position(&b, nir_fadd(&b, x, nir_load_var(&b, sum)));
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_uniform_phi_iadd_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *u = load_uniform(&b, 1, 0);
+   nir_def *one = nir_imm_int(&b, 1);
+   nir_push_if(&b, nir_ilt(&b, nir_imm_int(&b, 0), one));
+   nir_def *next = nir_iadd(&b, u, one);
+   nir_pop_if(&b, NULL);
+   store_position(&b, nir_if_phi(&b, next, u));
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_uniform_dynamic_if_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *u = load_uniform_at(&b, 1, 3, x);
+   nir_push_if(&b, nir_ilt(&b, u, nir_imm_int(&b, 3)));
+   nir_pop_if(&b, NULL);
+   store_position(&b, x);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_uniform_tex_phi_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *color = sample(&b, nir_texop_tex, load_uniform(&b, 2, 0));
+   nir_def *u = load_uniform(&b, 1, 1);
+   nir_def *fallback = nir_imm_vec4(&b, 0.3f, 0.3f, 0.3f, 0.3f);
+   nir_push_if(&b, nir_ilt(&b, u, nir_imm_int(&b, 3)));
+   nir_pop_if(&b, NULL);
+   nir_scalar s = nir_get_scalar(nir_if_phi(&b, color, fallback), 0);
+   store_vec4(&b, vec4_of(&b, s, s, s, s), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
@@ -558,6 +689,13 @@ static const Fixture FIXTURES[] = {
    { "uniform-coord-fs", MESA_SHADER_FRAGMENT, make_uniform_coord_fs },
    { "uniform-coord-varying-fs", MESA_SHADER_FRAGMENT, make_uniform_coord_varying_fs },
    { "uniform-reuse-vs", MESA_SHADER_VERTEX, make_uniform_reuse_vs },
+   { "uniform-if-vs", MESA_SHADER_VERTEX, make_uniform_if_vs },
+   { "uniform-loop-vs", MESA_SHADER_VERTEX, make_uniform_loop_vs },
+   { "uniform-loop-nested-vs", MESA_SHADER_VERTEX, make_uniform_loop_nested_vs },
+   { "uniform-phi-iadd-vs", MESA_SHADER_VERTEX, make_uniform_phi_iadd_vs },
+   { "uniform-loop-iadd-vs", MESA_SHADER_VERTEX, make_uniform_loop_iadd_vs },
+   { "uniform-tex-phi-fs", MESA_SHADER_FRAGMENT, make_uniform_tex_phi_fs },
+   { "uniform-dynamic-if-vs", MESA_SHADER_VERTEX, make_uniform_dynamic_if_vs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)
@@ -589,6 +727,7 @@ static int run_capture(const char *outdir)
          return 1;
       }
       struct nir_shader *nir = fx.make(fx);
+      nir_validate_shader(nir, fx.name);
       if (write_blob(nir, path) != 0) {
          fprintf(stderr, "capture: cannot write %s\n", path);
          return 1;

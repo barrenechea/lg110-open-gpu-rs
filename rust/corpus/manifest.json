@@ -220,6 +220,63 @@
       "knobs": [],
       "name": "uniform-reuse-vs",
       "sha256": "cf4d9972de319e4d037f9f7f6d26f4d15a59fefaa1969536877ea1d722c48e45"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-if-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-if-vs",
+      "sha256": "e84d040fe4a64d12151d26ee4f5b2166aabf1897d6c393e771797f81418967da"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-loop-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-loop-vs",
+      "sha256": "e5225409ced60ce7db4b6b6866d25ef096041d03e7a66aebd7422838de2d0ecc"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-loop-nested-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-loop-nested-vs",
+      "sha256": "eb48adff0efb314bee586b2014e233009566a6befe8142de628b86e633c72956"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-phi-iadd-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-phi-iadd-vs",
+      "sha256": "1cf3014e5cb2506978a41f9b0c98f68375e77ee81abb61dc32823245ac1af1eb"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "uniform-loop-iadd-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-loop-iadd-vs",
+      "sha256": "7fef69f37fa94b5373753333946cc8a1c1c4a2a26207e66663ee09305eb0232f"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-tex-phi-fs.nirbin",
+      "knobs": [],
+      "name": "uniform-tex-phi-fs",
+      "sha256": "19829a416f996735c79673caac7e34423cfed1b88fa7d0c614e280b060e5fc1b"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "uniform-dynamic-if-vs.nirbin",
+      "knobs": [],
+      "name": "uniform-dynamic-if-vs",
+      "sha256": "7fecc1b8c4767ae6c5c50015ce79713c1c1d20c31cae7a8a01089ed320c4ff68"
     }
   ],
   "version": 1
