@@ -181,11 +181,11 @@ pub enum Opcode {
     /// VINTRP p2 interpolation, same slot convention as `InterpP1`.
     InterpP2,
     /// MIMG texture sample. The assembler encodes vaddr from `dst`, vdata
-    /// (result base) from `aux[3]`, srsrc from `aux[0]` (image SRD content
-    /// `s[8:15]`), ssamp from `aux[1]` (sampler SRD content `s[0:3]`), and
-    /// dmask from `aux[2]` (0xF). `src[0]` is not read by the assembler. The
-    /// result base is `aux[3]`, chosen by the instruction selector, not
-    /// hardware-fixed. MIMG reads SRD content, not an SRD VA pointer.
+    /// (result base) from `aux[3]`, srsrc from `aux[0]` (image SRD content),
+    /// ssamp from `aux[1]` (sampler SRD content), and dmask from `aux[2]`
+    /// (0xF). `src[0]` is not read by the assembler. The result base is
+    /// `aux[3]`, chosen by the instruction selector, not hardware-fixed. MIMG
+    /// reads SRD content, not an SRD VA pointer.
     ImageSample,
     /// SOPC scalar compare. `aux[0]` is the base condition 0..5 (eq, lg, gt,
     /// ge, lt, le), `aux[1]` is 1 for unsigned (encoding adds 6).

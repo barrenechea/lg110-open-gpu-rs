@@ -534,6 +534,162 @@
       ],
       "name": "mask-pool-discard-fs",
       "sha256": "45423ccaaed49b1a32c3d24ec27324c3a321f2597161dac2c7493d14cfc9e740"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "vtf-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_VTF",
+          "1"
+        ]
+      ],
+      "name": "vtf-vs",
+      "sha256": "2fec165dc7bbd2727d6c3a8acecce9194717a0e1e34a3636267b3cf0a19b252a"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "vtf-pair-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_VTF",
+          "1"
+        ],
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "vtf-pair-vs",
+      "sha256": "a645854430e3220b73290bd51d0df72ef4d51dc36b09964cc84bf82436a0ce7f"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "vtf-off-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_VTF",
+          "0"
+        ],
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ]
+      ],
+      "name": "vtf-off-vs",
+      "sha256": "2afb28caf424bbcf7865ea1c6c233eb37ff8874b1fd26f3f6cb077f27fe82c6d"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "vtf-leg-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_VTF",
+          "1"
+        ]
+      ],
+      "name": "vtf-leg-vs",
+      "sha256": "24b2e54b96ae44c740ae31dcf34ec194040390369023f794bb34b25bfff1f118"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ]
+      ],
+      "name": "multitex-fs",
+      "sha256": "d03899d74c563ee7861e9e7c05e056e3e09d0b1c0f0119cf4c23013044b8f700"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-off-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "0"
+        ]
+      ],
+      "name": "multitex-off-fs",
+      "sha256": "0ebed941256df24426efc99808657f9faa90aedf0c9fde6c45e7ea7c9e5beda4"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-one-unit-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ]
+      ],
+      "name": "multitex-one-unit-fs",
+      "sha256": "df0ba177f87b0d82fe61655a917efcf51e4f0a3be14c86b3f2aed6b10b19b8ff"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-unit-zero-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ],
+        [
+          "LG1XX_VTF",
+          "1"
+        ]
+      ],
+      "name": "multitex-unit-zero-fs",
+      "sha256": "35619899ce132e8c43c5180f43879049b76c4f1cf9d7757778ed23b6176c7e23"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-unit-range-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ]
+      ],
+      "name": "multitex-unit-range-fs",
+      "sha256": "dc8560e0d93d8bf247295626c6b793b3907c8cda53c9e9da18040802ecb4dfdb"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-1d-const-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ]
+      ],
+      "name": "multitex-1d-const-fs",
+      "sha256": "e6e521c7332433b3545cdd2ad1f1a16407a1c9349ae28d9454e270a0427338b5"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "multitex-leg-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_MULTITEX_UNITS",
+          "1"
+        ]
+      ],
+      "name": "multitex-leg-fs",
+      "sha256": "1e7f4e39c8c0bed8c27092bcc8b72137501e212be0e5764842e51b3e7c92ea00"
     }
   ],
   "version": 1

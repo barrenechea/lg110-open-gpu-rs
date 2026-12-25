@@ -158,11 +158,11 @@ const FS_INTERP_PARAM_SGPR: u32 = 9;
 /// `lg1xx_aco_isel.cpp:994`.
 const FS_INTERP_RESULT_VGPR: u32 = 2;
 
-/// The FS texture descriptor table pointer, the hardware-ABI s[6:7] (driver slot
-/// 106/107), the base the texture SRD content loads read from. Ported from
-/// `lg1xx_aco_isel.cpp:796`.
+/// The texture descriptor table pointer, the hardware-ABI s[6:7] (driver slot
+/// 106/107, and 82/83 for a vertex shader), the base the texture SRD content
+/// loads read from. Ported from `lg1xx_aco_isel.cpp:796`.
 const FS_DESC_TABLE_SGPR: u32 = 6;
-/// The FS image SRD content base, the hardware-ABI s[8:15], where the unit-0
+/// The FS image SRD content base, the hardware-ABI s[8:15], where the
 /// `s_load_dwordx8` lands the 8-dword image SRD the MIMG reads as srsrc=s8. The
 /// closed-source `fs_text.bin` MIMG reads SRD content, not an SRD VA pointer.
 /// Ported from `lg1xx_aco_isel.cpp:795`, `:1721`.
@@ -201,6 +201,28 @@ const FS_TEX_UNIT_STRIDE: u32 = 0x40;
 /// The sampler SRD offset within one FS texture unit, 0x30 bytes past the unit's
 /// image SRD base. Ported from `lg1xx_aco_isel.cpp:790`.
 const FS_TEX_SAMPLER_OFFSET: u32 = 0x30;
+
+/// Where the texture descriptors of a vertex shader land under `LG1XX_VTF`: the
+/// image at s[24:31] and the sampler at s[16:19]. Ported from
+/// `lg1xx_aco_isel.cpp:791`.
+const VS_VTF_IMAGE_SRD_SGPR: u32 = 24;
+const VS_VTF_SAMPLER_SRD_SGPR: u32 = 16;
+/// The offsets of those descriptors in the descriptor table. Ported from
+/// `lg1xx_aco_isel.cpp:789`.
+const VS_VTF_IMAGE_OFFSET: u32 = 0x200;
+const VS_VTF_SAMPLER_OFFSET: u32 = 0x230;
+/// The first of the four registers every `LG1XX_VTF` read writes. Ported from
+/// `lg1xx_aco_isel.cpp:1814`.
+const VS_VTF_RESULT_VGPR: u32 = 20;
+/// The mask-pair pool base of a vertex shader under `LG1XX_VTF`, above its
+/// texture descriptors. Ported from `lg1xx_aco_isel.cpp:3942`.
+const VS_VTF_MASK_PAIR_POOL_BASE: u32 = 32;
+
+/// The number of texture units, `kMaxTexUnits` (`lg1xx_aco_isel.cpp:97`).
+const MAX_TEX_UNITS: u32 = 8;
+/// The first register of the results under `LG1XX_MULTITEX_UNITS`, four for each
+/// unit the shader reads, `kMtexPoolBase` (`lg1xx_aco_isel.cpp:104`).
+const MULTI_TEX_POOL_BASE: u32 = 4;
 
 /// The four exec masks the MIMG group's quad unroll runs, one per 16-lane
 /// half-wave quad group, their union covering the wave32. The MIMG group emits
@@ -260,13 +282,8 @@ pub enum Select {
     /// without the degrade policy for example, or a coord it cannot resolve
     /// (`:1748`).
     UnsupportedTexOp(nir_texop),
-    /// The VS-VTF closed loop is on (`vs_vtf_on`) but the VTF MIMG branch the
-    /// C++ `emit_tex` takes under it (`lg1xx_aco_isel.cpp:1802`) has not
-    /// landed, so a VS texture sample would otherwise fall through to the FS
-    /// single-unit path, whose WQM epilogue, quad unroll and FS SRD offsets are
-    /// wrong for a vertex stage. The reject names the gap instead of emitting
-    /// them, the branch lands with the VS-VTF slice.
-    VsVtfNotLanded,
+    /// A texture unit past the eighth under `LG1XX_MULTITEX_UNITS` (`:1838`).
+    TexUnitOutOfRange(u32),
     /// A register ran out, the C++ `materialize_constants` returns false and
     /// `select_nir` returns false. An exhausted temp id space prints "spill
     /// unsupported" first, an exhausted mask-pair pool prints nothing. Raised
@@ -356,7 +373,7 @@ struct PendingInterp {
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "these bools are the independent flags of the C++ Isel context (is_fs, vs_has_tex, vs_vtf_on, vs_fetch_ready, fs_srd_ready, fs_mimg_ready, fs_has_tex, fs_flat_warned, m0_ready and mask_in_pair), not mutually exclusive states, so a state-machine enum does not fit"
+    reason = "these bools are the independent flags of the C++ Isel context (is_fs, vs_has_tex, vs_vtf_on, vs_fetch_ready, fs_srd_ready, fs_mimg_ready, fs_has_tex, fs_multi_tex, fs_flat_warned, m0_ready and mask_in_pair), not mutually exclusive states, so a state-machine enum does not fit"
 )]
 pub struct Isel {
     /// The next virtual VGPR temp id to hand out.
@@ -386,9 +403,8 @@ pub struct Isel {
     /// The vertex shader has a texture instruction, the C++ `c.vs_has_tex`
     /// (`:241`), set by the VTF pre-scan.
     vs_has_tex: bool,
-    /// The VS-VTF closed loop is on for this compile, the C++ `c.vs_vtf_on`
-    /// (`:244`). It raises the mask-pair pool base so the pool cannot clobber
-    /// the VTF sampler and image SRDs.
+    /// The vertex shader reads its textures through the `LG1XX_VTF` path, the C++
+    /// `c.vs_vtf_on` (`:244`).
     vs_vtf_on: bool,
     /// The VS vertex-fetch attribute pre-scan state, the C++ `c.vs_attr_*`
     /// (`:260` to `:270`). One entry per distinct `load_input` attribute
@@ -446,19 +462,25 @@ pub struct Isel {
     /// C++ `c.m0_ready` (`:223`). [`Isel::emit_m0_setup`] emits
     /// `s_mov_b32 m0, s9` only on the first call.
     m0_ready: bool,
-    /// The FS image and sampler SRD content load prologue has been emitted once,
-    /// the C++ `c.fs_srd_ready` (`:230`). [`Isel::emit_fs_srd`] emits the unit-0
+    /// The unit-0 image and sampler SRD content load has been emitted once, the
+    /// C++ `c.fs_srd_ready` (`:230`). [`Isel::emit_fs_srd`] emits the
     /// `s_load_dwordx8` and `s_load_dwordx4` only on the first call.
     fs_srd_ready: bool,
-    /// The FS WQM epilogue and the 4x MIMG quad unroll have been emitted once,
-    /// the C++ `c.fs_mimg_ready` (`:231`). [`Isel::emit_fs_mimg_group`] emits
-    /// them only on the first call, the single-texture path emits one group.
+    /// The single-texture path has emitted its WQM epilogue and quad unroll, the
+    /// C++ `c.fs_mimg_ready` (`:231`). [`Isel::emit_tex`] checks it, so that path
+    /// samples once. The `fs_multi_tex` path does not use it.
     fs_mimg_ready: bool,
     /// The fragment shader has a texture instruction, the C++ `c.fs_has_tex`
     /// (`:236`), set by the textured-FS prologue. A non-texture-coordinate
     /// interpolation (a diffuse) is then fully deferred past the WQM epilogue
     /// and the MIMG, landing on v0.
     fs_has_tex: bool,
+    /// Each texture read loads the descriptors of its own unit and has its own
+    /// sample, the C++ `c.fs_multi_tex` (`:250`).
+    fs_multi_tex: bool,
+    /// The texture units the fragment shader reads, distinct and ascending, the
+    /// C++ `c.fs_tex_units` (`:251`).
+    fs_tex_units: Vec<u32>,
     /// The flat-varying fetch line has been printed for this shader, the C++
     /// `c.d1_fs_flat_warned` (`:238`).
     fs_flat_warned: bool,
@@ -514,6 +536,8 @@ impl Default for Isel {
             fs_srd_ready: false,
             fs_mimg_ready: false,
             fs_has_tex: false,
+            fs_multi_tex: false,
+            fs_tex_units: Vec::new(),
             fs_flat_warned: false,
             tex_coord_defs: Vec::new(),
             deferred_cmp_defs: Vec::new(),
@@ -1211,8 +1235,7 @@ impl Isel {
     /// at s[16:19] and the image SRD at s[24:31], so a mask-pair pool starting
     /// at s18 overlaps both. The base rises to s32, above both (`:3942`). The
     /// default path with VTF off keeps the base at [`MASK_PAIR_POOL_BASE`]. The
-    /// C++ also emits the FS SRD load here (`:3943`). That emission lands with
-    /// the VS-VTF slice, and this skeleton only raises the base.
+    /// descriptors load here (`:3943`), before any vertex fetch.
     fn prescan_vtf(&mut self, func_impl: &nir_function_impl) {
         for block in nir::iter_blocks(func_impl) {
             for instr in nir::iter_instrs(block) {
@@ -1223,8 +1246,38 @@ impl Isel {
         }
         self.vs_vtf_on = self.vs_has_tex;
         if self.vs_vtf_on {
-            self.next_mask_pair = 32;
+            self.next_mask_pair = VS_VTF_MASK_PAIR_POOL_BASE;
+            self.emit_fs_srd();
         }
+    }
+
+    /// Collect the texture units of the fragment shader and, when its reads take
+    /// a unit each, reserve their result registers, the C++
+    /// `collect_fs_tex_units` (`lg1xx_aco_isel.cpp:740`) and its caller (`:3759`).
+    fn prescan_fs_tex_units(&mut self, func_impl: &nir_function_impl) {
+        self.fs_tex_units = nir::iter_blocks(func_impl)
+            .flat_map(nir::iter_instrs)
+            .filter_map(nir::as_tex)
+            .map(|tex| tex.texture_index)
+            .collect();
+        self.fs_tex_units.sort_unstable();
+        self.fs_tex_units.dedup();
+        self.fs_multi_tex =
+            multi_tex_units_policy() && !matches!(self.fs_tex_units.as_slice(), [] | [0]);
+        if !self.fs_multi_tex {
+            return;
+        }
+        self.next_vgpr = self
+            .fs_tex_units
+            .iter()
+            .fold(MULTI_TEX_POOL_BASE, |next, _| next + 4);
+        let units: Vec<String> = self.fs_tex_units.iter().map(u32::to_string).collect();
+        lg1xx_log::stderr(format_args!(
+            "[lg1xx-aco] G-MultiTex: {} distinct FS tex unit(s) [{}] -> per-unit SRD load (image +0x40u, sampler +0x40u+0x30) + one MIMG group per nir_tex; result pool v[{MULTI_TEX_POOL_BASE}..v{}]\n",
+            units.len(),
+            units.join(","),
+            self.next_vgpr - 1
+        ));
     }
 
     /// Pre-scan reserve temp id 0 for the VS vertex id, the C++ `load_vertex_id`
@@ -3043,39 +3096,51 @@ impl Isel {
     /// (`lg1xx_aco_isel.cpp:786`). The image SRD 8dw lands at s[8:15] and the
     /// sampler SRD 4dw at s[0:3], both read from the descriptor-table pointer
     /// s[6:7], unit-relative offsets image `0x40*unit` and sampler
-    /// `0x40*unit+0x30`. The MIMG reads SRD content, not an SRD VA pointer. The
-    /// VS-VTF offsets (image `0x200`, sampler `0x230`, bases s24/s16) and the
-    /// multi-unit result pool land with their slices, this is the FS single-unit
-    /// path. Infallible, the C++ returns true unconditionally.
+    /// `0x40*unit+0x30`. A vertex shader under `LG1XX_VTF` loads them to s[24:31]
+    /// and s[16:19] from `0x200` and `0x230`, whatever the unit. The MIMG reads
+    /// SRD content, not an SRD VA pointer. Infallible, the C++ returns true
+    /// unconditionally.
     fn emit_tex_srd(&mut self, unit: u32) {
-        let img_off = FS_TEX_UNIT_STRIDE * unit;
-        let smp_off = FS_TEX_UNIT_STRIDE * unit + FS_TEX_SAMPLER_OFFSET;
+        let (image_base, image_offset, sampler_base, sampler_offset) = if self.vs_vtf_on {
+            (
+                VS_VTF_IMAGE_SRD_SGPR,
+                VS_VTF_IMAGE_OFFSET,
+                VS_VTF_SAMPLER_SRD_SGPR,
+                VS_VTF_SAMPLER_OFFSET,
+            )
+        } else {
+            (
+                FS_IMAGE_SRD_SGPR,
+                FS_TEX_UNIT_STRIDE * unit,
+                FS_SAMPLER_SRD_SGPR,
+                FS_TEX_UNIT_STRIDE * unit + FS_TEX_SAMPLER_OFFSET,
+            )
+        };
         let ld8 = self.append(Opcode::SLoadDwordx8);
         ld8.dst = Operand::Fixed {
-            phys: FS_IMAGE_SRD_SGPR,
+            phys: image_base,
             class: RegClass::Sgpr,
         };
         ld8.src[0] = Operand::Fixed {
             phys: FS_DESC_TABLE_SGPR,
             class: RegClass::Sgpr,
         };
-        ld8.aux[0] = img_off;
+        ld8.aux[0] = image_offset;
         let ld4 = self.append(Opcode::SLoadDwordx4);
         ld4.dst = Operand::Fixed {
-            phys: FS_SAMPLER_SRD_SGPR,
+            phys: sampler_base,
             class: RegClass::Sgpr,
         };
         ld4.src[0] = Operand::Fixed {
             phys: FS_DESC_TABLE_SGPR,
             class: RegClass::Sgpr,
         };
-        ld4.aux[0] = smp_off;
+        ld4.aux[0] = sampler_offset;
     }
 
     /// Emit the unit-0 texture SRD content load once, the idempotent wrapper the
-    /// FS texture prologue and `emit_tex` call, the C++ `emit_fs_srd`
-    /// (`lg1xx_aco_isel.cpp:808`). The bytes are identical to the pre-knob form
-    /// (FS immediates 0x00/0x30). Infallible.
+    /// texture prologues and `emit_tex` call, the C++ `emit_fs_srd`
+    /// (`lg1xx_aco_isel.cpp:808`). Infallible.
     fn emit_fs_srd(&mut self) {
         if self.fs_srd_ready {
             return;
@@ -3176,10 +3241,9 @@ impl Isel {
 
     /// Emit a texture sample (`nir_tex`) as MIMG `image_sample`, the C++
     /// `emit_tex` (`lg1xx_aco_isel.cpp:1748`). The coord is a vec2 (u,v) in
-    /// registers. This is the FS single-unit path: the VS-VTF
-    /// branch rejects under `vs_vtf_on` until the VS-VTF slice lands it, a VS
-    /// texture sample would otherwise fall through to this FS path, wrong for a
-    /// vertex stage. The G-MultiTex branch (`fs_multi_tex`) lands with its slice.
+    /// registers. A vertex shader under `LG1XX_VTF` and a fragment shader under
+    /// `fs_multi_tex` have a sample of their own for each read. Any other shader
+    /// samples once, at unit 0.
     /// The bias/lod texops (`txb`, `txl`) reject by default (R3-B). With
     /// `LG1XX_ACO_TEXBIAS=degrade` they sample at the implicit lod, without the
     /// bias or lod operand. Any other texop (`txs`, `txf_lz`, `txg`, `lod`, ...)
@@ -3187,7 +3251,7 @@ impl Isel {
     ///
     /// # Errors
     ///
-    /// [`Select::VsVtfNotLanded`] under `vs_vtf_on`, the VTF branch not landed.
+    /// [`Select::TexUnitOutOfRange`] from [`Isel::emit_multi_tex_sample`].
     /// [`Select::UnsupportedTexOp`] for a bias/lod texop without the degrade
     /// policy, for any other unsupported texop, and for a coord neither
     /// [`Isel::resolve_tex_coord`] nor the constant fallback resolves, the C++
@@ -3219,16 +3283,6 @@ impl Isel {
                 "[lg1xx-aco] tex {name} degraded to implicit-lod sample (LG1XX_TEXBIAS_DEGRADE: bias/lod operand dropped)\n"
             ));
         }
-        // VS-VTF: the C++ takes the VTF MIMG path under vs_vtf_on
-        // (lg1xx_aco_isel.cpp:1802), a branch this port has not landed. Letting
-        // a VS texture sample fall through to the FS path below would emit the
-        // WQM epilogue, quad unroll and FS SRD offsets, wrong for a vertex
-        // stage, so reject instead. With vs_vtf_on off the FS path below is the
-        // faithful behavior, the C++ default routes a VS tex through it too.
-        if self.vs_vtf_on {
-            return Err(Select::VsVtfNotLanded);
-        }
-
         // The coord is src[0], a vec2 (u,v). Resolving the interp coords flushes
         // the deferred p2 (all p1 before all p2) through
         // resolve_vgpr_operand's consumer, so by the time MIMG reads v2/v3 the J
@@ -3249,6 +3303,14 @@ impl Isel {
             .ok_or(Select::UnsupportedTexOp(tex.op))?;
         // Flush the coord interps' p2 now, before the MIMG group reads them.
         self.flush_interp_p2();
+
+        if self.vs_vtf_on {
+            self.emit_vtf_sample(tex, uop);
+            return Ok(());
+        }
+        if self.fs_multi_tex {
+            return self.emit_multi_tex_sample(tex, uop);
+        }
 
         // MIMG result base: a fully-deferred interp (a diffuse) still waiting for
         // its post-MIMG consumption sends the result to the coord base and keeps
@@ -3279,13 +3341,63 @@ impl Isel {
         // Register the tex def to the result base as a Fixed ValEntry, 0 = v0..v3
         // (m3q), the coord base = v2..v5 (attr3 keeps v0/v1 I/J for the post-MIMG
         // diffuse interp, 3attr FS interpolation issues A/C).
+        self.push_tex_result(tex, result_base);
+        Ok(())
+    }
+
+    /// Emit the sample of a vertex shader under `LG1XX_VTF`, the C++ branch at
+    /// `lg1xx_aco_isel.cpp:1802`.
+    fn emit_vtf_sample(&mut self, tex: &nir_tex_instr, coord: Operand) {
+        self.emit_fs_srd();
+        self.append(Opcode::SWaitcnt).aux[0] = 0;
+        let img = self.append(Opcode::ImageSample);
+        img.dst = Operand::Fixed {
+            phys: VS_VTF_RESULT_VGPR,
+            class: RegClass::Vgpr,
+        };
+        img.src[0] = coord;
+        img.aux[0] = VS_VTF_IMAGE_SRD_SGPR;
+        img.aux[1] = VS_VTF_SAMPLER_SRD_SGPR;
+        img.aux[2] = 0xF;
+        img.aux[3] = VS_VTF_RESULT_VGPR;
+        self.append(Opcode::SWaitcnt).aux[0] = 0;
+        self.push_tex_result(tex, VS_VTF_RESULT_VGPR);
+    }
+
+    /// Emit the sample of one read under `fs_multi_tex`, the C++ branch at
+    /// `lg1xx_aco_isel.cpp:1836`.
+    ///
+    /// # Errors
+    ///
+    /// [`Select::TexUnitOutOfRange`] for a unit the hardware state has no
+    /// descriptors for.
+    fn emit_multi_tex_sample(&mut self, tex: &nir_tex_instr, coord: Operand) -> Result<(), Select> {
+        let unit = tex.texture_index;
+        if unit >= MAX_TEX_UNITS {
+            lg1xx_log::stderr(format_args!(
+                "[lg1xx-aco] tex unit {unit} out of range (max {MAX_TEX_UNITS}) (LG1XX_MULTITEX_UNITS)\n"
+            ));
+            return Err(Select::TexUnitOutOfRange(unit));
+        }
+        let result_base = self
+            .fs_tex_units
+            .iter()
+            .filter(|&&other| other < unit)
+            .fold(MULTI_TEX_POOL_BASE, |base, _| base + 4);
+        self.emit_tex_srd(unit);
+        self.emit_fs_mimg_group(coord, result_base, true);
+        self.push_tex_result(tex, result_base);
+        Ok(())
+    }
+
+    /// Map a texture read to the first of its four result registers.
+    fn push_tex_result(&mut self, tex: &nir_tex_instr, result_base: u32) {
         self.vals.push(ValEntry {
             def: std::ptr::from_ref(&tex.def),
             temp: result_base,
             reg_class: RegClass::Vgpr,
             fixed: true,
         });
-        Ok(())
     }
 
     /// Emit the EXP for a `store_output` intrinsic, the C++ `emit_store_output`
@@ -3434,8 +3546,7 @@ impl Isel {
     /// RA. T-FS-WQM-SKIP and T-FS-UBO-FIX together emit the prologue only when the
     /// FS really contains a MIMG, matching the closed no-MIMG conditionals FS
     /// that has none, so a helper lane exp never writes an uncovered pixel. The
-    /// C++ scan (`:3800`) walks every block, the port's body is singular, so the
-    /// scan covers the one block.
+    /// C++ scan (`:3800`) walks every block, and so does this.
     fn fs_wqm_prologue(&mut self, func_impl: &nir_function_impl) {
         // T-FS-UBO-FIX: the conditional form is on when LG1XX_FS_WQM_PROLOGUE
         // starts with '0' or the UBO fix is on (the default).
@@ -3474,14 +3585,15 @@ impl Isel {
     /// Emit the FS textured/interp prologue, the closed-source `fs_text.bin`
     /// dw[2..6], before the main walk. When the FS has an interpolation it emits
     /// `s_mov_b32 m0, s9`, when it has a `nir_tex` it emits the unit-0 SRD content
-    /// load, so m0 and the SRD land before the interp (the closed order: m0 dw2,
-    /// SRD dw3..6, interp dw7..10). It also sets `fs_has_tex` and registers the
-    /// texture-coord interp defs into `tex_coord_defs` through
-    /// [`resolve_interp_def`], which follows the vecN/mov pack chain so both the
-    /// direct `vec2(load_interp.x, load_interp.y)` and the packed
+    /// load, unless each read loads its own (`fs_multi_tex`), so m0 and the SRD
+    /// land before the interp (the closed order: m0 dw2, SRD dw3..6, interp
+    /// dw7..10). It also sets `fs_has_tex` and registers the texture-coord interp
+    /// defs into `tex_coord_defs` through [`resolve_interp_def`], which follows
+    /// the vecN/mov pack chain so both the direct
+    /// `vec2(load_interp.x, load_interp.y)` and the packed
     /// `vec2(vec3(uv.x, uv.y, diffuse).xy)` forms are recognised, the diffuse
-    /// (`vec3.z`) not registered. The C++ scan (`:3830`) walks the start block,
-    /// the port's body is singular, so the start block is the whole body.
+    /// (`vec3.z`) not registered. The C++ scan (`:3830`) walks only the
+    /// start block, and so does this.
     #[expect(
         non_upper_case_globals,
         reason = "the NIR enum constants come from bindgen and keep the C lowercase names, and the match arms mirror the C++ textured/interp prologue scan (lg1xx_aco_isel.cpp:3830), so the pattern names stay lowercase to match both"
@@ -3539,10 +3651,7 @@ impl Isel {
         if need_m0 {
             self.emit_m0_setup();
         }
-        // G-MultiTex: the multi-unit path emits the SRD load per nir_tex, so the
-        // prologue skips it. That path is deferred, fs_multi_tex is always false
-        // here, so the unit-0 load emits.
-        if need_srd {
+        if need_srd && !self.fs_multi_tex {
             self.emit_fs_srd();
         }
     }
@@ -3955,12 +4064,16 @@ pub fn select_nir(nir: &mut nir_shader, attr_src_formats: &[u32]) -> Result<Prog
         c.fs_last_mrt = fs_last_color_output(func_impl);
     }
     c.mask_in_pair = mask_pair_policy();
+    if c.is_fs {
+        c.prescan_fs_tex_units(func_impl);
+    }
 
     // The FS prologues before the main walk, the C++ order: the WQM prologue
     // (:3791), the textured/interp prologue (:3826). They emit the whole-quad
-    // exec save, m0 and the unit-0 SRD content load ahead of the interp, and set
-    // fs_has_tex and the texture-coord defs the walk's emit_interp reads. The
-    // load_uniform pre-scan (:3903) is not ported, nothing reads its has_uniform.
+    // exec save, m0 and the unit-0 SRD content load (not under fs_multi_tex)
+    // ahead of the interp, and set fs_has_tex and the texture-coord defs the
+    // walk's emit_interp reads. The load_uniform pre-scan (:3903) is not ported,
+    // nothing reads its has_uniform.
     if c.is_fs {
         c.fs_wqm_prologue(func_impl);
         // The C++ textured/interp prologue scans the start block (:3830), the
@@ -3974,7 +4087,7 @@ pub fn select_nir(nir: &mut nir_shader, attr_src_formats: &[u32]) -> Result<Prog
     // The pre-scans between the entry checks and the walk, the C++ order: the
     // load_vertex_id reservation (:3884), the VTF survey (:3913), the VS
     // attribute layout (:3955). The VTF pre-scan runs only under LG1XX_VTF,
-    // default off, and raises the mask-pool-base the allocator reads. The
+    // default off, raises the mask-pool-base and loads the texture SRDs. The
     // attribute pre-scan runs for every stage and wires attr_src_formats into the
     // fetch the VS walk reads.
     c.prescan_load_vertex_id(func_impl);
@@ -4118,7 +4231,6 @@ fn select_block(
                     // as_tex returns Some. Reject defensively, no panic.
                     return Err(Select::UnsupportedInstrType(instr.type_));
                 };
-                // The C++ emit_tex (:1748), the FS single-unit texture sample.
                 c.emit_tex(tex)?;
             }
             other => return Err(Select::UnsupportedInstrType(other)),
@@ -5388,7 +5500,12 @@ fn barrier_policy_from_value(raw: Option<&[u8]>) -> bool {
 /// reads the null terminator as a first byte that is not '0', which turns the
 /// policy on. Bytes again mirror the C++ `getenv` raw-byte read.
 fn vs_tex_fetch_policy_from_value(raw: Option<&[u8]>) -> bool {
-    raw.is_some_and(|v| v.first().copied().unwrap_or(0) != b'0')
+    lg1xx_knobs::set_first_byte_not_zero(raw)
+}
+
+/// The pure parse of the `LG1XX_MULTITEX_UNITS` value, `None` when unset (`:732`).
+fn multi_tex_units_policy_from_value(raw: Option<&[u8]>) -> bool {
+    lg1xx_knobs::set_first_byte_not_zero(raw)
 }
 
 /// The workgroup-barrier policy, the C++ `barrier_policy` (`:158`). Default off:
@@ -5442,6 +5559,13 @@ fn cmp0_reg_policy() -> bool {
 fn vs_tex_fetch_policy() -> bool {
     let raw = std::env::var_os("LG1XX_VTF");
     vs_tex_fetch_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+}
+
+/// Whether each texture read of a fragment shader samples its own unit, the C++
+/// `mt_units_policy` (`:732`).
+fn multi_tex_units_policy() -> bool {
+    let raw = std::env::var_os("LG1XX_MULTITEX_UNITS");
+    multi_tex_units_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 /// The pure parse of the `LG1XX_VS_SRD_SGPR` value, `None` when unset. The C++
@@ -9149,8 +9273,8 @@ mod tests {
 
     #[test]
     fn emit_fs_srd_is_idempotent_and_unit_zero() {
-        // emit_fs_srd (lg1xx_aco_isel.cpp:808) is the idempotent unit-0 wrapper,
-        // the FS texture prologue and emit_tex call. A second call emits nothing.
+        // emit_fs_srd (lg1xx_aco_isel.cpp:808) is the idempotent unit-0 wrapper.
+        // A second call emits nothing.
         // Dropping the fs_srd_ready guard emits a second pair and fails the count.
         let mut c = ctx_with_block();
         c.emit_fs_srd();
@@ -9594,22 +9718,124 @@ mod tests {
         assert_eq!(c.prog.blocks[0].instructions.len(), 0);
     }
 
+    fn image_samples(c: &Isel) -> Vec<&Instruction> {
+        c.prog.blocks[0]
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == Opcode::ImageSample)
+            .collect()
+    }
+
     #[test]
-    fn emit_tex_rejects_a_vs_tex_under_vtf() {
-        // The C++ emit_tex branches to the VTF MIMG path under vs_vtf_on
-        // (lg1xx_aco_isel.cpp:1802), a branch this port has not landed. A VS
-        // texture sample under the VTF knob must reject instead of falling
-        // through to the FS path, whose WQM epilogue, quad unroll and FS SRD
-        // offsets are wrong for a vertex stage. The coord is a real constant so
-        // dropping the reject emits an MIMG and returns Ok, a clean failure of
-        // the Err assertion.
+    fn emit_tex_under_vtf_samples_once_into_v20_without_touching_exec() {
         let mut c = ctx_with_block();
         c.vs_vtf_on = true;
         let coord = load_const_fixture(&[0x3f80_0000, 0x3f00_0000]);
         let coord_def = std::ptr::from_mut(&mut coord.def);
         let tex = tex_coord_fixture(nir_texop_nir_texop_tex, coord_def);
-        assert_eq!(c.emit_tex(tex), Err(Select::VsVtfNotLanded));
-        assert_eq!(c.prog.blocks[0].instructions.len(), 0);
+        tex.texture_index = 3;
+        assert_eq!(c.emit_tex(tex), Ok(()));
+        let instrs = &c.prog.blocks[0].instructions;
+        assert!(
+            instrs
+                .iter()
+                .all(|i| i.dst != Operand::Special(SpecialReg::Exec))
+        );
+        let loads: Vec<_> = instrs
+            .iter()
+            .filter(|i| matches!(i.opcode, Opcode::SLoadDwordx8 | Opcode::SLoadDwordx4))
+            .map(|i| (i.dst, i.aux[0]))
+            .collect();
+        let sgpr = |phys| Operand::Fixed {
+            phys,
+            class: RegClass::Sgpr,
+        };
+        assert_eq!(loads, [(sgpr(24), 0x200), (sgpr(16), 0x230)]);
+        let samples = image_samples(&c);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples[0].dst,
+            Operand::Fixed {
+                phys: 20,
+                class: RegClass::Vgpr
+            }
+        );
+        assert_ne!(samples[0].src[0], Operand::None);
+        assert_eq!(samples[0].aux, [24, 16, 0xF, 20]);
+        assert_eq!((c.vals[0].temp, c.vals[0].fixed), (20, true));
+    }
+
+    #[test]
+    fn emit_tex_with_many_units_samples_each_read_at_its_unit() {
+        let mut c = ctx_with_block();
+        c.is_fs = true;
+        c.fs_multi_tex = true;
+        c.fs_tex_units = vec![1, 7];
+        let coord = load_const_fixture(&[0x3f80_0000, 0x3f00_0000]);
+        let coord_def = std::ptr::from_mut(&mut coord.def);
+        for unit in [7, 1] {
+            let tex = tex_coord_fixture(nir_texop_nir_texop_tex, coord_def);
+            tex.texture_index = unit;
+            assert_eq!(c.emit_tex(tex), Ok(()));
+        }
+        assert_eq!(c.vals.iter().map(|v| v.temp).collect::<Vec<_>>(), [8, 4]);
+        let offsets: Vec<_> = c.prog.blocks[0]
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == Opcode::SLoadDwordx8)
+            .map(|i| i.aux[0])
+            .collect();
+        assert_eq!(offsets, [0x1c0, 0x40]);
+        assert_eq!(image_samples(&c).len(), 8);
+
+        c.fs_tex_units.push(8);
+        let tex = tex_coord_fixture(nir_texop_nir_texop_tex, coord_def);
+        tex.texture_index = 8;
+        assert_eq!(c.emit_tex(tex), Err(Select::TexUnitOutOfRange(8)));
+    }
+
+    #[test]
+    fn prescan_fs_tex_units_reserves_the_results_of_each_unit() {
+        fn prescan(units: &[u32]) -> Isel {
+            let (_shader, impl_) = entrypoint_shader();
+            let b = block();
+            let constant = instr(nir_instr_type_nir_instr_type_load_const);
+            let mut nodes = vec![&mut constant.node];
+            for &unit in units {
+                let tex = tex_fixture(nir_texop_nir_texop_tex);
+                tex.texture_index = unit;
+                nodes.push(&mut tex.instr.node);
+            }
+            wire_forward(&mut b.instr_list, &mut nodes);
+            wire_forward(&mut impl_.body, &mut [&mut b.cf_node.node]);
+            let mut c = ctx_with_block();
+            c.prescan_fs_tex_units(impl_);
+            c
+        }
+        let _lock = lock_env_knobs();
+        // SAFETY: the key and value are 'static strs. ENV_KNOB_LOCK serializes
+        // this mutation against the knob tests, and this pure-Rust test process
+        // reaches the environment only through std::env.
+        unsafe {
+            std::env::set_var("LG1XX_MULTITEX_UNITS", "1");
+        }
+        let initial = ctx_with_block().next_vgpr;
+        let many = prescan(&[7, 1, 7]);
+        assert!(many.fs_multi_tex);
+        assert_eq!(many.fs_tex_units, [1, 7]);
+        assert_eq!(many.next_vgpr, 12);
+        assert_eq!(prescan(&[2]).next_vgpr, 8);
+        for units in [&[][..], &[0], &[0, 0]] {
+            let c = prescan(units);
+            assert!(!c.fs_multi_tex);
+            assert_eq!(c.next_vgpr, initial);
+        }
+        // SAFETY: the key is a 'static str, the lock still guards the window, and
+        // the std::env-only reasoning of the set_var above applies.
+        unsafe {
+            std::env::remove_var("LG1XX_MULTITEX_UNITS");
+        }
+        assert!(!prescan(&[7, 1]).fs_multi_tex);
     }
 
     #[test]
@@ -10747,6 +10973,15 @@ mod tests {
     }
 
     #[test]
+    fn multi_tex_units_policy_from_value_matches_the_cpp_parse() {
+        assert!(!multi_tex_units_policy_from_value(None));
+        assert!(!multi_tex_units_policy_from_value(Some(b"0")));
+        assert!(!multi_tex_units_policy_from_value(Some(b"01")));
+        assert!(multi_tex_units_policy_from_value(Some(b"")));
+        assert!(multi_tex_units_policy_from_value(Some(b"1")));
+    }
+
+    #[test]
     fn prescan_vtf_raises_the_mask_pool_base() {
         // A vertex shader with a texture instruction turns the VS-VTF loop on,
         // which raises the mask-pair pool base to s32 so the pool cannot
@@ -10761,6 +10996,9 @@ mod tests {
         assert!(c.vs_has_tex);
         assert!(c.vs_vtf_on);
         assert_eq!(c.next_mask_pair, 32);
+        let loads = &c.prog.blocks[0].instructions;
+        assert_eq!(loads.len(), 2);
+        assert!(c.fs_srd_ready);
     }
 
     #[test]
@@ -10778,18 +11016,21 @@ mod tests {
         assert!(!c.vs_has_tex);
         assert!(!c.vs_vtf_on);
         assert_eq!(c.next_mask_pair, MASK_PAIR_POOL_BASE);
+        assert_eq!(c.prog.blocks[0].instructions.len(), 0);
     }
 
     #[test]
     fn the_isel_constants_match_the_cpp_values() {
         // Literal pins against the C++ constants (lg1xx_aco_isel.cpp:68, :79,
-        // :92), like max_temp_id_matches_the_cpp_ceiling in ir.rs. They are
+        // :92, :97, :104), like max_temp_id_matches_the_cpp_ceiling in ir.rs. They are
         // literal pins, so they do not catch a C++-side change. MAX_REGS uses
         // 0x67 to match the encoder bound and the ra.rs register pin.
         assert_eq!(MAX_REGS, 0x67);
         assert_eq!(MAX_VIRTUAL_REGS, 4096);
         assert_eq!(MASK_PAIR_POOL_BASE, 18);
         assert_eq!(MASK_PAIR_POOL_BASE % 2, 0);
+        assert_eq!(MAX_TEX_UNITS, 8);
+        assert_eq!(MULTI_TEX_POOL_BASE, 4);
     }
 
     #[test]

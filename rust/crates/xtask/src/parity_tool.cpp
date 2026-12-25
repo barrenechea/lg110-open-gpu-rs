@@ -154,11 +154,13 @@ static void store_position(nir_builder *b, nir_def *x)
    store_vec4(b, vec4_of(b, s, s, s, s), VARYING_SLOT_POS);
 }
 
-static nir_def *sample(nir_builder *b, nir_texop op, nir_def *coord)
+static nir_def *sample_unit(nir_builder *b, nir_texop op, nir_def *coord, unsigned unit)
 {
    bool has_lod_source = op == nir_texop_txb || op == nir_texop_txl;
    nir_tex_instr *tex = nir_tex_instr_create(b->shader, has_lod_source ? 2 : 1);
    tex->op = op;
+   tex->texture_index = unit;
+   tex->sampler_index = unit;
    tex->sampler_dim = coord->num_components == 1 ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D;
    tex->dest_type = nir_type_float32;
    tex->coord_components = coord->num_components;
@@ -169,6 +171,11 @@ static nir_def *sample(nir_builder *b, nir_texop op, nir_def *coord)
    nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
    nir_builder_instr_insert(b, &tex->instr);
    return &tex->def;
+}
+
+static nir_def *sample(nir_builder *b, nir_texop op, nir_def *coord)
+{
+   return sample_unit(b, op, coord, 0);
 }
 
 static struct nir_shader *make_tex(const Fixture &fixture, nir_texop op)
@@ -894,6 +901,110 @@ static struct nir_shader *make_mask_pool_discard_fs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+/* The compare has two users, so it is stored in the mask pair pool. Nothing else
+ * reads the values of the constant coord. */
+static struct nir_shader *make_vtf_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *pos = load_attribute(&b, 0, 3);
+   nir_def *x = nir_channel(&b, pos, 0);
+   nir_def *half = nir_imm_float(&b, 0.5f);
+   nir_def *over = nir_flt(&b, half, x);
+   nir_def *first = sample_unit(&b, nir_texop_tex, load_attribute(&b, 1, 2), 1);
+   nir_def *lit = nir_bcsel(&b, over, nir_channel(&b, first, 0), x);
+   nir_def *second = sample(&b, nir_texop_tex, nir_imm_vec2(&b, 0.3f, 0.7f));
+   nir_def *dark = nir_bcsel(&b, over, nir_channel(&b, second, 1), half);
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(lit, 0), nir_get_scalar(dark, 0), nir_get_scalar(pos, 1),
+                      nir_get_scalar(pos, 2)),
+              VARYING_SLOT_POS);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_vtf_leg_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *uv = load_attribute(&b, 1, 2);
+   nir_def *flat = nir_imm_float(&b, 0.3f);
+   nir_push_if(&b, nir_ilt(&b, load_uniform(&b, 1, 0), nir_imm_int(&b, 3)));
+   nir_def *height = nir_fadd(&b, x, nir_channel(&b, sample(&b, nir_texop_tex, uv), 0));
+   nir_pop_if(&b, NULL);
+   store_position(&b, nir_if_phi(&b, height, flat));
+   return finish_shader(b);
+}
+
+/* The tint waits at every read, and its first use comes before the second coord
+ * loads. */
+static struct nir_shader *make_multitex_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *tint = load_varying(&b, bary, 2, 0, 4);
+   nir_def *base = sample_unit(&b, nir_texop_tex, load_varying(&b, bary, 0, 0, 2), 7);
+   nir_def *lit = nir_fadd(&b, nir_channel(&b, base, 0), nir_channel(&b, tint, 0));
+   nir_def *detail = sample_unit(&b, nir_texop_tex, load_varying(&b, bary, 1, 0, 2), 1);
+   nir_def *tone = sample_unit(&b, nir_texop_tex, nir_imm_vec2(&b, 0.3f, 0.7f), 7);
+   nir_def *color = nir_fadd(&b, nir_fmul(&b, base, detail), tone);
+   store_vec4(&b, nir_fadd(&b, nir_fmul(&b, color, tint), nir_replicate(&b, lit, 4)),
+              FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_tex_unit(const Fixture &fixture, unsigned unit)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *coord = load_varying(&b, bary, 0, 0, 2);
+   store_vec4(&b, sample_unit(&b, nir_texop_tex, coord, unit), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_multitex_one_unit_fs(const Fixture &fixture)
+{
+   return make_tex_unit(fixture, 2);
+}
+
+static struct nir_shader *make_multitex_unit_zero_fs(const Fixture &fixture)
+{
+   return make_tex_unit(fixture, 0);
+}
+
+static struct nir_shader *make_multitex_unit_range_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *coord = load_varying(&b, bary, 0, 0, 2);
+   nir_def *base = sample_unit(&b, nir_texop_tex, coord, 0);
+   store_vec4(&b, nir_fmul(&b, base, sample_unit(&b, nir_texop_tex, coord, 8)),
+              FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+/* The coord has one component, so it is rejected before the unit is. */
+static struct nir_shader *make_multitex_1d_const_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_vec4(&b, sample_unit(&b, nir_texop_tex, nir_imm_float(&b, 0.25f), 8), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_multitex_leg_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *base = nir_channel(
+      &b, sample(&b, nir_texop_tex, load_varying(&b, bary, 0, 0, 2)), 0);
+   nir_def *plain = nir_imm_float(&b, 0.3f);
+   nir_push_if(&b, nir_ilt(&b, load_uniform(&b, 1, 0), nir_imm_int(&b, 3)));
+   nir_def *detail = sample_unit(&b, nir_texop_tex, load_varying(&b, bary, 1, 0, 2), 2);
+   nir_def *mixed = nir_fadd(&b, base, nir_channel(&b, detail, 0));
+   nir_pop_if(&b, NULL);
+   nir_scalar s = nir_get_scalar(nir_if_phi(&b, mixed, plain), 0);
+   store_vec4(&b, vec4_of(&b, s, s, s, s), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
@@ -959,6 +1070,17 @@ static const Fixture FIXTURES[] = {
    { "mask-pool-over-vs", MESA_SHADER_VERTEX, make_mask_pool_over_vs },
    { "mask-pool-select-vs", MESA_SHADER_VERTEX, make_mask_pool_select_vs },
    { "mask-pool-discard-fs", MESA_SHADER_FRAGMENT, make_mask_pool_discard_fs },
+   { "vtf-vs", MESA_SHADER_VERTEX, make_vtf_vs },
+   { "vtf-pair-vs", MESA_SHADER_VERTEX, make_vtf_vs },
+   { "vtf-off-vs", MESA_SHADER_VERTEX, make_vtf_vs },
+   { "vtf-leg-vs", MESA_SHADER_VERTEX, make_vtf_leg_vs },
+   { "multitex-fs", MESA_SHADER_FRAGMENT, make_multitex_fs },
+   { "multitex-off-fs", MESA_SHADER_FRAGMENT, make_multitex_fs },
+   { "multitex-one-unit-fs", MESA_SHADER_FRAGMENT, make_multitex_one_unit_fs },
+   { "multitex-unit-zero-fs", MESA_SHADER_FRAGMENT, make_multitex_unit_zero_fs },
+   { "multitex-unit-range-fs", MESA_SHADER_FRAGMENT, make_multitex_unit_range_fs },
+   { "multitex-1d-const-fs", MESA_SHADER_FRAGMENT, make_multitex_1d_const_fs },
+   { "multitex-leg-fs", MESA_SHADER_FRAGMENT, make_multitex_leg_fs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)
