@@ -53,7 +53,8 @@ pub enum NirCompileError {
 /// `compile_nir` takes a `struct nir_shader *` for the same reason.
 ///
 /// The `LG1XX_RA_UNDEF_TEMP` knob, default off, zeroes temps that are only
-/// read before the register allocator runs, the C++ `init_undef_temps` gate.
+/// read before the register allocator runs, the C++ `init_undef_temps` gate,
+/// and prints a line for each.
 ///
 /// # Errors
 ///
@@ -77,7 +78,9 @@ pub fn compile_nir(
     // the rule the single owner lg1xx_knobs::truthy_whole carries.
     let uv = std::env::var_os("LG1XX_RA_UNDEF_TEMP");
     if lg1xx_knobs::truthy_whole(uv.as_deref().map(std::ffi::OsStr::as_encoded_bytes)) {
-        let _ = init_undef_temps(&mut selected);
+        for init in init_undef_temps(&mut selected) {
+            lg1xx_log::stderr(format_args!("{init}\n"));
+        }
     }
     let alloc = allocate_registers_liveness(&selected).map_err(|err| {
         lg1xx_log::stderr(format_args!("{err}\n"));

@@ -296,10 +296,9 @@ pub(crate) fn intrinsic_base(intr: &nir_intrinsic_instr) -> Option<u32> {
 /// The `io_semantics` `location` of an intrinsic, the low 7 bits of the first
 /// `const_index` word the `NIR_INTRINSIC_IO_SEMANTICS` `index_map` slot names.
 /// The C++ `nir_intrinsic_io_semantics` (`nir.h`) memcpy's the whole 8-byte
-/// `nir_io_semantics` from that slot, but the isel export path reads only
-/// `location` (`lg1xx_aco_isel.cpp:2223`, `:2263`), the semantic slot
-/// (`gl_varying_slot` or `gl_frag_result`), the first bitfield. The
-/// `nir_intrinsics_indices.h` slot for `store_output` is 6, so the location is
+/// `nir_io_semantics` from that slot, but the isel reads only `location`, the
+/// semantic slot (`gl_varying_slot` or `gl_frag_result`), the first bitfield. For
+/// `store_output` the `nir_intrinsics_indices.h` slot is 6, so the location is
 /// `const_index[5] & 0x7f`.
 #[must_use]
 pub(crate) fn intrinsic_io_semantics_location(intr: &nir_intrinsic_instr) -> Option<u32> {

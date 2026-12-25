@@ -1662,16 +1662,40 @@ fn to_u32_vec(v: &[usize]) -> Vec<u32> {
         .collect()
 }
 
-/// T-RA-UNDEF-TEMP: zero-initialise every temp that is only read and never
+/// A temp that [`init_undef_temps`] set to zero. Its `Display` is the C++ stderr
+/// text without the newline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndefTempInit {
+    /// The register file of the temp.
+    pub class: RegClass,
+    /// The temp id.
+    pub id: u32,
+}
+
+impl fmt::Display for UndefTempInit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[lg1xx-ra] undef-temp: init {}{} = 0 (was never written)",
+            self.class.letter(),
+            self.id
+        )
+    }
+}
+
+/// T-RA-UNDEF-TEMP: zero-initialise the temps that are only read and never
 /// written, including the lanes of a wide operand, by inserting
-/// `s_mov_b32`/`v_mov_b32` = 0 at the head of block 0. This removes the
-/// dependence on a previous shader/wave's residual value. Returns the number of
-/// instructions inserted. The C++ gates the call on `LG1XX_RA_UNDEF_TEMP` at the
-/// pipeline (default off, zero behaviour), so the function itself is pure and the
-/// gating stays with the pipeline. Callers must run [`crate::ir::validate`]
-/// first: it caps temp ids so the per-temp info tables stay bounded.
+/// `s_mov_b32`/`v_mov_b32` = 0 at the head of block 0. The C++ means this to
+/// remove the dependence on a previous shader/wave's residual value. Returns the
+/// temps it set, in id order. As in the C++ (`lg1xx_aco_ra.cpp:1513`), the two
+/// classes share one entry per id, so an id gets at most one init, of the class
+/// read last, and none when a temp of the other class defines it. The C++ gates
+/// the call on `LG1XX_RA_UNDEF_TEMP` at the pipeline (default off, zero
+/// behaviour), so the function itself is pure and the gating stays with the
+/// pipeline. Callers must run [`crate::ir::validate`] first: it caps temp ids so
+/// the per-temp info tables stay bounded.
 #[must_use]
-pub fn init_undef_temps(prog: &mut Program) -> u32 {
+pub fn init_undef_temps(prog: &mut Program) -> Vec<UndefTempInit> {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct TInfo {
         def: bool,
@@ -1718,7 +1742,6 @@ pub fn init_undef_temps(prog: &mut Program) -> u32 {
     }
 
     let mut want = vec![false; info.len()];
-    let mut n = 0u32;
     for t in 0..info.len() {
         if !info[t].used || info[t].def {
             continue;
@@ -1729,17 +1752,14 @@ pub fn init_undef_temps(prog: &mut Program) -> u32 {
             if lane >= want.len() {
                 want.resize(lane + 1, false);
             }
-            if !want[lane] && !info[lane].def {
+            if !info[lane].def {
                 want[lane] = true;
-                n += 1;
             }
         }
     }
-    if n == 0 || prog.blocks.is_empty() {
-        return 0;
-    }
 
-    let mut inits: Vec<Instruction> = Vec::new();
+    let mut inits: Vec<UndefTempInit> = Vec::new();
+    let mut movs: Vec<Instruction> = Vec::new();
     for t in 0..want.len() {
         if !want[t] {
             continue;
@@ -1761,12 +1781,16 @@ pub fn init_undef_temps(prog: &mut Program) -> u32 {
             class: cls,
         };
         in_item.src[0] = Operand::ImmI32(0);
-        inits.push(in_item);
+        movs.push(in_item);
+        inits.push(UndefTempInit {
+            class: cls,
+            id: id_u32,
+        });
     }
     if let Some(block0) = prog.blocks.first_mut() {
-        block0.instructions.splice(0..0, inits);
+        block0.instructions.splice(0..0, movs);
     }
-    n
+    inits
 }
 
 #[cfg(test)]
@@ -2429,7 +2453,7 @@ mod tests {
     }
 
     // init_undef_temps zero-initialises every read-only temp at the head of
-    // block 0 and returns the number inserted.
+    // block 0 and returns them.
     #[test]
     fn init_undef_temps_inserts_zero_inits_for_read_only_temps() {
         let mut prog = Program::default();
@@ -2440,8 +2464,14 @@ mod tests {
             [temp(0, V), temp(2, V), Operand::None, Operand::None],
             temp(1, V),
         ));
-        let n = init_undef_temps(&mut prog);
-        assert_eq!(n, 2);
+        let inits = init_undef_temps(&mut prog);
+        assert_eq!(
+            inits,
+            [
+                UndefTempInit { class: V, id: 0 },
+                UndefTempInit { class: V, id: 2 }
+            ]
+        );
         assert_eq!(prog.blocks[b].instructions.len(), 3);
         // Inits are ordered by temp id: t0 then t2, both v_mov_b32 = 0.
         let head0 = &prog.blocks[b].instructions[0];
@@ -2475,9 +2505,49 @@ mod tests {
             temp(1, V),
         ));
         let before_len = prog.blocks[b].instructions.len();
-        let n = init_undef_temps(&mut prog);
-        assert_eq!(n, 0);
+        assert_eq!(init_undef_temps(&mut prog), []);
         assert_eq!(prog.blocks[b].instructions.len(), before_len);
+    }
+
+    #[test]
+    fn init_undef_temps_gives_two_classes_of_one_id_one_init() {
+        for (first, last, mov) in [
+            (RegClass::Sgpr, V, Opcode::VMovB32),
+            (V, RegClass::Sgpr, Opcode::SMovB32),
+        ] {
+            let mut prog = Program::default();
+            let b = prog.add_block();
+            prog.blocks[b].instructions.push(ins(
+                Opcode::VAddF32,
+                [temp(0, first), temp(0, last), Operand::None, Operand::None],
+                temp(1, V),
+            ));
+            assert_eq!(
+                init_undef_temps(&mut prog),
+                [UndefTempInit { class: last, id: 0 }]
+            );
+            assert_eq!(prog.blocks[b].instructions.len(), 2);
+            let head = &prog.blocks[b].instructions[0];
+            assert_eq!(head.opcode, mov);
+            assert_eq!(head.dst, temp(0, last));
+            assert_eq!(head.src[0], Operand::ImmI32(0));
+        }
+    }
+
+    #[test]
+    fn undef_temp_init_displays_the_cpp_line() {
+        assert_eq!(
+            UndefTempInit {
+                class: RegClass::Sgpr,
+                id: 5
+            }
+            .to_string(),
+            "[lg1xx-ra] undef-temp: init s5 = 0 (was never written)"
+        );
+        assert_eq!(
+            UndefTempInit { class: V, id: 0 }.to_string(),
+            "[lg1xx-ra] undef-temp: init v0 = 0 (was never written)"
+        );
     }
 
     // The C++ has one owner of the register bound, `kMaxRegs`

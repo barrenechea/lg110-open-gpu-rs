@@ -254,8 +254,9 @@ pub enum Select {
     /// (`:2356`) default arm rejects, or a source or component the regular path
     /// or a lowering sequence cannot resolve to an operand.
     UnsupportedAluOp(nir_op),
-    /// A texture op this slice does not emit, a bias/lod sample (`txb`, `txl`)
-    /// for example. The C++ `emit_tex` (`:1748`) rejects them by default.
+    /// A texture op `emit_tex` does not emit, a bias/lod sample (`txb`, `txl`)
+    /// without the degrade policy for example, or a coord it cannot resolve
+    /// (`:1748`).
     UnsupportedTexOp(nir_texop),
     /// The VS-VTF closed loop is on (`vs_vtf_on`) but the VTF MIMG branch the
     /// C++ `emit_tex` takes under it (`lg1xx_aco_isel.cpp:1802`) has not
@@ -345,15 +346,15 @@ struct PendingInterp {
 /// The isel compilation context: the virtual temp allocation state and the
 /// per-shader state the walk carries. The field names mirror the C++ `Isel`
 /// members (`lg1xx_aco_isel.cpp:216`, `:217`, `:222` for the next_ counters,
-/// `:241` and `:244` for the vs_ flags, `:230` to `:237` for the fs_ flags), so
+/// `:241` and `:244` for the vs_ flags, `:230` to `:238` for the fs_ flags), so
 /// the shared next_ prefix marks each counter as the next id or base to hand out
 /// in its register file, the shared vs_ prefix marks each flag as vertex-shader
 /// texture-fetch state, and the shared fs_ prefix marks each flag as
-/// fragment-shader texture or interpolation state.
+/// fragment-shader texture, interpolation or flat-varying state.
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "these bools are the independent flags of the C++ Isel context (is_fs, vs_has_tex, vs_vtf_on, vs_fetch_ready, fs_srd_ready, fs_mimg_ready, fs_has_tex and m0_ready), not mutually exclusive states, so a state-machine enum does not fit"
+    reason = "these bools are the independent flags of the C++ Isel context (is_fs, vs_has_tex, vs_vtf_on, vs_fetch_ready, fs_srd_ready, fs_mimg_ready, fs_has_tex, fs_flat_warned and m0_ready), not mutually exclusive states, so a state-machine enum does not fit"
 )]
 pub struct Isel {
     /// The next virtual VGPR temp id to hand out.
@@ -453,6 +454,9 @@ pub struct Isel {
     /// interpolation (a diffuse) is then fully deferred past the WQM epilogue
     /// and the MIMG, landing on v0.
     fs_has_tex: bool,
+    /// The flat-varying fetch line has been printed for this shader, the C++
+    /// `c.d1_fs_flat_warned` (`:238`).
+    fs_flat_warned: bool,
     /// The FS texture-coordinate interpolation defs, the C++ `c.tex_coord_defs`
     /// (`:237`). The textured-FS prologue registers the `load_interpolated_input`
     /// defs that feed the 2D coord through [`resolve_interp_def`], and
@@ -504,6 +508,7 @@ impl Default for Isel {
             fs_srd_ready: false,
             fs_mimg_ready: false,
             fs_has_tex: false,
+            fs_flat_warned: false,
             tex_coord_defs: Vec::new(),
             deferred_cmp_defs: Vec::new(),
             loop_uniform_defs: Vec::new(),
@@ -1460,12 +1465,9 @@ impl Isel {
         if !self.is_fs {
             return Err(Select::UnsupportedIntrinsic(intr.intrinsic));
         }
-        // D1: an FS flat load_input, a convergent varying nir_opt_varyings
-        // promoted to a flat slot, takes the eager p1/p2 and never the deferred
-        // path, the deferred results share v0 and p1 is only emitted at the
-        // load_interpolated_input consumer point, which does not hold for a flat
-        // load. The closed-source same-FS attr4 interpolation also lands first
-        // (p1 dw7-8 / p2 dw9-10, before the MIMG).
+        // D1: the deferred results share v0, so a flat load_input stays eager. The
+        // C++ comment (`:971-974`) says the closed compiler also puts its flat
+        // interpolation before the MIMG.
         let is_flat_load = intr.intrinsic == nir_intrinsic_op_nir_intrinsic_load_input;
         // A textured-FS interpolation that is not a texture coordinate is a
         // diffuse, fully deferred past the WQM epilogue and the MIMG.
@@ -1850,7 +1852,7 @@ impl Isel {
             });
             return Ok(());
         }
-        if let Some((cond, is_unsigned, is_float)) = cmp_cond_of(alu.op) {
+        if let Some((mut cond, is_unsigned, is_float)) = cmp_cond_of(alu.op) {
             // A compare whose sole consumer is a condition slot defers to that
             // consumer, which emits the v_cmp adjacent to it through
             // emit_mask_to_vcc, so the mask cannot be clobbered in between.
@@ -1862,10 +1864,10 @@ impl Isel {
             // nir_alu_src from the flexible array at the alu source offset, within
             // the alu allocation.
             let srcs = unsafe { alu.src.as_slice(2) };
-            let a = self
+            let mut a = self
                 .resolve_src(&srcs[0])
                 .ok_or(Select::UnsupportedAluOp(alu.op))?;
-            let b = self
+            let mut b = self
                 .resolve_src(&srcs[1])
                 .ok_or(Select::UnsupportedAluOp(alu.op))?;
             // A compare that does not defer lands in a fixed even SGPR pair from the
@@ -1877,6 +1879,9 @@ impl Isel {
                 // this arm is unreachable. It rejects defensively, no panic.
                 return Err(Select::RegisterExhausted);
             };
+            if cmp0_reg_policy() {
+                normalize_cmp_src0(&mut a, &mut b, &mut cond);
+            }
             self.emit_cmp_to(cond, cmp_domain(is_float, is_unsigned), a, b, dst);
             self.vals.push(ValEntry {
                 def: std::ptr::from_ref(&alu.def),
@@ -2739,8 +2744,9 @@ impl Isel {
     /// Route a `load_input` to the vertex-fetch or the interpolation path, the
     /// C++ `emit_load_input` (`lg1xx_aco_isel.cpp:1415`). A non-fragment stage
     /// fetches through [`Isel::emit_buffer_load`]. An FS `load_input` is a flat
-    /// varying (`nir_opt_varyings` promoted a convergent varying to a flat slot),
-    /// and [`Isel::emit_interp`] handles it under the [`FlatMode`] knob.
+    /// input. The shader declares it, it is a built-in, or `nir_opt_varyings`
+    /// promoted a convergent varying to it. [`Isel::emit_interp`] handles it in the
+    /// default [`FlatMode::Interp`].
     ///
     /// # Errors
     ///
@@ -2753,11 +2759,28 @@ impl Isel {
         // The pre-scan computes the attribute table for every stage, so an FS
         // LEGACY fetch has a populated table.
         match fs_flat_mode() {
-            FlatMode::Reject => Err(Select::UnsupportedIntrinsic(
-                nir_intrinsic_op_nir_intrinsic_load_input,
-            )),
+            FlatMode::Reject => {
+                lg1xx_log::stderr(format_args!(
+                    "lg1xx aco: D1-FS-FLAT-REJECT: FS load_input (flat varying) loc={} comp={} has no verified path (LG1XX_FS_FLAT_INTERP=reject)\n",
+                    nir::intrinsic_io_semantics_location(intr).unwrap_or(0),
+                    nir::intrinsic_component(intr).unwrap_or(0)
+                ));
+                Err(Select::UnsupportedIntrinsic(
+                    nir_intrinsic_op_nir_intrinsic_load_input,
+                ))
+            }
             FlatMode::Interp => self.emit_interp(intr),
-            FlatMode::Legacy => self.emit_buffer_load(intr),
+            FlatMode::Legacy => {
+                if !self.fs_flat_warned {
+                    self.fs_flat_warned = true;
+                    lg1xx_log::stderr(format_args!(
+                        "lg1xx aco: D1-FS-FLAT-VERTEX-FETCH: FS load_input (flat varying) loc={} comp={} routed to the VS vertex-fetch path (set LG1XX_FS_FLAT_INTERP=1 for the interp path)\n",
+                        nir::intrinsic_io_semantics_location(intr).unwrap_or(0),
+                        nir::intrinsic_component(intr).unwrap_or(0)
+                    ));
+                }
+                self.emit_buffer_load(intr)
+            }
         }
     }
 
@@ -3137,23 +3160,21 @@ impl Isel {
     /// branch rejects under `vs_vtf_on` until the VS-VTF slice lands it, a VS
     /// texture sample would otherwise fall through to this FS path, wrong for a
     /// vertex stage. The G-MultiTex branch (`fs_multi_tex`) lands with its slice.
-    /// The bias/lod texops (`txb`, `txl`) reject by default (R3-B), the
-    /// `LG1XX_ACO_TEXBIAS=degrade` opt-in lands later. Any other texop
-    /// (`txs`, `txf_lz`, `txg`, `lod`, ...) rejects too.
+    /// The bias/lod texops (`txb`, `txl`) reject by default (R3-B). With
+    /// `LG1XX_ACO_TEXBIAS=degrade` they sample at the implicit lod, without the
+    /// bias or lod operand. Any other texop (`txs`, `txf_lz`, `txg`, `lod`, ...)
+    /// rejects.
     ///
     /// # Errors
     ///
     /// [`Select::VsVtfNotLanded`] under `vs_vtf_on`, the VTF branch not landed.
-    /// [`Select::UnsupportedTexOp`] for a bias/lod or other unsupported texop, and
-    /// for a coord neither [`Isel::resolve_tex_coord`] nor the constant fallback
-    /// resolves, the C++ false returns.
+    /// [`Select::UnsupportedTexOp`] for a bias/lod texop without the degrade
+    /// policy, for any other unsupported texop, and for a coord neither
+    /// [`Isel::resolve_tex_coord`] nor the constant fallback resolves, the C++
+    /// false returns.
     fn emit_tex(&mut self, tex: &nir_tex_instr) -> Result<(), Select> {
-        // R3-B: txb (bias) and txl (explicit lod) have no isel path, the default
-        // rejects them. The degrade policy (sample at the implicit lod, dropping
-        // the bias/lod operand) waits, no closed-source MIMG bias sample exists
-        // yet. Other texops also reject. The bias_like split mirrors the C++
-        // if/else-if (lg1xx_aco_isel.cpp:1761) and is the scaffold the degrade
-        // policy lands in, both branches reject until then.
+        // R3-B: no closed-source MIMG bias sample exists yet, so txb (bias) and
+        // txl (explicit lod) have no exact path (lg1xx_aco_isel.cpp:120).
         let bias_like = tex.op == nir_texop_nir_texop_txb || tex.op == nir_texop_nir_texop_txl;
         if !bias_like && tex.op != nir_texop_nir_texop_tex && tex.op != nir_texop_nir_texop_txf {
             lg1xx_log::stderr(format_args!(
@@ -3168,10 +3189,15 @@ impl Isel {
             } else {
                 "txl"
             };
+            if !tex_bias_degrade_policy() {
+                lg1xx_log::stderr(format_args!(
+                    "[lg1xx-aco] unsupported tex op {name} (LG1XX_TEXBIAS_REJECT: bias/lod sampling not implemented; set LG1XX_ACO_TEXBIAS=degrade to sample at implicit lod)\n"
+                ));
+                return Err(Select::UnsupportedTexOp(tex.op));
+            }
             lg1xx_log::stderr(format_args!(
-                "[lg1xx-aco] unsupported tex op {name} (LG1XX_TEXBIAS_REJECT: bias/lod sampling not implemented; set LG1XX_ACO_TEXBIAS=degrade to sample at implicit lod)\n"
+                "[lg1xx-aco] tex {name} degraded to implicit-lod sample (LG1XX_TEXBIAS_DEGRADE: bias/lod operand dropped)\n"
             ));
-            return Err(Select::UnsupportedTexOp(tex.op));
         }
         // VS-VTF: the C++ takes the VTF MIMG path under vs_vtf_on
         // (lg1xx_aco_isel.cpp:1802), a branch this port has not landed. Letting
@@ -3187,9 +3213,10 @@ impl Isel {
         // the deferred p2 (all p1 before all p2) through
         // resolve_vgpr_operand's consumer, so by the time MIMG reads v2/v3 the J
         // term is accumulated.
-        // SAFETY: tex.src points at num_srcs nir_tex_src elements, and a tex or
-        // txf carries the coord at src[0], so the first element is in range. The
-        // C++ reads tex->src[0].src.ssa without a num_srcs check.
+        // SAFETY: tex.src points at num_srcs nir_tex_src elements, and a tex,
+        // txf, txb or txl has at least its coord source, so the first element is
+        // in range. The C++ reads tex->src[0].src.ssa without a num_srcs check,
+        // whatever its src_type is.
         let tex_src = unsafe { &*tex.src };
         // SAFETY: tex_src.src.ssa is either NULL, which as_ref yields None for,
         // or a pointer to the coord def the shader owns for as long as tex.
@@ -4956,9 +4983,7 @@ fn swap_cond(cond: u8) -> u8 {
 /// the C++ `normalize_cmp_src0` (`lg1xx_aco_isel.cpp:1959`). The phaseR hardware
 /// rule: an inline 0x80 in src0 is skipped. The swap is semantically equivalent
 /// (lt<->gt, le<->ge, eq/ne unchanged, NaN behavior identical). The deferred
-/// path calls this unconditionally. The non-deferred path only under
-/// `LG1XX_ACO_CMP0=reg`, which this port does not carry, so the non-deferred
-/// compare keeps its sources as resolved.
+/// path calls this always, the other one only under [`cmp0_reg_policy`].
 fn normalize_cmp_src0(a: &mut Operand, b: &mut Operand, cond: &mut u8) {
     let a_is_reg = matches!(a, Operand::Temp { .. } | Operand::Fixed { .. });
     let b_is_reg = matches!(b, Operand::Temp { .. } | Operand::Fixed { .. });
@@ -5352,6 +5377,30 @@ fn vs_tex_fetch_policy_from_value(raw: Option<&[u8]>) -> bool {
 fn barrier_policy() -> bool {
     let raw = std::env::var_os("LG1XX_ACO_BARRIER");
     barrier_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+}
+
+/// The pure parse of the `LG1XX_ACO_TEXBIAS` value, `None` when unset (`:128`).
+fn tex_bias_degrade_policy_from_value(raw: Option<&[u8]>) -> bool {
+    lg1xx_knobs::equals_literal(raw, "degrade")
+}
+
+/// The pure parse of the `LG1XX_ACO_CMP0` value, `None` when unset (`:146`).
+fn cmp0_reg_policy_from_value(raw: Option<&[u8]>) -> bool {
+    lg1xx_knobs::equals_literal(raw, "reg")
+}
+
+/// Whether a `txb` or `txl` samples at the implicit lod, the C++
+/// `tex_bias_degrade_policy` (`:125`).
+fn tex_bias_degrade_policy() -> bool {
+    let raw = std::env::var_os("LG1XX_ACO_TEXBIAS");
+    tex_bias_degrade_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
+}
+
+/// Whether a compare that does not defer moves a register into src0, the C++
+/// `cmp0_reg_policy` (`:143`).
+fn cmp0_reg_policy() -> bool {
+    let raw = std::env::var_os("LG1XX_ACO_CMP0");
+    cmp0_reg_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 /// The VS texture-fetch (VTF) policy, the C++ `vs_tex_fetch_policy` (`:180`).
@@ -8481,8 +8530,8 @@ mod tests {
 
     #[test]
     fn select_block_rejects_a_tex_instr() {
-        // select_block routes a tex instr to emit_tex, which rejects a txd (this
-        // slice emits only tex and txf) with its tex op, and the reject propagates.
+        // select_block routes a tex instr to emit_tex, which rejects a txd with
+        // its tex op, and the reject propagates.
         let b = block();
         let tex = tex_fixture(nir_texop_nir_texop_txd);
         wire_forward(&mut b.instr_list, &mut [&mut tex.instr.node]);
@@ -8642,6 +8691,34 @@ mod tests {
     }
 
     #[test]
+    fn tex_bias_degrade_policy_takes_only_the_exact_literal() {
+        assert!(tex_bias_degrade_policy_from_value(Some(b"degrade")));
+        for raw in [
+            None,
+            Some(&b""[..]),
+            Some(b"1"),
+            Some(b"DEGRADE"),
+            Some(b"degraded"),
+        ] {
+            assert!(!tex_bias_degrade_policy_from_value(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn cmp0_reg_policy_takes_only_the_exact_literal() {
+        assert!(cmp0_reg_policy_from_value(Some(b"reg")));
+        for raw in [
+            None,
+            Some(&b""[..]),
+            Some(b"1"),
+            Some(b"REG"),
+            Some(b"regs"),
+        ] {
+            assert!(!cmp0_reg_policy_from_value(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn emit_load_input_legacy_mode_fetches() {
         // With LG1XX_FS_FLAT_INTERP=0, an FS load_input takes the legacy escape
         // valve and routes to emit_buffer_load, the old vertex fetch, the C++
@@ -8665,7 +8742,9 @@ mod tests {
         c.vs_attr_srd.push(0);
         c.vs_attr_vaddr = VS_ATTR_VADDR_DEFAULT;
         let intr = load_input_fixture(0, 0);
+        assert!(!c.fs_flat_warned);
         assert_eq!(select_intrinsic(&mut c, intr), Ok(()));
+        assert!(c.fs_flat_warned);
         // The N=1 single-attribute fetch, not an interp: s_load, v_add, waitcnt,
         // buffer_load, waitcnt.
         let instrs = &c.prog.blocks[0].instructions;
@@ -9440,8 +9519,8 @@ mod tests {
 
     #[test]
     fn emit_tex_rejects_bias_and_lod() {
-        // R3-B: txb (bias) and txl (explicit lod) have no isel path, the default
-        // rejects them (lg1xx_aco_isel.cpp:1763), and so does a txd, which has no
+        // R3-B: txb (bias) and txl (explicit lod) reject by default
+        // (lg1xx_aco_isel.cpp:1763), and so does a txd, which has no
         // coord path in this slice. The coord is a real constant so dropping the
         // reject emits an MIMG and returns Ok, a clean failure of the Err assertion,
         // rather than reading a null coord.

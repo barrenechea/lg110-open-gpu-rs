@@ -746,6 +746,66 @@ static struct nir_shader *make_uniform_tex_phi_fs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+static struct nir_shader *make_txb_const_coord_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_vec4(&b, sample(&b, nir_texop_txb, nir_imm_float(&b, 0.25f)), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+/* Two selects read each compare, so neither compare defers to its consumer. */
+static struct nir_shader *make_compare_order_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *half = nir_imm_float(&b, 0.5f);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_def *above = nir_flt(&b, half, x);
+   nir_def *below = nir_fge(&b, one, x);
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(nir_bcsel(&b, above, x, half), 0),
+                      nir_get_scalar(nir_bcsel(&b, above, one, x), 0),
+                      nir_get_scalar(nir_bcsel(&b, below, x, one), 0),
+                      nir_get_scalar(nir_bcsel(&b, below, half, x), 0)),
+              VARYING_SLOT_POS);
+   return finish_shader(b);
+}
+
+static nir_def *load_flat_varying(nir_builder *b, unsigned base, unsigned component)
+{
+   nir_io_semantics sem = {};
+   sem.location = VARYING_SLOT_VAR0 + base;
+   sem.num_slots = 1;
+   return nir_load_input(b, 1, 32, nir_imm_int(b, 0), .base = (int)base,
+                         .component = component, .dest_type = nir_type_float32,
+                         .io_semantics = sem);
+}
+
+static struct nir_shader *make_flat_varying_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_scalar x = nir_get_scalar(load_flat_varying(&b, 0, 1), 0);
+   nir_scalar y = nir_get_scalar(load_flat_varying(&b, 1, 0), 0);
+   store_vec4(&b, vec4_of(&b, x, y, x, y), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_vertex_id_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_position(&b, nir_load_vertex_id(&b));
+   return finish_shader(b);
+}
+
+/* The uniform is SGPR temp 0 and the vertex id is VGPR temp 0. */
+static struct nir_shader *make_vertex_id_uniform_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *id = nir_load_vertex_id(&b);
+   store_position(&b, nir_fadd(&b, load_uniform(&b, 1, 0), id));
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
@@ -791,6 +851,17 @@ static const Fixture FIXTURES[] = {
    { "uniform-loop-copy-vs", MESA_SHADER_VERTEX, make_uniform_loop_copy_vs },
    { "tex-1d-const-fs", MESA_SHADER_FRAGMENT, make_tex_1d_const_fs },
    { "query-levels-fs", MESA_SHADER_FRAGMENT, make_query_levels_fs },
+   { "txb-degrade-fs", MESA_SHADER_FRAGMENT, make_txb_fs },
+   { "txl-degrade-fs", MESA_SHADER_FRAGMENT, make_txl_fs },
+   { "txb-degrade-const-coord-fs", MESA_SHADER_FRAGMENT, make_txb_const_coord_fs },
+   { "compare-order-vs", MESA_SHADER_VERTEX, make_compare_order_vs },
+   { "compare-order-reg-vs", MESA_SHADER_VERTEX, make_compare_order_vs },
+   { "flat-varying-fs", MESA_SHADER_FRAGMENT, make_flat_varying_fs },
+   { "flat-fetch-fs", MESA_SHADER_FRAGMENT, make_flat_varying_fs },
+   { "flat-reject-fs", MESA_SHADER_FRAGMENT, make_flat_varying_fs },
+   { "vertex-id-vs", MESA_SHADER_VERTEX, make_vertex_id_vs },
+   { "vertex-id-init-vs", MESA_SHADER_VERTEX, make_vertex_id_vs },
+   { "vertex-id-uniform-init-vs", MESA_SHADER_VERTEX, make_vertex_id_uniform_vs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

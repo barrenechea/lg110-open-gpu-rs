@@ -319,6 +319,123 @@
       "knobs": [],
       "name": "query-levels-fs",
       "sha256": "492d97d5b6a3362f7ae774fd418c26d5f2930ead9153fa9e56f8d4986ecbe862"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "txb-degrade-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_TEXBIAS",
+          "degrade"
+        ]
+      ],
+      "name": "txb-degrade-fs",
+      "sha256": "0f32adfbe2da91229b051954de78b6279e118a5cf79974c7884a3ad48938ef23"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "txl-degrade-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_TEXBIAS",
+          "degrade"
+        ]
+      ],
+      "name": "txl-degrade-fs",
+      "sha256": "0053885d372197d121d8becef87299ea4b4aff7c56a093469322f1c3f3564e8b"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "txb-degrade-const-coord-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_TEXBIAS",
+          "degrade"
+        ]
+      ],
+      "name": "txb-degrade-const-coord-fs",
+      "sha256": "1a1dffdf794aadd3412371774d877171efa6bdd4c399d45f352dbbc2cf3489b9"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "compare-order-vs.nirbin",
+      "knobs": [],
+      "name": "compare-order-vs",
+      "sha256": "63955e9a98af9da02a7218fa9c5d95ebfb9d9d6d045eaadbb3f531367c94c116"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "compare-order-reg-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_CMP0",
+          "reg"
+        ]
+      ],
+      "name": "compare-order-reg-vs",
+      "sha256": "493ec1f657f4b07935823845c37c4453683ceae3fca5af806be8217cea5ff16a"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "flat-varying-fs.nirbin",
+      "knobs": [],
+      "name": "flat-varying-fs",
+      "sha256": "ec2e4c4dac6b1724429c5fcf30a2eb799950c6c215b43dff3b91d69a41c960b2"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "flat-fetch-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_FS_FLAT_INTERP",
+          "0"
+        ]
+      ],
+      "name": "flat-fetch-fs",
+      "sha256": "4318a4360900fae2de3cdd2048f9d30f3097d7ebcce607c4130a44c89756dbb2"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "flat-reject-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_FS_FLAT_INTERP",
+          "reject"
+        ]
+      ],
+      "name": "flat-reject-fs",
+      "sha256": "6550d2e6145b879e23c87151017ec2c63d86546bb6c2ae793fecc1433cc7b814"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "vertex-id-vs.nirbin",
+      "knobs": [],
+      "name": "vertex-id-vs",
+      "sha256": "475d694f29de988bf084e18e3b4b45f52d8c43c024548e500fe7d91a791c3fbb"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "vertex-id-init-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_RA_UNDEF_TEMP",
+          "1"
+        ]
+      ],
+      "name": "vertex-id-init-vs",
+      "sha256": "fe736494caeb12aa3217d684207c98ea1de161698a0664507d72a304f0b59cef"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "vertex-id-uniform-init-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_RA_UNDEF_TEMP",
+          "1"
+        ]
+      ],
+      "name": "vertex-id-uniform-init-vs",
+      "sha256": "630e1ffe2f23b4ed1ee214455abd26311845e1283869ab8d69543ef13b2c5d9c"
     }
   ],
   "version": 1
