@@ -54,7 +54,7 @@ pub enum Opcode {
     SLoadDwordx8,
     /// SOP1. `dst` is scalar, `src[0]` is scalar or an immediate.
     SMovB32,
-    /// SOP1, a two-scalar move. The WQM prologue saves exec with it.
+    /// SOP1, a two-scalar move, for the WQM exec save and the mask copy.
     SMovB64,
     /// SOP1, the whole-quad-mode exec move.
     SWqmB64,
@@ -66,7 +66,7 @@ pub enum Opcode {
     /// SOP2, the scalarized boolean xor (0x150).
     SXorB32,
     SAndB64,
-    /// SOP2, `exec = exec & ~vcc`, the lane kill for `terminate_if` and discard
+    /// SOP2, `exec = exec & ~mask`, the lane kill for `terminate_if` and discard
     /// (0x153). The closed-source divergence convention is
     /// `s_and_b64 vcc,exec,vcc`.
     SAndn2B64,
@@ -135,10 +135,10 @@ pub enum Opcode {
     VCvtU32F32,
     VCvtI32F32,
     /// VOP3 cndmask. `LG1xx` cndmask is GCN-reversed: `dst = src2 ? src1 : src0`,
-    /// with src2 the VCC SGPR pair. isel places false in src0 and true in
-    /// src1.
+    /// with src2 the mask, VCC or an SGPR pair. isel places false in src0 and
+    /// true in src1.
     VCndmaskB32,
-    /// VOPC. `dst` is the SGPR pair the mask lands in, `aux[0]` is the VOPC
+    /// VOPC. `dst` is the mask, VCC or an SGPR pair, `aux[0]` is the VOPC
     /// condition code (lt=1, eq=2, le=3, gt=4, ne=5, ge=6), `aux[1]` is 1 for
     /// unsigned, `aux[2]` is the domain (0 = f32, 1 = i32, 2 = u32).
     VCmp,
@@ -208,8 +208,8 @@ impl Opcode {
     #[must_use]
     pub const fn dst_width(self) -> u32 {
         match self {
-            // SGPR pairs: v_cmp (the VCC mask), s_and_b64, s_mov_b64 (the WQM
-            // prologue saves exec), s_wqm_b64 (whole-quad exec), and the xy MUBUF
+            // SGPR pairs: v_cmp (the mask), s_and_b64, s_mov_b64 (the exec
+            // save, the mask copy), s_wqm_b64 (whole-quad exec), and the xy MUBUF
             // load.
             Self::VCmp
             | Self::SAndB64
@@ -234,7 +234,9 @@ impl Opcode {
     /// `lg1xx_aco_ra.cpp` and the duplicated `dump_src_width` in the C++ assembler.
     /// An SMEM load takes a 64-bit SGPR pair as its base (sbase) in slot 0, so
     /// the scan must reserve two SGPRs for it. The B64 ops read and write 64-bit
-    /// SGPR pairs on their scalar operands.
+    /// SGPR pairs on their scalar operands. As in the C++, the mask of an
+    /// `s_andn2_b64` or a `v_cndmask_b32` counts as 1, and the instruction that
+    /// writes a mask pair reserves both registers.
     #[must_use]
     pub const fn src_width(self, slot: usize) -> u32 {
         if slot == 0

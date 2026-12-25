@@ -417,6 +417,69 @@ const FIXTURES: &[Fixture] = &[
         reject_reason: None,
         stderr: "",
     },
+    Fixture {
+        name: "mask-forms-vs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-forms-pair-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "pair")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-forms-gpupair-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "gpupair")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-discard-fs",
+        attr_src_formats: &[],
+        knobs: &[],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-discard-pair-fs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "pair")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-pool-full-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "pair")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-pool-over-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "pair")],
+        reject_reason: Some("Select(RegisterExhausted)"),
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-pool-select-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "pair")],
+        reject_reason: Some("Select(UnsupportedAluOp(66))"),
+        stderr: "",
+    },
+    Fixture {
+        name: "mask-pool-discard-fs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_ACO_MASK", "pair")],
+        reject_reason: Some("Select(UnsupportedIntrinsic(936))"),
+        stderr: "",
+    },
 ];
 
 /// The dev env Mesa source and build trees, relative to the repo root.
@@ -973,6 +1036,15 @@ mod tests {
                 ("vertex-id-vs", "MESA_SHADER_VERTEX"),
                 ("vertex-id-init-vs", "MESA_SHADER_VERTEX"),
                 ("vertex-id-uniform-init-vs", "MESA_SHADER_VERTEX"),
+                ("mask-forms-vs", "MESA_SHADER_VERTEX"),
+                ("mask-forms-pair-vs", "MESA_SHADER_VERTEX"),
+                ("mask-forms-gpupair-vs", "MESA_SHADER_VERTEX"),
+                ("mask-discard-fs", "MESA_SHADER_FRAGMENT"),
+                ("mask-discard-pair-fs", "MESA_SHADER_FRAGMENT"),
+                ("mask-pool-full-vs", "MESA_SHADER_VERTEX"),
+                ("mask-pool-over-vs", "MESA_SHADER_VERTEX"),
+                ("mask-pool-select-vs", "MESA_SHADER_VERTEX"),
+                ("mask-pool-discard-fs", "MESA_SHADER_FRAGMENT"),
             ]
         );
     }

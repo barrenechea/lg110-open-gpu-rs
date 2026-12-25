@@ -806,6 +806,94 @@ static struct nir_shader *make_vertex_id_uniform_vs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+/* The compares over and under have more than one user, so they are stored. */
+static struct nir_shader *make_mask_forms_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = position_x(&b);
+   nir_def *half = nir_imm_float(&b, 0.5f);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_def *over = nir_flt(&b, half, x);
+   nir_def *under = nir_flt(&b, x, one);
+   nir_def *both = nir_iand(&b, over, under);
+   nir_def *deferred = nir_bcsel(&b, nir_fge(&b, half, x), x, one);
+   nir_def *stored = nir_fadd(&b, nir_bcsel(&b, over, half, x), nir_b2f32(&b, under));
+   nir_def *combined = nir_fadd(&b, nir_bcsel(&b, both, x, half), nir_b2f32(&b, both));
+   nir_def *signs = nir_fadd(&b, nir_fsign(&b, x), nir_isign(&b, x));
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(deferred, 0), nir_get_scalar(stored, 0),
+                      nir_get_scalar(combined, 0), nir_get_scalar(signs, 0)),
+              VARYING_SLOT_POS);
+   return finish_shader(b);
+}
+
+static nir_def *varying_x(nir_builder *b)
+{
+   nir_def *bary = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   return load_varying(b, bary, 0, 0, 1);
+}
+
+static struct nir_shader *make_mask_discard_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = varying_x(&b);
+   nir_def *half = nir_imm_float(&b, 0.5f);
+   nir_def *over = nir_flt(&b, half, x);
+   nir_def *under = nir_flt(&b, x, nir_imm_float(&b, 0.25f));
+   nir_terminate_if(&b, nir_fge(&b, half, x));
+   nir_terminate_if(&b, over);
+   nir_terminate_if(&b, nir_ior(&b, over, under));
+   nir_scalar s = nir_get_scalar(nir_bcsel(&b, under, x, half), 0);
+   store_vec4(&b, vec4_of(&b, s, s, s, s), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
+/* Each fsign takes two of the 42 mask pairs. */
+static nir_def *sign_chain(nir_builder *b, nir_def *x, unsigned count)
+{
+   for (unsigned i = 0; i < count; i++)
+      x = nir_fsign(b, x);
+   return x;
+}
+
+static nir_def *select_deferred(nir_builder *b, nir_def *x)
+{
+   return nir_bcsel(b, nir_flt(b, x, nir_imm_float(b, 0.5f)), x, nir_imm_float(b, 1.0f));
+}
+
+static struct nir_shader *make_mask_pool_full_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_position(&b, sign_chain(&b, position_x(&b), 21));
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_mask_pool_over_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_position(&b, sign_chain(&b, select_deferred(&b, position_x(&b)), 21));
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_mask_pool_select_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   store_position(&b, select_deferred(&b, sign_chain(&b, position_x(&b), 21)));
+   return finish_shader(b);
+}
+
+static struct nir_shader *make_mask_pool_discard_fs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = varying_x(&b);
+   nir_def *over = nir_flt(&b, nir_imm_float(&b, 0.5f), x);
+   nir_def *under = nir_flt(&b, x, nir_imm_float(&b, 0.25f));
+   nir_scalar s = nir_get_scalar(sign_chain(&b, x, 20), 0);
+   nir_terminate_if(&b, nir_ior(&b, over, under));
+   store_vec4(&b, vec4_of(&b, s, s, s, s), FRAG_RESULT_DATA0);
+   return finish_shader(b);
+}
+
 /* The seed fixtures, the same names the xtask manifest lists. A test pins the
  * two lists agree. */
 static const Fixture FIXTURES[] = {
@@ -862,6 +950,15 @@ static const Fixture FIXTURES[] = {
    { "vertex-id-vs", MESA_SHADER_VERTEX, make_vertex_id_vs },
    { "vertex-id-init-vs", MESA_SHADER_VERTEX, make_vertex_id_vs },
    { "vertex-id-uniform-init-vs", MESA_SHADER_VERTEX, make_vertex_id_uniform_vs },
+   { "mask-forms-vs", MESA_SHADER_VERTEX, make_mask_forms_vs },
+   { "mask-forms-pair-vs", MESA_SHADER_VERTEX, make_mask_forms_vs },
+   { "mask-forms-gpupair-vs", MESA_SHADER_VERTEX, make_mask_forms_vs },
+   { "mask-discard-fs", MESA_SHADER_FRAGMENT, make_mask_discard_fs },
+   { "mask-discard-pair-fs", MESA_SHADER_FRAGMENT, make_mask_discard_fs },
+   { "mask-pool-full-vs", MESA_SHADER_VERTEX, make_mask_pool_full_vs },
+   { "mask-pool-over-vs", MESA_SHADER_VERTEX, make_mask_pool_over_vs },
+   { "mask-pool-select-vs", MESA_SHADER_VERTEX, make_mask_pool_select_vs },
+   { "mask-pool-discard-fs", MESA_SHADER_FRAGMENT, make_mask_pool_discard_fs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

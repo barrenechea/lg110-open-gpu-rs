@@ -247,12 +247,14 @@ pub enum Select {
     /// An instruction type the walk does not handle, a call for example. The
     /// C++ `select_block` default case (`:3355`).
     UnsupportedInstrType(nir_instr_type),
-    /// An intrinsic the walk does not handle. The C++ `select_block` intrinsic
-    /// switch default (`:3332`).
+    /// An intrinsic the walk does not handle, the C++ `select_block` intrinsic
+    /// switch default (`:3332`), or one it rejects, a `terminate_if`
+    /// without a lane mask or a free pair for example.
     UnsupportedIntrinsic(nir_intrinsic_op),
     /// An ALU op the regular ALU path does not lower, an op the C++ `emit_alu`
-    /// (`:2356`) default arm rejects, or a source or component the regular path
-    /// or a lowering sequence cannot resolve to an operand.
+    /// (`:2356`) default arm rejects, a source or component the regular path or
+    /// a lowering sequence cannot resolve to an operand, or a `bcsel` or `b2f32`
+    /// whose condition is not a lane mask or finds the pair pool empty.
     UnsupportedAluOp(nir_op),
     /// A texture op `emit_tex` does not emit, a bias/lod sample (`txb`, `txl`)
     /// without the degrade policy for example, or a coord it cannot resolve
@@ -271,10 +273,10 @@ pub enum Select {
     /// for example by `Isel::constants_pass` when [`Isel::materialize_constants`]
     /// returns false, which `alloc_vgpr` or its `emit_const_body` causes when the
     /// virtual space runs out, by `Isel::emit_alu` when the mask-pair pool for a
-    /// compare that does not defer or the SGPR space for the loop-counter iadd
-    /// runs out, by the `bcsel` and `b2f32` selects when `alloc_vgpr` runs out of
-    /// virtual VGPR ids, and by the control-flow slice when a phi
-    /// pre-registration runs out. The list is illustrative, not exhaustive.
+    /// compare that does not defer, an `fsign` or an `isign`, or the SGPR space
+    /// for the loop-counter iadd runs out, by the `bcsel` and `b2f32` selects
+    /// when `alloc_vgpr` runs out of virtual VGPR ids, and by the control-flow
+    /// slice when a phi pre-registration runs out.
     RegisterExhausted,
 }
 
@@ -354,7 +356,7 @@ struct PendingInterp {
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "these bools are the independent flags of the C++ Isel context (is_fs, vs_has_tex, vs_vtf_on, vs_fetch_ready, fs_srd_ready, fs_mimg_ready, fs_has_tex, fs_flat_warned and m0_ready), not mutually exclusive states, so a state-machine enum does not fit"
+    reason = "these bools are the independent flags of the C++ Isel context (is_fs, vs_has_tex, vs_vtf_on, vs_fetch_ready, fs_srd_ready, fs_mimg_ready, fs_has_tex, fs_flat_warned, m0_ready and mask_in_pair), not mutually exclusive states, so a state-machine enum does not fit"
 )]
 pub struct Isel {
     /// The next virtual VGPR temp id to hand out.
@@ -363,6 +365,9 @@ pub struct Isel {
     next_sgpr: u32,
     /// The next even SGPR pair base in the mask-pair pool.
     next_mask_pair: u32,
+    /// Whether selects and discards read their mask from an SGPR pair in place of
+    /// VCC, the C++ `c.mask_in_pair` (`:219`).
+    mask_in_pair: bool,
     /// The program being built. The C++ `Isel` holds a `Program *` and hands
     /// blocks out by reference. This port owns the program and mutates the
     /// current block by index, the pattern `Program::add_block` documents.
@@ -487,6 +492,7 @@ impl Default for Isel {
             next_vgpr: 0,
             next_sgpr: 0,
             next_mask_pair: MASK_PAIR_POOL_BASE,
+            mask_in_pair: false,
             prog: Program::default(),
             cur_block: 0,
             is_fs: false,
@@ -776,9 +782,9 @@ impl Isel {
 
     /// Hand out the next fixed even SGPR pair for a lane mask, or `None` when
     /// the pool would exceed the encodable register bound. The register
-    /// allocator pre-colours both lanes of a `v_cmp` result, so no SSA temp can
-    /// alias them and the pair base stays even by construction, independent of
-    /// the allocator's unaligned free-run search. Ported from
+    /// allocator pre-colours both lanes of a `v_cmp` or `s_mov_b64` result, so
+    /// no SSA temp can alias them and the pair base stays even by construction,
+    /// independent of the allocator's unaligned free-run search. Ported from
     /// `lg1xx_aco_isel.cpp` `alloc_mask_pair` (`:330`).
     #[must_use]
     pub fn alloc_mask_pair(&mut self) -> Option<Operand> {
@@ -1656,13 +1662,12 @@ impl Isel {
     /// Materialize a boolean lane mask into a mask register and return it, the
     /// C++ `emit_mask_to_vcc` (`lg1xx_aco_isel.cpp:2085`). A deferred compare, a
     /// def in `deferred_cmp_defs`, emits its `v_cmp` here, adjacent to this
-    /// consumer, writing VCC. Any other condition must already be a cached SGPR
-    /// value, copied to VCC with `s_mov_b64`. A non-scalar condition rejects, it
-    /// never emits a wrong mask. The mask lands on VCC, the C++ `mask_operand`
-    /// default. The `LG1XX_ACO_MASK=pair` form, a fixed even SGPR pair, is a
-    /// deferred A/B knob that is byte-identical while off, so this port emits
-    /// VCC only. Returns `None` when the condition cannot resolve to a scalar
-    /// mask.
+    /// consumer, writing the register of [`Isel::mask_operand`]. Any other
+    /// condition must already be a cached SGPR value, copied there with
+    /// `s_mov_b64`. In the pair form a stored compare is its own mask and needs
+    /// no copy. A non-scalar condition rejects, it never emits a wrong mask.
+    /// Returns `None` when the condition cannot resolve to a scalar mask or the
+    /// pair pool is empty.
     fn emit_mask_to_vcc(&mut self, cond: &nir_def) -> Option<Operand> {
         let cond_ptr = std::ptr::from_ref(cond);
         let deferred = self
@@ -1683,7 +1688,7 @@ impl Isel {
             // Swapping the operands swaps the condition code (lt<->gt, le<->ge).
             let mut cond_code = cond_code;
             normalize_cmp_src0(&mut a, &mut b, &mut cond_code);
-            let mask = Operand::Special(SpecialReg::Vcc);
+            let mask = self.mask_operand()?;
             self.emit_cmp_to(cond_code, cmp_domain(is_float, is_unsigned), a, b, mask);
             return Some(mask);
         }
@@ -1692,20 +1697,32 @@ impl Isel {
             // A non-scalar condition: reject, never emit a wrong mask.
             return None;
         }
-        // A cached SGPR compare result copies to VCC with s_mov_b64, the SOP1
-        // two-scalar move. The pair-form reuse and the move to a fresh even pair
-        // are the LG1XX_ACO_MASK=pair branches, deferred with that knob.
+        let src = val_entry_operand(&cv, 0);
+        if self.mask_in_pair && matches!(src, Operand::Fixed { .. }) {
+            return Some(src);
+        }
+        let mask = self.mask_operand()?;
         let mv = self.append(Opcode::SMovB64);
-        mv.dst = Operand::Special(SpecialReg::Vcc);
-        mv.src[0] = val_entry_operand(&cv, 0);
-        Some(Operand::Special(SpecialReg::Vcc))
+        mv.dst = mask;
+        mv.src[0] = src;
+        Some(mask)
+    }
+
+    /// Return the register for the next mask, VCC or a new pair of the pool, the
+    /// C++ `mask_operand` (`lg1xx_aco_isel.cpp:2005`).
+    fn mask_operand(&mut self) -> Option<Operand> {
+        if self.mask_in_pair {
+            self.alloc_mask_pair()
+        } else {
+            Some(Operand::Special(SpecialReg::Vcc))
+        }
     }
 
     /// Whether `cond` can serve as a mask, a deferred compare or a condition
     /// already cached as an SGPR, the C++ `cond_is_mask`
     /// (`lg1xx_aco_isel.cpp:2142`). A deferred compare emits its `v_cmp` at the
     /// consumer through [`Isel::emit_mask_to_vcc`], and a cached SGPR condition
-    /// copies to VCC there, so both are legal masks.
+    /// becomes a mask there, so both are legal masks.
     #[must_use]
     fn cond_is_mask(&self, cond: &nir_def) -> bool {
         let cond_ptr = std::ptr::from_ref(cond);
@@ -1742,7 +1759,7 @@ impl Isel {
     /// (`lg1xx_aco_isel.cpp:2152`). It materializes the condition into a mask
     /// register through [`Isel::emit_mask_to_vcc`] and emits the `v_cndmask_b32`
     /// through [`Isel::emit_cndmask`], returning false when the condition is not
-    /// a mask.
+    /// a mask or the pair pool is empty.
     fn emit_select_vcc(
         &mut self,
         cond: &nir_def,
@@ -1761,9 +1778,11 @@ impl Isel {
     /// false_v`, the C++ `emit_cmp_select` (`lg1xx_aco_isel.cpp:2164`), used by
     /// the fsign and isign lowering sequences. It emits the `v_cmp` into the
     /// mask and the `v_cndmask_b32` over it through [`Isel::emit_cmp_to`] and
-    /// [`Isel::emit_cndmask`]. The C++ `mask_operand` picks VCC by default and a
-    /// fixed even SGPR pair only under the deferred `LG1XX_ACO_MASK=pair` knob,
-    /// which this port does not emit, so the mask is VCC and this cannot fail.
+    /// [`Isel::emit_cndmask`].
+    ///
+    /// # Errors
+    ///
+    /// [`Select::RegisterExhausted`] when the pair pool is empty.
     #[expect(
         clippy::too_many_arguments,
         reason = "the C++ emit_cmp_select (lg1xx_aco_isel.cpp:2164) takes seven parameters, this mirrors them one to one plus the receiver"
@@ -1777,10 +1796,11 @@ impl Isel {
         false_v: Operand,
         true_v: Operand,
         dst_temp: u32,
-    ) {
-        let mask = Operand::Special(SpecialReg::Vcc);
+    ) -> Result<(), Select> {
+        let mask = self.mask_operand().ok_or(Select::RegisterExhausted)?;
         self.emit_cmp_to(cond, domain, a, b, mask);
         self.emit_cndmask(mask, false_v, true_v, dst_temp);
+        Ok(())
     }
 
     /// Emit one ALU instruction, the C++ `emit_alu` (`lg1xx_aco_isel.cpp:2356`),
@@ -1808,10 +1828,10 @@ impl Isel {
     /// [`Select::UnsupportedAluOp`] for an unhandled op, an unresolvable source,
     /// and a `bcsel` or `b2f32` whose condition is not a mask or whose select
     /// fails to materialize, mapped the way the export path maps a resolve
-    /// failure, and [`Select::RegisterExhausted`] when the mask-pair pool, the
-    /// VGPR space the regular ALU path, the select arms and the lowering
-    /// sequences allocate from, or the SGPR space the loop-counter iadd and the
-    /// R3 boolean arm allocate from runs out.
+    /// failure, and [`Select::RegisterExhausted`] when the mask-pair pool for a
+    /// stored compare, an `fsign` or an `isign`, the VGPR space the regular ALU
+    /// path, the select arms and the lowering sequences allocate from, or the SGPR
+    /// space the loop-counter iadd and the R3 boolean arm allocate from runs out.
     #[expect(
         non_upper_case_globals,
         reason = "the NIR op constants come from bindgen and keep the C lowercase names, and the match arms mirror the C++ emit_alu op switch (lg1xx_aco_isel.cpp:2520 to :2865), so the pattern names stay lowercase to match both"
@@ -2069,7 +2089,7 @@ impl Isel {
     /// compare or a cached SGPR, or this rejects. NIR `bcsel(cond, a, b)` is
     /// `cond ? a : b`, so the false value `b` (src[2]) lands in the cndmask src0
     /// and the true value `a` (src[1]) in src1, the `LG1xx` cndmask
-    /// `dst = vcc ? src1 : src0`. A non-mask condition prints its construct to
+    /// `dst = mask ? src1 : src0`. A non-mask condition prints its construct to
     /// stderr, like the C++.
     fn emit_bcsel(&mut self, alu: &nir_alu_instr) -> Result<(), Select> {
         // SAFETY: a bcsel carries three sources, so as_slice(3) reads three
@@ -2435,7 +2455,7 @@ impl Isel {
             Operand::ImmI32(0),
             Operand::ImmF32(1.0),
             t1,
-        );
+        )?;
         self.emit_cmp_select(
             3,
             0,
@@ -2444,7 +2464,7 @@ impl Isel {
             Operand::ImmI32(0),
             Operand::ImmF32(1.0),
             t2,
-        );
+        )?;
         let dst = Operand::Temp {
             id: vidx,
             class: RegClass::Vgpr,
@@ -2491,7 +2511,7 @@ impl Isel {
             Operand::ImmI32(0),
             Operand::ImmI32(1),
             t1,
-        );
+        )?;
         self.emit_cmp_select(
             3,
             1,
@@ -2500,7 +2520,7 @@ impl Isel {
             Operand::ImmI32(0),
             Operand::ImmI32(-1),
             t2,
-        );
+        )?;
         let dst = Operand::Temp {
             id: vidx,
             class: RegClass::Vgpr,
@@ -3934,6 +3954,7 @@ pub fn select_nir(nir: &mut nir_shader, attr_src_formats: &[u32]) -> Result<Prog
     if c.is_fs && exp_done_last_mrt() {
         c.fs_last_mrt = fs_last_color_output(func_impl);
     }
+    c.mask_in_pair = mask_pair_policy();
 
     // The FS prologues before the main walk, the C++ order: the WQM prologue
     // (:3791), the textured/interp prologue (:3826). They emit the whole-quad
@@ -4872,11 +4893,11 @@ fn select_intrinsic(c: &mut Isel, intr: &nir_intrinsic_instr) -> Result<(), Sele
             c.emit_uniform_load(intr);
             Ok(())
         }
-        // The discard (C++ :3313), the NIR condition becomes a lane mask on
-        // VCC, then exec &= ~vcc, s_andn2_b64 (SOP2 0x153). A killed lane goes
+        // The discard (C++ :3313), the NIR condition becomes a lane mask,
+        // then exec &= ~mask, s_andn2_b64 (SOP2 0x153). A killed lane goes
         // inactive in the remaining instructions. The condition is usually a
         // divergent compare whose sole consumer is this terminate_if, so it
-        // defers and emit_mask_to_vcc emits the v_cmp to VCC here, adjacent to
+        // defers and emit_mask_to_vcc emits the v_cmp here, adjacent to
         // the kill, and the WQM epilogue's s_and_b64 (not a mov) keeps a killed
         // lane from reviving.
         nir_intrinsic_op_nir_intrinsic_terminate_if => {
@@ -4888,8 +4909,8 @@ fn select_intrinsic(c: &mut Isel, intr: &nir_intrinsic_instr) -> Result<(), Sele
                 return Err(Select::UnsupportedIntrinsic(intr.intrinsic));
             };
             let Some(mask) = c.emit_mask_to_vcc(cond) else {
-                // A condition that does not materialize to a scalar lane mask
-                // rejects the terminate_if, the C++ emit_mask_to_vcc false.
+                // A condition that is not a scalar lane mask, or an empty pair
+                // pool, rejects the terminate_if, the C++ emit_mask_to_vcc false.
                 return Err(Select::UnsupportedIntrinsic(intr.intrinsic));
             };
             let an = c.append(Opcode::SAndn2B64);
@@ -5379,6 +5400,11 @@ fn barrier_policy() -> bool {
     barrier_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
+/// The pure parse of the `LG1XX_ACO_MASK` value, `None` when unset (`:117`).
+fn mask_pair_policy_from_value(raw: Option<&[u8]>) -> bool {
+    lg1xx_knobs::equals_one_of(raw, &["pair", "gpupair"])
+}
+
 /// The pure parse of the `LG1XX_ACO_TEXBIAS` value, `None` when unset (`:128`).
 fn tex_bias_degrade_policy_from_value(raw: Option<&[u8]>) -> bool {
     lg1xx_knobs::equals_literal(raw, "degrade")
@@ -5387,6 +5413,13 @@ fn tex_bias_degrade_policy_from_value(raw: Option<&[u8]>) -> bool {
 /// The pure parse of the `LG1XX_ACO_CMP0` value, `None` when unset (`:146`).
 fn cmp0_reg_policy_from_value(raw: Option<&[u8]>) -> bool {
     lg1xx_knobs::equals_literal(raw, "reg")
+}
+
+/// Whether selects and discards read their mask from an SGPR pair in place of
+/// VCC, the C++ `mask_pair_policy` (`:114`).
+fn mask_pair_policy() -> bool {
+    let raw = std::env::var_os("LG1XX_ACO_MASK");
+    mask_pair_policy_from_value(raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes))
 }
 
 /// Whether a `txb` or `txl` samples at the implicit lod, the C++
@@ -7954,13 +7987,11 @@ mod tests {
     fn emit_cmp_select_emits_a_vcmp_and_cndmask_over_vcc() {
         // emit_cmp_select (C++ :2164) is the fsign/isign building block: a v_cmp
         // writing VCC, then a v_cndmask_b32 selecting the true and false values
-        // over VCC into the destination temp. The C++ mask_operand picks VCC by
-        // default, the pair form a deferred knob this port does not emit, so the
-        // mask is VCC and the cndmask src2 is VCC. Swapping the true and false
+        // over VCC into the destination temp. Swapping the true and false
         // values swaps src1 and src0, and dropping the v_cmp leaves the cndmask
         // over an unwritten mask.
         let mut c = ctx_with_block();
-        c.emit_cmp_select(
+        let selected = c.emit_cmp_select(
             6,
             0,
             Operand::Temp {
@@ -7972,6 +8003,7 @@ mod tests {
             Operand::ImmF32(1.0),
             1,
         );
+        assert_eq!(selected, Ok(()));
         let ins = &c.prog.blocks[0].instructions;
         assert_eq!(ins.len(), 2);
         assert_eq!(ins[0].opcode, Opcode::VCmp);
@@ -8701,6 +8733,22 @@ mod tests {
             Some(b"degraded"),
         ] {
             assert!(!tex_bias_degrade_policy_from_value(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn mask_pair_policy_takes_only_its_two_literals() {
+        assert!(mask_pair_policy_from_value(Some(b"pair")));
+        assert!(mask_pair_policy_from_value(Some(b"gpupair")));
+        for raw in [
+            None,
+            Some(&b""[..]),
+            Some(b"1"),
+            Some(b"vcc"),
+            Some(b"PAIR"),
+            Some(b"pairs"),
+        ] {
+            assert!(!mask_pair_policy_from_value(raw), "{raw:?}");
         }
     }
 

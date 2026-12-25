@@ -436,6 +436,104 @@
       ],
       "name": "vertex-id-uniform-init-vs",
       "sha256": "630e1ffe2f23b4ed1ee214455abd26311845e1283869ab8d69543ef13b2c5d9c"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-forms-vs.nirbin",
+      "knobs": [],
+      "name": "mask-forms-vs",
+      "sha256": "2cd812610fad1ec3a3911cc8d762f6cd2392fb3f1ce5dee02071755619695b45"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-forms-pair-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "mask-forms-pair-vs",
+      "sha256": "227f4d697c8f22e929cc3127128587fc9ddc5f84649e1df66438f5b49f7dc7f7"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-forms-gpupair-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "gpupair"
+        ]
+      ],
+      "name": "mask-forms-gpupair-vs",
+      "sha256": "e61190a8a1d1b432784cbfc67b725c6adeb34ecef086b367c46f8d0355a1cb2f"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-discard-fs.nirbin",
+      "knobs": [],
+      "name": "mask-discard-fs",
+      "sha256": "61bcebb66d90b0651d7cafa976ae71bfa571c8794b389b57b306a8d73f8eb8d5"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-discard-pair-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "mask-discard-pair-fs",
+      "sha256": "de86883fdd684ca3e6d5c215ee6e0c1c63137f9347fb996fb148f100214d2163"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-pool-full-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "mask-pool-full-vs",
+      "sha256": "143d006c1890c108bd001d2dc3cfd37b746f1de273fb1d47baf0c6f248bb1c32"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-pool-over-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "mask-pool-over-vs",
+      "sha256": "ea813970e583ecb8bb2c4e274c58116f4d34eb160e8c1f1e33703394a2c2f365"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-pool-select-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "mask-pool-select-vs",
+      "sha256": "e25c36bad401298eb51e9f840b4515976daddf59fb2520cd1d7d838850fa4776"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "mask-pool-discard-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_ACO_MASK",
+          "pair"
+        ]
+      ],
+      "name": "mask-pool-discard-fs",
+      "sha256": "45423ccaaed49b1a32c3d24ec27324c3a321f2597161dac2c7493d14cfc9e740"
     }
   ],
   "version": 1
