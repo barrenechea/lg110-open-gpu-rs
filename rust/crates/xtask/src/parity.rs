@@ -79,6 +79,12 @@ impl Fixture {
 const PIPE_FORMAT_R32G32B32_FLOAT: u32 = 23;
 const PIPE_FORMAT_R32G32_FLOAT: u32 = 22;
 
+const UNSUPPORTED_ALU_VS: Fixture = Fixture::printing(
+    "unsupported-alu-vs",
+    Some("Select(UnsupportedAluOp(86))"),
+    "[lg1xx-aco] unsupported ALU op: bitfield_reverse\n",
+);
+
 const FIXTURES: &[Fixture] = &[
     Fixture {
         name: "p4-trivial-vs",
@@ -130,11 +136,7 @@ const FIXTURES: &[Fixture] = &[
         Some("Select(UnsupportedTexOp(10))"),
         "[lg1xx-aco] unsupported tex op 0xa (LG1XX_TEXOP_REJECT)\n",
     ),
-    Fixture::printing(
-        "unsupported-alu-vs",
-        Some("Select(UnsupportedAluOp(86))"),
-        "[lg1xx-aco] unsupported ALU op: bitfield_reverse\n",
-    ),
+    UNSUPPORTED_ALU_VS,
     Fixture::printing(
         "bcsel-alu-cond-vs",
         Some("Select(UnsupportedAluOp(66))"),
@@ -627,6 +629,32 @@ const FIXTURES: &[Fixture] = &[
         knobs: &[("LG1XX_RA_WIDE_ALIAS_FIX", "Off")],
         reject_reason: None,
         stderr: "",
+    },
+    Fixture {
+        name: "dump-alu-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
+        knobs: &[("LG1XX_DUMP_IR", "0")],
+        reject_reason: None,
+        stderr: include_str!("../../../corpus/dump-alu-vs.stderr"),
+    },
+    Fixture {
+        name: "dump-uniform-if-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[("LG1XX_DUMP_IR", "1")],
+        reject_reason: None,
+        stderr: include_str!("../../../corpus/dump-uniform-if-vs.stderr"),
+    },
+    Fixture {
+        name: "dump-mask-discard-fs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_DUMP_IR", "")],
+        reject_reason: None,
+        stderr: include_str!("../../../corpus/dump-mask-discard-fs.stderr"),
+    },
+    Fixture {
+        name: "dump-unsupported-alu-vs",
+        knobs: &[("LG1XX_DUMP_IR", "1")],
+        ..UNSUPPORTED_ALU_VS
     },
 ];
 
@@ -1213,6 +1241,10 @@ mod tests {
                 ("ra-no-fallback-vs", "MESA_SHADER_VERTEX"),
                 ("wide-alias-off-vs", "MESA_SHADER_VERTEX"),
                 ("wide-alias-off-later-vs", "MESA_SHADER_VERTEX"),
+                ("dump-alu-vs", "MESA_SHADER_VERTEX"),
+                ("dump-uniform-if-vs", "MESA_SHADER_VERTEX"),
+                ("dump-mask-discard-fs", "MESA_SHADER_FRAGMENT"),
+                ("dump-unsupported-alu-vs", "MESA_SHADER_VERTEX"),
             ]
         );
     }

@@ -1120,6 +1120,10 @@ static const Fixture FIXTURES[] = {
    { "ra-no-fallback-vs", MESA_SHADER_VERTEX, make_ra_recovered_vs },
    { "wide-alias-off-vs", MESA_SHADER_VERTEX, make_uniform_reuse_vs },
    { "wide-alias-off-later-vs", MESA_SHADER_VERTEX, make_uniform_mvp_vs },
+   { "dump-alu-vs", MESA_SHADER_VERTEX, make_alu_vs },
+   { "dump-uniform-if-vs", MESA_SHADER_VERTEX, make_uniform_if_vs },
+   { "dump-mask-discard-fs", MESA_SHADER_FRAGMENT, make_mask_discard_fs },
+   { "dump-unsupported-alu-vs", MESA_SHADER_VERTEX, make_unsupported_alu_vs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

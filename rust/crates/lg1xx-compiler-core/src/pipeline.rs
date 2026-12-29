@@ -20,9 +20,6 @@
 //! and prints nothing, so `compile_program` returns a [`Result`] whose error
 //! names the failing stage. The scheduler and register allocation errors carry
 //! the C++ text as their `Display`, and `compile_nir` prints it.
-//!
-//! Deferred, recorded as a watch item: the `LG1XX_DUMP_IR` dump helpers
-//! (`dump_program`, `dump_operand`, `opcode_name`).
 
 use alloc::vec::Vec;
 

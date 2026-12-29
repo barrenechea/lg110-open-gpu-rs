@@ -9,17 +9,18 @@
 //! buffer and hands the caller a block the C side owns and releases with
 //! `free`.
 //!
-//! The C++ `LG1XX_DUMP_IR` stderr dump (`dump_program`, `dump_operand`,
-//! `opcode_name`) is not ported. It is a diagnostic and `RUST_PORT.md` 6.2
-//! defers it.
+//! Even an empty `LG1XX_DUMP_IR` or a value of `0` enables the dump before
+//! scheduling (`lg1xx_aco_pipeline.cpp:127-131`).
+
+use std::fmt;
 
 use lg1xx_compiler_core::asm::{AsmError, assemble};
-use lg1xx_compiler_core::ir::validate;
+use lg1xx_compiler_core::ir::{Opcode, Operand, Program, SpecialReg, validate};
 use lg1xx_compiler_core::ra::{
     AllocResult, RaError, RaOptions, allocate_registers_liveness, init_undef_temps,
 };
 use lg1xx_compiler_core::sched::{TempUseBeforeDef, schedule};
-use lg1xx_nir_bindings::generated::nir_shader;
+use lg1xx_nir_bindings::generated::{mesa_shader_stage_MESA_SHADER_VERTEX, nir_shader};
 
 use crate::isel::{Select, select_nir};
 
@@ -68,6 +69,9 @@ pub fn compile_nir(
     attr_src_formats: &[u32],
 ) -> Result<AllocResult, NirCompileError> {
     let mut selected = select_nir(nir, attr_src_formats).map_err(NirCompileError::Select)?;
+    if lg1xx_knobs::read("LG1XX_DUMP_IR") == Some(lg1xx_knobs::KnobValue::Bool(true)) {
+        dump_program(nir, &selected);
+    }
     if !validate(&selected) {
         return Err(NirCompileError::InvalidProgram);
     }
@@ -116,6 +120,73 @@ fn ra_options() -> RaOptions {
             .as_deref()
             .map(std::ffi::OsStr::as_encoded_bytes),
     )
+}
+
+fn opcode_name(op: Opcode) -> &'static str {
+    match op {
+        Opcode::SEndpgm => "s_endpgm",
+        Opcode::SWaitcnt => "s_waitcnt",
+        Opcode::SLoadDwordx4 => "s_load_dwordx4",
+        Opcode::SLoadDwordx8 => "s_load_dwordx8",
+        Opcode::SMovB32 => "s_mov_b32",
+        Opcode::SMovB64 => "s_mov_b64",
+        Opcode::SWqmB64 => "s_wqm_b64",
+        Opcode::SAndB64 => "s_and_b64",
+        Opcode::VMovB32 => "v_mov_b32",
+        Opcode::VAddU32 => "v_add_u32",
+        Opcode::VAddF32 => "v_add_f32",
+        Opcode::VSubF32 => "v_sub_f32",
+        Opcode::VMulF32 => "v_mul_f32",
+        Opcode::VMadF32 => "v_mad_f32",
+        Opcode::VFmaF32 => "v_fma_f32",
+        Opcode::Exp => "exp",
+        Opcode::BufferLoadFormatXy => "buffer_load_format_xy",
+        Opcode::BufferLoadFormatXyzw => "buffer_load_format_xyzw",
+        Opcode::ImageSample => "image_sample",
+        Opcode::InterpP1 => "interp_p1",
+        Opcode::InterpP2 => "interp_p2",
+        _ => "?",
+    }
+}
+
+struct IrOperand(Operand);
+
+impl fmt::Display for IrOperand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Operand::None => f.write_str("-"),
+            Operand::Temp { id, class } => write!(f, "{}{id}", class.letter()),
+            Operand::Fixed { phys, class } => write!(f, "F{}{phys}", class.letter()),
+            Operand::ImmI32(value) => write!(f, "i{value}"),
+            Operand::ImmF32(value) => write!(f, "f{value}"),
+            Operand::Special(reg) => f.write_str(match reg {
+                SpecialReg::M0 => "sp0",
+                SpecialReg::Vcc => "sp1",
+                SpecialReg::Exec => "sp2",
+                SpecialReg::Scc => "sp3",
+            }),
+        }
+    }
+}
+
+fn dump_program(nir: &nir_shader, program: &Program) {
+    let stage = if nir.info.stage() == mesa_shader_stage_MESA_SHADER_VERTEX {
+        "VS"
+    } else {
+        "FS"
+    };
+    lg1xx_log::stderr(format_args!("[dbg-ir] stage={stage}\n"));
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for (ii, ins) in block.instructions.iter().enumerate() {
+            let op = opcode_name(ins.opcode);
+            let dst = IrOperand(ins.dst);
+            let [s0, s1, s2, s3] = ins.src.map(IrOperand);
+            let [aux0, aux1, aux2, aux3] = ins.aux;
+            lg1xx_log::stderr(format_args!(
+                "  [{bi}.{ii}] {op} dst={dst} src0={s0} src1={s1} src2={s2} src3={s3} aux={aux0},{aux1},{aux2},{aux3}\n"
+            ));
+        }
+    }
 }
 
 /// Compile a NIR shader across the C ABI, the entry the Gallium driver calls.
@@ -241,6 +312,46 @@ mod tests {
         let b = block();
         wire_forward(&mut impl_.body, &mut [&mut b.cf_node.node]);
         nir
+    }
+
+    #[test]
+    fn dump_negative_integer() {
+        assert_eq!(IrOperand(Operand::ImmI32(-1)).to_string(), "i-1");
+    }
+
+    #[test]
+    fn dump_other_opcodes() {
+        for (op, expected) in [
+            (Opcode::SLoadDwordx8, "s_load_dwordx8"),
+            (Opcode::SWqmB64, "s_wqm_b64"),
+            (Opcode::SAndB64, "s_and_b64"),
+            (Opcode::VSubF32, "v_sub_f32"),
+            (Opcode::VMadF32, "v_mad_f32"),
+            (Opcode::VFmaF32, "v_fma_f32"),
+            (Opcode::ImageSample, "image_sample"),
+        ] {
+            assert_eq!(opcode_name(op), expected);
+        }
+    }
+
+    #[test]
+    fn dump_other_operands() {
+        let scc = IrOperand(Operand::Special(SpecialReg::Scc));
+        assert_eq!(scc.to_string(), "sp3");
+        let floats = [
+            (0.5, "f0.5"),
+            (-0.5, "f-0.5"),
+            (1.0, "f1"),
+            (-1.0, "f-1"),
+            (2.0, "f2"),
+            (-2.0, "f-2"),
+            (4.0, "f4"),
+            (-4.0, "f-4"),
+        ];
+        assert_eq!(floats.len(), crate::isel::INLINE_FLOAT_BITS.len());
+        for (value, expected) in floats {
+            assert_eq!(IrOperand(Operand::ImmF32(value)).to_string(), expected);
+        }
     }
 
     #[test]

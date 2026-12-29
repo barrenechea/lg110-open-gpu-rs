@@ -843,6 +843,59 @@
       ],
       "name": "wide-alias-off-later-vs",
       "sha256": "d410a7d81b2beb3f0accdeb3f3e56b89649962883026cb6d3885f6fc1e39b386"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "dump-alu-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_IR",
+          "0"
+        ]
+      ],
+      "name": "dump-alu-vs",
+      "sha256": "28b7bdcc6b20bdb694cfc15073b249029425285058c396918dc8216d93aae1a4"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "dump-uniform-if-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_IR",
+          "1"
+        ]
+      ],
+      "name": "dump-uniform-if-vs",
+      "sha256": "02c7f7aa1c4b1f25233dc555fbc667b00be5eeb24a1110908355e6c314452eb5"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "dump-mask-discard-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_IR",
+          ""
+        ]
+      ],
+      "name": "dump-mask-discard-fs",
+      "sha256": "6e16fa65dc671f1a6d9a75ef3e187dd882140a871df20ea0b7a070f86e8b4a4a"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "dump-unsupported-alu-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_IR",
+          "1"
+        ]
+      ],
+      "name": "dump-unsupported-alu-vs",
+      "sha256": "103c706eec6e6005f7c07e7a27eb810863f18390d090452dad6afc370a80dfc3"
     }
   ],
   "version": 1

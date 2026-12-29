@@ -18,7 +18,8 @@ pub enum RegClass {
 
 impl RegClass {
     /// The letter the C++ diagnostics put before a temp id.
-    pub(crate) const fn letter(self) -> char {
+    #[must_use]
+    pub const fn letter(self) -> char {
         match self {
             RegClass::Sgpr => 's',
             RegClass::Vgpr => 'v',

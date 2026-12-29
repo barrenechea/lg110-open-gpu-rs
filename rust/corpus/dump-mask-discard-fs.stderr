@@ -1,0 +1,18 @@
+[dbg-ir] stage=FS
+  [0.0] s_mov_b32 dst=sp0 src0=Fs9 src1=- src2=- src3=- aux=0,0,0,0
+  [0.1] interp_p1 dst=Fv2 src0=- src1=- src2=- src3=- aux=0,0,0,0
+  [0.2] interp_p2 dst=Fv2 src0=- src1=- src2=- src3=- aux=0,0,1,0
+  [0.3] ? dst=Fs18 src0=f0.5 src1=Fv2 src2=- src3=- aux=1,0,0,0
+  [0.4] s_mov_b32 dst=s0 src0=i1048576000 src1=- src2=- src3=- aux=0,0,0,0
+  [0.5] ? dst=Fs20 src0=Fv2 src1=s0 src2=- src3=- aux=1,0,0,0
+  [0.6] ? dst=sp1 src0=Fv2 src1=f0.5 src2=- src3=- aux=3,0,0,0
+  [0.7] ? dst=sp2 src0=sp2 src1=sp1 src2=- src3=- aux=0,0,0,0
+  [0.8] s_mov_b64 dst=sp1 src0=Fs18 src1=- src2=- src3=- aux=0,0,0,0
+  [0.9] ? dst=sp2 src0=sp2 src1=sp1 src2=- src3=- aux=0,0,0,0
+  [0.10] ? dst=s1 src0=Fs18 src1=Fs20 src2=- src3=- aux=0,0,0,0
+  [0.11] s_mov_b64 dst=sp1 src0=s1 src1=- src2=- src3=- aux=0,0,0,0
+  [0.12] ? dst=sp2 src0=sp2 src1=sp1 src2=- src3=- aux=0,0,0,0
+  [0.13] s_mov_b64 dst=sp1 src0=Fs20 src1=- src2=- src3=- aux=0,0,0,0
+  [0.14] ? dst=v3 src0=f0.5 src1=Fv2 src2=sp1 src3=- aux=0,0,0,0
+  [0.15] exp dst=- src0=v3 src1=v3 src2=v3 src3=v3 aux=0,15,1,1
+  [0.16] s_endpgm dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
