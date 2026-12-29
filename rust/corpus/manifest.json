@@ -896,6 +896,93 @@
       ],
       "name": "dump-unsupported-alu-vs",
       "sha256": "103c706eec6e6005f7c07e7a27eb810863f18390d090452dad6afc370a80dfc3"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "cfg-alu-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_IR",
+          "0"
+        ],
+        [
+          "LG1XX_DUMP_CFG",
+          "1"
+        ]
+      ],
+      "name": "cfg-alu-vs",
+      "sha256": "e077f55690750f2e48efae49ffb167e1533f159f5d89b9b9ff914ab87d07a639"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "cfg-uniform-if-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_CFG",
+          ""
+        ]
+      ],
+      "name": "cfg-uniform-if-vs",
+      "sha256": "ded4c0e85c7c5582f0750a02a659c44cab9208505122452d025f0c6967b25694"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "cfg-uniform-loop-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_CFG",
+          "0"
+        ]
+      ],
+      "name": "cfg-uniform-loop-vs",
+      "sha256": "30cf2bd96100691ec6fb28d7b5be183e0733b1329054c16af12280963af7f92d"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "cfg-mask-discard-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_CFG",
+          "1"
+        ]
+      ],
+      "name": "cfg-mask-discard-fs",
+      "sha256": "44c981f5a5ab773d7caea1b5d8b6fcec73303ea894bb60562f1c7f1f7075d480"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "cfg-uniform-coord-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_DUMP_CFG",
+          "1"
+        ]
+      ],
+      "name": "cfg-uniform-coord-fs",
+      "sha256": "03b6f01f329f418725903c49b87ce863633345d6c31d7f207c55eb15fa5ef2e2"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "cfg-ra-no-fallback-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_RA_FALLBACK",
+          "0x0"
+        ],
+        [
+          "LG1XX_DUMP_CFG",
+          "1"
+        ]
+      ],
+      "name": "cfg-ra-no-fallback-vs",
+      "sha256": "34551eaef8c49cda6ce557f2f89ccd53b705af521f50254506b5b6e0a59338ea"
     }
   ],
   "version": 1

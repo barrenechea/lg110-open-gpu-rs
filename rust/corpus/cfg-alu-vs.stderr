@@ -1,0 +1,54 @@
+[dbg-ir] stage=VS
+  [0.0] s_load_dwordx4 dst=Fs0 src0=Fs8 src1=- src2=- src3=- aux=0,0,0,0
+  [0.1] s_load_dwordx4 dst=Fs12 src0=Fs8 src1=- src2=- src3=- aux=16,0,0,0
+  [0.2] v_add_u32 dst=Fv7 src0=Fv0 src1=Fs10 src2=- src3=- aux=0,0,0,0
+  [0.3] s_waitcnt dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+  [0.4] buffer_load_format_xyzw dst=Fv0 src0=Fv0 src1=Fs0 src2=Fv7 src3=- aux=0,0,0,0
+  [0.5] s_waitcnt dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+  [0.6] buffer_load_format_xy dst=Fv3 src0=Fv3 src1=Fs12 src2=Fv7 src3=- aux=0,0,0,0
+  [0.7] s_waitcnt dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+  [0.8] v_mul_f32 dst=v0 src0=Fv0 src1=f0.5 src2=- src3=- aux=0,0,0,0
+  [0.9] s_mov_b32 dst=s0 src0=i1050253722 src1=- src2=- src3=- aux=0,0,0,0
+  [0.10] v_mul_f32 dst=v1 src0=Fv1 src1=s0 src2=- src3=- aux=0,0,0,0
+  [0.11] v_mul_f32 dst=v2 src0=Fv2 src1=f2 src2=- src3=- aux=0,0,0,0
+  [0.12] s_mov_b32 dst=s1 src0=i1060320051 src1=- src2=- src3=- aux=0,0,0,0
+  [0.13] v_mul_f32 dst=v3 src0=Fv3 src1=s1 src2=- src3=- aux=0,0,0,0
+  [0.14] s_mov_b32 dst=s2 src0=i1048576000 src1=- src2=- src3=- aux=0,0,0,0
+  [0.15] v_mul_f32 dst=v4 src0=Fv3 src1=s2 src2=- src3=- aux=0,0,0,0
+  [0.16] s_mov_b32 dst=s3 src0=i1077936128 src1=- src2=- src3=- aux=0,0,0,0
+  [0.17] v_mul_f32 dst=v5 src0=Fv4 src1=s3 src2=- src3=- aux=0,0,0,0
+  [0.18] s_mov_b32 dst=s4 src0=i1058642330 src1=- src2=- src3=- aux=0,0,0,0
+  [0.19] v_mul_f32 dst=v6 src0=Fv5 src1=s4 src2=- src3=- aux=0,0,0,0
+  [0.20] v_add_f32 dst=v7 src0=Fv3 src1=v4 src2=- src3=- aux=0,0,0,0
+  [0.21] v_add_f32 dst=v8 src0=Fv4 src1=v5 src2=- src3=- aux=0,0,0,0
+  [0.22] v_add_f32 dst=v9 src0=Fv5 src1=v6 src2=- src3=- aux=0,0,0,0
+  [0.23] exp dst=- src0=v0 src1=v1 src2=Fv2 src3=Fv3 aux=12,15,1,0
+  [0.24] s_waitcnt dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+  [0.25] exp dst=- src0=v8 src1=v7 src2=Fv4 src3=Fv5 aux=32,15,0,0
+  [0.26] s_endpgm dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] header nblocks=1 nsgpr=16 nvgpr=12
+[dbg-cfg] block b=0 off=0 words=24 term=fall top=- target=-1 imm16=0
+[dbg-cfg] insn b=0 i=0 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Fs0@s0 src0=Fs8@s8 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=1 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Fs12@s12 src0=Fs8@s8 src1=- src2=- src3=- aux=16,0,0,0
+[dbg-cfg] insn b=0 i=2 op=v_add_u32 dwdst=1 dws0=1 dws1=1 dst=Fv7@v7 src0=Fv0@v0 src1=Fs10@s10 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=3 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=4 op=buffer_load_format_xyzw dwdst=4 dws0=1 dws1=1 dst=Fv0@v0 src0=Fv0@v0 src1=Fs0@s0 src2=Fv7@v7 src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=5 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=6 op=buffer_load_format_xy dwdst=2 dws0=1 dws1=1 dst=Fv3@v3 src0=Fv3@v3 src1=Fs12@s12 src2=Fv7@v7 src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=7 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=8 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv0@v6 src0=Fv0@v0 src1=I3f000000 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=9 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts0@s4 src0=I3e99999a src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=10 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv1@v8 src0=Fv1@v1 src1=Ts0@s4 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=11 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv2@v9 src0=Fv2@v2 src1=I40000000 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=12 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts1@s4 src0=I3f333333 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=13 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv3@v9 src0=Fv3@v3 src1=Ts1@s4 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=14 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts2@s4 src0=I3e800000 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=15 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts3@s5 src0=I40400000 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=16 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts4@s6 src0=I3f19999a src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=17 op=v_mad_f32 dwdst=1 dws0=1 dws1=1 dst=Tv7@v9 src0=Fv3@v3 src1=Ts2@s4 src2=Fv3@v3 src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=18 op=v_mad_f32 dwdst=1 dws0=1 dws1=1 dst=Tv8@v10 src0=Fv4@v4 src1=Ts3@s5 src2=Fv4@v4 src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=19 op=v_mad_f32 dwdst=1 dws0=1 dws1=1 dst=Tv9@v11 src0=Fv5@v5 src1=Ts4@s6 src2=Fv5@v5 src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=20 op=exp dwdst=1 dws0=1 dws1=1 dst=- src0=Tv0@v6 src1=Tv1@v8 src2=Fv2@v2 src3=Fv3@v3 aux=12,15,1,0
+[dbg-cfg] insn b=0 i=21 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=22 op=exp dwdst=1 dws0=1 dws1=1 dst=- src0=Tv8@v10 src1=Tv7@v9 src2=Fv4@v4 src3=Fv5@v5 aux=32,15,0,0
+[dbg-cfg] insn b=0 i=23 op=s_endpgm dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0

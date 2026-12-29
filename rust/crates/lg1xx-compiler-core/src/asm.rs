@@ -28,16 +28,12 @@
 //! vcc, exec, scc). The register bound is the encoder's: `parse_reg` rejects a
 //! number at or above 0x67, surfaced as [`EncError::BadRegister`].
 //!
-//! Deferred, recorded as watch items. The C++ `LG1XX_DUMP_CFG` stderr CFG dump
-//! and `cfg_verify` structural check have no `no_std` stderr sink, so they are
-//! not ported. They only affect diagnostics, never the emitted words, and
-//! `ir::validate` is a lighter structural gate that checks id range and
-//! terminator legality, but not the reachability and last-block rules that
-//! `cfg_verify` checked. The typed
-//! `Aux` and `SsaRef` representation changes planned for the assembler are also
+//! The typed `Aux` and `SsaRef` representation changes planned for the assembler are
 //! deferred, because they are cross-cutting changes to the IR the committed
 //! scheduler and register allocator consume, and this port keeps the C++ raw
 //! `aux[0..4]` representation for byte-exact parity first.
+
+mod cfg;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -123,6 +119,16 @@ fn isa_special(s: SpecialReg) -> EncSpecialReg {
     }
 }
 
+fn temp_phys(alloc: &AllocResult, class: RegClass, id: u32) -> u32 {
+    // INFALLIBLE: a u32 temp id fits usize on both supported targets.
+    let idx = usize::try_from(id).unwrap_or(usize::MAX);
+    let map = match class {
+        RegClass::Sgpr => &alloc.sgpr,
+        RegClass::Vgpr => &alloc.vgpr,
+    };
+    map.get(idx).copied().unwrap_or(0)
+}
+
 /// Resolve an operand that must be a register to its physical [`Reg`], the
 /// typed counterpart of the C++ `reg_name`. A `Temp` reads the per-class
 /// physical map with the C++ bounds check (an out-of-range id falls back to 0),
@@ -136,15 +142,7 @@ fn resolve_reg(o: Operand, alloc: &AllocResult) -> Reg {
     match o {
         Operand::Special(s) => Reg::Special(isa_special(s)),
         Operand::Fixed { phys, class } => phys_reg(class, phys),
-        Operand::Temp { id, class } => {
-            // INFALLIBLE: a u32 temp id fits usize, so the fallback is unreachable.
-            let idx = usize::try_from(id).unwrap_or(usize::MAX);
-            let map = match class {
-                RegClass::Sgpr => &alloc.sgpr,
-                RegClass::Vgpr => &alloc.vgpr,
-            };
-            phys_reg(class, *map.get(idx).unwrap_or(&0))
-        }
+        Operand::Temp { id, class } => phys_reg(class, temp_phys(alloc, class, id)),
         Operand::None | Operand::ImmI32(_) | Operand::ImmF32(_) => Reg::Vgpr(0),
     }
 }
@@ -516,6 +514,20 @@ fn emit_instruction(ins: &Instruction, alloc: &AllocResult) -> Result<Inst, AsmE
 /// An [`AsmError`] naming the first instruction or branch that failed, or an
 /// [`EncError`] from the `lg1xx-isa` encoder.
 pub fn assemble(prog: &Program, alloc: &AllocResult, out: &mut Vec<u32>) -> Result<(), AsmError> {
+    assemble_with_cfg(prog, alloc, out, None)
+}
+
+/// Assemble as in [`assemble`] and optionally log the control flow graph on success.
+///
+/// # Errors
+///
+/// Returns the same errors as [`assemble`]. CFG warnings only go to `log`.
+pub fn assemble_with_cfg(
+    prog: &Program,
+    alloc: &AllocResult,
+    out: &mut Vec<u32>,
+    log: Option<&mut dyn FnMut(core::fmt::Arguments<'_>)>,
+) -> Result<(), AsmError> {
     // ---- Pass 1: measure. A branch terminator is always one word, and block
     // offsets are measured from the program's first word. The real encoder runs
     // here because a literal-bearing instruction has a variable length.
@@ -581,6 +593,9 @@ pub fn assemble(prog: &Program, alloc: &AllocResult, out: &mut Vec<u32>) -> Resu
         pc += 1;
     }
 
+    if let Some(log) = log {
+        cfg::dump(prog, alloc, &block_off, pc, log);
+    }
     Ok(())
 }
 
@@ -591,6 +606,8 @@ mod tests {
         Instruction, Opcode, Operand, Program, RegClass, SpecialReg, Term, Terminator,
     };
     use crate::ra::AllocResult;
+    use alloc::string::String;
+    use core::fmt::Write;
     use lg1xx_isa::encoder::EncError;
 
     fn empty_alloc() -> AllocResult {
@@ -608,6 +625,192 @@ mod tests {
         let _ = prog.add_block();
         prog.blocks[0].instructions.push(ins);
         prog
+    }
+
+    fn collect_cfg(prog: &Program, out: &mut Vec<u32>, log: &mut String) -> Result<(), AsmError> {
+        assemble_with_cfg(
+            prog,
+            &empty_alloc(),
+            out,
+            Some(&mut |line| log.write_fmt(line).expect("write CFG")),
+        )
+    }
+
+    #[test]
+    fn cfg_edges() {
+        let mut prog = Program::default();
+        let first = prog.add_block();
+        let _ = prog.add_block();
+        let last = prog.add_block();
+        prog.blocks[first].term = Terminator {
+            kind: Term::Branch,
+            opcode: Opcode::SBranch,
+            target: 0,
+        };
+        prog.blocks[last].term = Terminator {
+            kind: Term::CBranch,
+            opcode: Opcode::SCbranchScc1,
+            target: 0,
+        };
+
+        let mut out = vec![0xabad_1dea];
+        let mut silent = out.clone();
+        let mut log = String::new();
+        collect_cfg(&prog, &mut out, &mut log).expect("assemble with CFG");
+        assemble(&prog, &empty_alloc(), &mut silent).expect("assemble");
+        assert_eq!(out, silent);
+        assert_eq!(out, [0xabad_1dea, 0xe0ff_ff02, 0xe0ff_fe05]);
+        assert_eq!(
+            log,
+            "[dbg-cfg] header nblocks=3 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=0 term=branch top=s_branch target=0 imm16=-1\n\
+             [dbg-cfg] block b=1 off=1 words=0 term=fall top=- target=-1 imm16=0\n\
+             [dbg-cfg] block b=2 off=1 words=0 term=cbranch_scc1 top=s_cbranch_scc1 target=0 imm16=-2\n\
+             [dbg-cfg][verify] block 2 是 CBranch 但无 fall-through 后继\n\
+             [dbg-cfg][verify] block 1 不可达\n\
+             [dbg-cfg][verify] CFG 结构违规（见上）\n"
+        );
+    }
+
+    #[test]
+    fn cfg_wrapped_pc() {
+        let mut prog = Program::default();
+        let _ = prog.add_block();
+        let last = prog.add_block();
+        prog.blocks[last].term = Terminator {
+            kind: Term::Branch,
+            opcode: Opcode::SBranch,
+            target: 1,
+        };
+        let mut log = String::new();
+        cfg::dump(&prog, &empty_alloc(), &[0, u32::MAX], 0, &mut |line| {
+            log.write_fmt(line).expect("write CFG");
+        });
+        assert_eq!(
+            log,
+            "[dbg-cfg] header nblocks=2 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=0 term=fall top=- target=-1 imm16=0\n\
+             [dbg-cfg] block b=1 off=4294967295 words=0 term=branch top=s_branch target=1 imm16=-1\n"
+        );
+    }
+
+    #[test]
+    fn cfg_final_branch() {
+        let mut prog = Program::default();
+        for _ in 0..3 {
+            let b = prog.add_block();
+            prog.blocks[b].term = Terminator {
+                kind: Term::Branch,
+                opcode: Opcode::SBranch,
+                target: 0,
+            };
+        }
+        let mut mov = Instruction::new();
+        mov.opcode = Opcode::SMovB32;
+        mov.dst = sgpr(0);
+        mov.src[0] = Operand::ImmI32(0x0123_4567);
+        prog.blocks[2].instructions.push(mov);
+        let mut log = String::new();
+        collect_cfg(&prog, &mut Vec::new(), &mut log).expect("assemble final branch");
+        assert_eq!(
+            log,
+            "[dbg-cfg] header nblocks=3 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=0 term=branch top=s_branch target=0 imm16=-1\n\
+             [dbg-cfg] block b=1 off=1 words=0 term=branch top=s_branch target=0 imm16=-2\n\
+             [dbg-cfg] block b=2 off=2 words=1 term=branch top=s_branch target=0 imm16=-5\n\
+             [dbg-cfg] insn b=2 i=0 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Fs0@s0 src0=I01234567 src1=- src2=- src3=- aux=0,0,0,0\n\
+             [dbg-cfg][verify] block 1 不可达\n\
+             [dbg-cfg][verify] block 2 不可达\n\
+             [dbg-cfg][verify] CFG 结构违规（见上）\n"
+        );
+    }
+
+    #[test]
+    fn cfg_fall() {
+        let mut prog = Program::default();
+        let last = prog.add_block();
+        let mut out = Vec::new();
+        let mut log = String::new();
+        collect_cfg(&prog, &mut out, &mut log).expect("assemble empty block");
+        prog.blocks[last].instructions.push(Instruction {
+            opcode: Opcode::SBarrier,
+            ..Instruction::new()
+        });
+        collect_cfg(&prog, &mut out, &mut log).expect("assemble barrier");
+        assert_eq!(
+            log,
+            "[dbg-cfg] header nblocks=1 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=0 term=fall top=- target=-1 imm16=0\n\
+             [dbg-cfg] header nblocks=1 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=1 term=fall top=- target=-1 imm16=0\n\
+             [dbg-cfg] insn b=0 i=0 op=s_barrier dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0\n\
+             [dbg-cfg][verify] block 0 是最后一块但既不 fall-through 也不以 s_endpgm 结束\n\
+             [dbg-cfg][verify] CFG 结构违规（见上）\n"
+        );
+    }
+
+    #[test]
+    fn cfg_error() {
+        let mut bad_target = single_block(Instruction {
+            opcode: Opcode::SBarrier,
+            ..Instruction::new()
+        });
+        bad_target.blocks[0].term = Terminator {
+            kind: Term::Branch,
+            opcode: Opcode::SBranch,
+            target: 1,
+        };
+        let mut log = String::new();
+        let mut out = Vec::new();
+        assert_eq!(
+            collect_cfg(&bad_target, &mut out, &mut log),
+            Err(AsmError::BranchTargetOutOfRange(1))
+        );
+        assert_eq!(log, "");
+        let unsupported = single_block(Instruction {
+            opcode: Opcode::SCbranchScc0,
+            ..Instruction::new()
+        });
+        assert_eq!(
+            collect_cfg(&unsupported, &mut out, &mut log),
+            Err(AsmError::UnsupportedOpcode(Opcode::SCbranchScc0))
+        );
+        assert_eq!(log, "");
+    }
+
+    #[test]
+    fn cfg_summary() {
+        let mut prog = Program::default();
+        let mut out = Vec::new();
+        let mut log = String::new();
+        collect_cfg(&prog, &mut out, &mut log).expect("assemble empty program");
+        let first = prog.add_block();
+        prog.blocks[first].term = Terminator {
+            kind: Term::CBranch,
+            opcode: Opcode::SCbranchScc0,
+            target: 0,
+        };
+        collect_cfg(&prog, &mut out, &mut log).expect("assemble final conditional branch");
+        prog.blocks[first].term = Terminator {
+            kind: Term::Branch,
+            opcode: Opcode::SBranch,
+            target: 0,
+        };
+        let _ = prog.add_block();
+        collect_cfg(&prog, &mut out, &mut log).expect("assemble unreachable block");
+        assert_eq!(
+            log,
+            "[dbg-cfg] header nblocks=0 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] header nblocks=1 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=0 term=cbranch_scc0 top=s_cbranch_scc0 target=0 imm16=-1\n\
+             [dbg-cfg][verify] block 0 是 CBranch 但无 fall-through 后继\n\
+             [dbg-cfg][verify] CFG 结构违规（见上）\n\
+             [dbg-cfg] header nblocks=2 nsgpr=0 nvgpr=0\n\
+             [dbg-cfg] block b=0 off=0 words=0 term=branch top=s_branch target=0 imm16=-1\n\
+             [dbg-cfg] block b=1 off=1 words=0 term=fall top=- target=-1 imm16=0\n\
+             [dbg-cfg][verify] block 1 不可达\n\
+             [dbg-cfg][verify] CFG 结构违规（见上）\n"
+        );
     }
 
     #[test]

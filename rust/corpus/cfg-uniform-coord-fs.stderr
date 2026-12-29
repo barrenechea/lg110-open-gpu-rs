@@ -1,0 +1,30 @@
+[dbg-cfg] header nblocks=1 nsgpr=64 nvgpr=8
+[dbg-cfg] block b=0 off=0 words=28 term=fall top=- target=-1 imm16=0
+[dbg-cfg] insn b=0 i=0 op=s_mov_b64 dwdst=2 dws0=2 dws1=2 dst=Fs62@s62 src0=SPEC:exec src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=1 op=s_wqm_b64 dwdst=2 dws0=2 dws1=2 dst=SPEC:exec src0=SPEC:exec src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=2 op=s_load_dwordx8 dwdst=8 dws0=2 dws1=1 dst=Fs8@s8 src0=Fs6@s6 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=3 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Fs0@s0 src0=Fs6@s6 src1=- src2=- src3=- aux=48,0,0,0
+[dbg-cfg] insn b=0 i=4 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Ts0@s20 src0=Fs4@s4 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=5 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=6 op=s_and_b64 dwdst=2 dws0=2 dws1=2 dst=SPEC:exec src0=SPEC:exec src1=Fs62@s62 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=7 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=8 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Fs16@s16 src0=I00000000 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=9 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Fs16@s16 src0=SPEC:exec src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=10 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=If000f000 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=11 op=image_sample dwdst=1 dws0=1 dws1=1 dst=Ts0@s20 src0=Ts0@s20 src1=- src2=- src3=- aux=8,0,15,0
+[dbg-cfg] insn b=0 i=12 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=I0f000f00 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=13 op=image_sample dwdst=1 dws0=1 dws1=1 dst=Ts0@s20 src0=Ts0@s20 src1=- src2=- src3=- aux=8,0,15,0
+[dbg-cfg] insn b=0 i=14 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=I00f000f0 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=15 op=image_sample dwdst=1 dws0=1 dws1=1 dst=Ts0@s20 src0=Ts0@s20 src1=- src2=- src3=- aux=8,0,15,0
+[dbg-cfg] insn b=0 i=16 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=I000f000f src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=17 op=image_sample dwdst=1 dws0=1 dws1=1 dst=Ts0@s20 src0=Ts0@s20 src1=- src2=- src3=- aux=8,0,15,0
+[dbg-cfg] insn b=0 i=18 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=Fs16@s16 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=19 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=20 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Ts4@s20 src0=Fs4@s4 src1=- src2=- src3=- aux=16,0,0,0
+[dbg-cfg] insn b=0 i=21 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=22 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv0@v4 src0=Fv0@v0 src1=Ts4@s20 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=23 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv1@v5 src0=Fv1@v1 src1=Ts5@s21 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=24 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv2@v6 src0=Fv2@v2 src1=Ts6@s22 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=25 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv3@v7 src0=Fv3@v3 src1=Ts7@s23 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=26 op=exp dwdst=1 dws0=1 dws1=1 dst=- src0=Tv0@v4 src1=Tv1@v5 src2=Tv2@v6 src3=Tv3@v7 aux=0,15,1,1
+[dbg-cfg] insn b=0 i=27 op=s_endpgm dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0

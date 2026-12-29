@@ -1,0 +1,19 @@
+[dbg-cfg] header nblocks=1 nsgpr=22 nvgpr=3
+[dbg-cfg] block b=0 off=0 words=17 term=fall top=- target=-1 imm16=0
+[dbg-cfg] insn b=0 i=0 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=SPEC:m0 src0=Fs9@s9 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=1 op=interp_p1 dwdst=1 dws0=1 dws1=1 dst=Fv2@v2 src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=2 op=interp_p2 dwdst=1 dws0=1 dws1=1 dst=Fv2@v2 src0=- src1=- src2=- src3=- aux=0,0,1,0
+[dbg-cfg] insn b=0 i=3 op=v_cmp dwdst=2 dws0=1 dws1=1 dst=Fs18@s18 src0=I3f000000 src1=Fv2@v2 src2=- src3=- aux=1,0,0,0
+[dbg-cfg] insn b=0 i=4 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts0@s0 src0=I3e800000 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=5 op=v_cmp dwdst=2 dws0=1 dws1=1 dst=Fs20@s20 src0=Fv2@v2 src1=Ts0@s0 src2=- src3=- aux=1,0,0,0
+[dbg-cfg] insn b=0 i=6 op=v_cmp dwdst=2 dws0=1 dws1=1 dst=SPEC:vcc src0=Fv2@v2 src1=I3f000000 src2=- src3=- aux=3,0,0,0
+[dbg-cfg] insn b=0 i=7 op=op? dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=SPEC:exec src1=SPEC:vcc src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=8 op=s_mov_b64 dwdst=2 dws0=2 dws1=2 dst=SPEC:vcc src0=Fs18@s18 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=9 op=op? dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=SPEC:exec src1=SPEC:vcc src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=10 op=s_or_b32 dwdst=1 dws0=1 dws1=1 dst=Ts1@s0 src0=Fs18@s18 src1=Fs20@s20 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=11 op=s_mov_b64 dwdst=2 dws0=2 dws1=2 dst=SPEC:vcc src0=Ts1@s0 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=12 op=op? dwdst=1 dws0=1 dws1=1 dst=SPEC:exec src0=SPEC:exec src1=SPEC:vcc src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=13 op=s_mov_b64 dwdst=2 dws0=2 dws1=2 dst=SPEC:vcc src0=Fs20@s20 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=14 op=v_cndmask_b32 dwdst=1 dws0=1 dws1=1 dst=Tv3@v0 src0=I3f000000 src1=Fv2@v2 src2=SPEC:vcc src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=15 op=exp dwdst=1 dws0=1 dws1=1 dst=- src0=Tv3@v0 src1=Tv3@v0 src2=Tv3@v0 src3=Tv3@v0 aux=0,15,1,1
+[dbg-cfg] insn b=0 i=16 op=s_endpgm dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0

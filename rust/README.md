@@ -434,10 +434,12 @@ its details are in stderr. A crash or a nonzero exit is a mismatch, and the run
 still covers the other fixtures. The winsys gate uses a fake kernel. Neither
 result establishes parity for a full application on the GPU.
 
-Long stderr texts are in `rust/corpus/<name>.stderr`. On a mismatch the gate
-writes the raw C++ stderr to `rust/target/parity/<name>.stderr` on the build
-host. Pull that file, read it, and copy it to `rust/corpus/`. A new fixture with
-such a file needs an empty one first, since `include_str!` reads it at build time.
+On a mismatch the gate writes the raw C++ stderr to
+`rust/target/parity/<name>.stderr` on the build host. Pull and review that file.
+For long expected texts, follow the fixture's `include_str!` path in
+[`parity.rs`](crates/xtask/src/parity.rs) to the file under `rust/corpus/`.
+Several fixtures can share a file. Check each one before updating it.
+If a fixture needs a new file, create it empty before building the tool.
 
 ## Miri
 

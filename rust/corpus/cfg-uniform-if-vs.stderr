@@ -1,0 +1,41 @@
+[dbg-cfg] header nblocks=7 nsgpr=23 nvgpr=8
+[dbg-cfg] block b=0 off=0 words=12 term=cbranch_scc0 top=s_cbranch_scc0 target=2 imm16=6
+[dbg-cfg] insn b=0 i=0 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Fs0@s0 src0=Fs8@s8 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=1 op=v_add_u32 dwdst=1 dws0=1 dws1=1 dst=Fv0@v0 src0=Fv0@v0 src1=Fs10@s10 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=2 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=3 op=buffer_load_format_xyzw dwdst=4 dws0=1 dws1=1 dst=Fv0@v0 src0=Fv0@v0 src1=Fs0@s0 src2=Fv0@v0 src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=4 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=5 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Ts0@s11 src0=Fs4@s4 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=6 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=7 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Ts4@s15 src0=Fs4@s4 src1=- src2=- src3=- aux=16,0,0,0
+[dbg-cfg] insn b=0 i=8 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=9 op=s_load_dwordx4 dwdst=4 dws0=2 dws1=1 dst=Ts8@s19 src0=Fs4@s4 src1=- src2=- src3=- aux=32,0,0,0
+[dbg-cfg] insn b=0 i=10 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=0 i=11 op=s_cmp dwdst=1 dws0=1 dws1=1 dst=- src0=Ts0@s11 src1=I00000003 src2=- src3=- aux=4,0,0,0
+[dbg-cfg] block b=1 off=19 words=4 term=branch top=s_branch target=3 imm16=6
+[dbg-cfg] insn b=1 i=0 op=v_mul_f32 dwdst=1 dws0=1 dws1=1 dst=Tv2@v4 src0=Ts4@s15 src1=Ts4@s15 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=1 i=1 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts12@s6 src0=Ts4@s15 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=1 i=2 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv0@v5 src0=Ts4@s15 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=1 i=3 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv1@v4 src0=Tv2@v4 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] block b=2 off=25 words=5 term=fall top=- target=-1 imm16=0
+[dbg-cfg] insn b=2 i=0 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts12@s6 src0=Ts8@s19 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=2 i=1 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv0@v5 src0=Fv0@v0 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=2 i=2 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts13@s7 src0=I3e99999a src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=2 i=3 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv3@v6 src0=Ts13@s7 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=2 i=4 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv1@v4 src0=Tv3@v6 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] block b=3 off=31 words=1 term=cbranch_scc0 top=s_cbranch_scc0 target=5 imm16=2
+[dbg-cfg] insn b=3 i=0 op=s_cmp dwdst=1 dws0=1 dws1=1 dst=- src0=Ts4@s15 src1=I00000003 src2=- src3=- aux=4,0,0,0
+[dbg-cfg] block b=4 off=33 words=1 term=branch top=s_branch target=6 imm16=4
+[dbg-cfg] insn b=4 i=0 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv4@v6 src0=Ts12@s6 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] block b=5 off=35 words=3 term=fall top=- target=-1 imm16=0
+[dbg-cfg] insn b=5 i=0 op=s_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Ts14@s7 src0=I3f333333 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=5 i=1 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv5@v7 src0=Ts14@s7 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=5 i=2 op=v_mov_b32 dwdst=1 dws0=1 dws1=1 dst=Tv4@v6 src0=Tv5@v7 src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] block b=6 off=39 words=7 term=fall top=- target=-1 imm16=0
+[dbg-cfg] insn b=6 i=0 op=v_add_f32 dwdst=1 dws0=1 dws1=1 dst=Tv6@v7 src0=Fv0@v0 src1=Ts12@s6 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=6 i=1 op=v_add_f32 dwdst=1 dws0=1 dws1=1 dst=Tv7@v5 src0=Fv0@v0 src1=Tv0@v5 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=6 i=2 op=v_add_f32 dwdst=1 dws0=1 dws1=1 dst=Tv8@v4 src0=Fv0@v0 src1=Tv1@v4 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=6 i=3 op=v_add_f32 dwdst=1 dws0=1 dws1=1 dst=Tv9@v6 src0=Fv0@v0 src1=Tv4@v6 src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=6 i=4 op=exp dwdst=1 dws0=1 dws1=1 dst=- src0=Tv6@v7 src1=Tv7@v5 src2=Tv8@v4 src3=Tv9@v6 aux=12,15,1,0
+[dbg-cfg] insn b=6 i=5 op=s_waitcnt dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0
+[dbg-cfg] insn b=6 i=6 op=s_endpgm dwdst=1 dws0=1 dws1=1 dst=- src0=- src1=- src2=- src3=- aux=0,0,0,0

@@ -200,6 +200,35 @@ pub enum Opcode {
 }
 
 impl Opcode {
+    /// The opcode name shared by both dumps when the IR dump names this instruction.
+    #[must_use]
+    pub const fn ir_dump_name(self) -> Option<&'static str> {
+        match self {
+            Self::SEndpgm => Some("s_endpgm"),
+            Self::SWaitcnt => Some("s_waitcnt"),
+            Self::SLoadDwordx4 => Some("s_load_dwordx4"),
+            Self::SLoadDwordx8 => Some("s_load_dwordx8"),
+            Self::SMovB32 => Some("s_mov_b32"),
+            Self::SMovB64 => Some("s_mov_b64"),
+            Self::SWqmB64 => Some("s_wqm_b64"),
+            Self::SAndB64 => Some("s_and_b64"),
+            Self::VMovB32 => Some("v_mov_b32"),
+            Self::VAddU32 => Some("v_add_u32"),
+            Self::VAddF32 => Some("v_add_f32"),
+            Self::VSubF32 => Some("v_sub_f32"),
+            Self::VMulF32 => Some("v_mul_f32"),
+            Self::VMadF32 => Some("v_mad_f32"),
+            Self::VFmaF32 => Some("v_fma_f32"),
+            Self::Exp => Some("exp"),
+            Self::BufferLoadFormatXy => Some("buffer_load_format_xy"),
+            Self::BufferLoadFormatXyzw => Some("buffer_load_format_xyzw"),
+            Self::ImageSample => Some("image_sample"),
+            Self::InterpP1 => Some("interp_p1"),
+            Self::InterpP2 => Some("interp_p2"),
+            _ => None,
+        }
+    }
+
     /// The number of physical registers a defining instruction writes into its
     /// destination, 1 for a 32-bit result. The single source of dst width, it
     /// replaces the C++ `dst_width` table in `lg1xx_aco_ra.cpp` and the

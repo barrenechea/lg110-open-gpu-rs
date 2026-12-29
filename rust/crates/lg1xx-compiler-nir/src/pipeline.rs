@@ -9,13 +9,13 @@
 //! buffer and hands the caller a block the C side owns and releases with
 //! `free`.
 //!
-//! Even an empty `LG1XX_DUMP_IR` or a value of `0` enables the dump before
-//! scheduling (`lg1xx_aco_pipeline.cpp:127-131`).
+//! Both dumps accept any value, even `0` or an empty string. See `LG1XX_DUMP_IR`
+//! (`lg1xx_aco_pipeline.cpp:127`) and `LG1XX_DUMP_CFG` (`lg1xx_aco_assembler.cpp:758`).
 
 use std::fmt;
 
-use lg1xx_compiler_core::asm::{AsmError, assemble};
-use lg1xx_compiler_core::ir::{Opcode, Operand, Program, SpecialReg, validate};
+use lg1xx_compiler_core::asm::{AsmError, assemble_with_cfg};
+use lg1xx_compiler_core::ir::{Operand, Program, SpecialReg, validate};
 use lg1xx_compiler_core::ra::{
     AllocResult, RaError, RaOptions, allocate_registers_liveness, init_undef_temps,
 };
@@ -97,7 +97,10 @@ pub fn compile_nir(
             alloc.num_sgprs, alloc.num_vgprs
         ));
     }
-    assemble(&selected, &alloc, out).map_err(NirCompileError::Asm)?;
+    let enabled = lg1xx_knobs::read("LG1XX_DUMP_CFG") == Some(lg1xx_knobs::KnobValue::Bool(true));
+    let mut sink = lg1xx_log::stderr;
+    assemble_with_cfg(&selected, &alloc, out, enabled.then_some(&mut sink))
+        .map_err(NirCompileError::Asm)?;
     Ok(alloc)
 }
 
@@ -120,33 +123,6 @@ fn ra_options() -> RaOptions {
             .as_deref()
             .map(std::ffi::OsStr::as_encoded_bytes),
     )
-}
-
-fn opcode_name(op: Opcode) -> &'static str {
-    match op {
-        Opcode::SEndpgm => "s_endpgm",
-        Opcode::SWaitcnt => "s_waitcnt",
-        Opcode::SLoadDwordx4 => "s_load_dwordx4",
-        Opcode::SLoadDwordx8 => "s_load_dwordx8",
-        Opcode::SMovB32 => "s_mov_b32",
-        Opcode::SMovB64 => "s_mov_b64",
-        Opcode::SWqmB64 => "s_wqm_b64",
-        Opcode::SAndB64 => "s_and_b64",
-        Opcode::VMovB32 => "v_mov_b32",
-        Opcode::VAddU32 => "v_add_u32",
-        Opcode::VAddF32 => "v_add_f32",
-        Opcode::VSubF32 => "v_sub_f32",
-        Opcode::VMulF32 => "v_mul_f32",
-        Opcode::VMadF32 => "v_mad_f32",
-        Opcode::VFmaF32 => "v_fma_f32",
-        Opcode::Exp => "exp",
-        Opcode::BufferLoadFormatXy => "buffer_load_format_xy",
-        Opcode::BufferLoadFormatXyzw => "buffer_load_format_xyzw",
-        Opcode::ImageSample => "image_sample",
-        Opcode::InterpP1 => "interp_p1",
-        Opcode::InterpP2 => "interp_p2",
-        _ => "?",
-    }
 }
 
 struct IrOperand(Operand);
@@ -178,7 +154,7 @@ fn dump_program(nir: &nir_shader, program: &Program) {
     lg1xx_log::stderr(format_args!("[dbg-ir] stage={stage}\n"));
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, ins) in block.instructions.iter().enumerate() {
-            let op = opcode_name(ins.opcode);
+            let op = ins.opcode.ir_dump_name().unwrap_or("?");
             let dst = IrOperand(ins.dst);
             let [s0, s1, s2, s3] = ins.src.map(IrOperand);
             let [aux0, aux1, aux2, aux3] = ins.aux;
@@ -301,6 +277,7 @@ pub unsafe extern "C" fn lg1xx_aco_compile_nir(
 mod tests {
     use super::*;
     use crate::testutil::{block, entrypoint_shader, wire_forward};
+    use lg1xx_compiler_core::ir::Opcode;
     use lg1xx_nir_bindings::generated::nir_shader;
 
     /// A shader the walk selects into a single `s_endpgm`: an entrypoint whose
@@ -330,7 +307,7 @@ mod tests {
             (Opcode::VFmaF32, "v_fma_f32"),
             (Opcode::ImageSample, "image_sample"),
         ] {
-            assert_eq!(opcode_name(op), expected);
+            assert_eq!(op.ir_dump_name(), Some(expected));
         }
     }
 
