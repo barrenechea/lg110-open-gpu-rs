@@ -557,6 +557,77 @@ const FIXTURES: &[Fixture] = &[
         reject_reason: None,
         stderr: "[lg1xx-aco] G-MultiTex: 2 distinct FS tex unit(s) [0,2] -> per-unit SRD load (image +0x40u, sampler +0x40u+0x30) + one MIMG group per nir_tex; result pool v[4..v11]\n",
     },
+    Fixture {
+        name: "probe-scalar-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[("LG1XX_V0_PROBE", "1"), ("LG1XX_V0_PROBE_OFF", "0x1fc")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "probe-mask-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
+        knobs: &[
+            ("LG1XX_V0_PROBE", "yes"),
+            ("LG1XX_V0_PROBE_MODE", "mask"),
+            ("LG1XX_V0_PROBE_OFF", "4"),
+        ],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "probe-vtf-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
+        knobs: &[
+            ("LG1XX_VTF", "1"),
+            ("LG1XX_V0_PROBE", "1"),
+            ("LG1XX_V0_PROBE_MODE", "MASK"),
+        ],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "probe-off-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32_FLOAT],
+        knobs: &[("LG1XX_V0_PROBE", "0"), ("LG1XX_V0_PROBE_MODE", "mask")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "probe-flat-fs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_FS_FLAT_INTERP", "0"), ("LG1XX_V0_PROBE", "1")],
+        reject_reason: None,
+        stderr: "lg1xx aco: D1-FS-FLAT-VERTEX-FETCH: FS load_input (flat varying) loc=32 comp=1 routed to the VS vertex-fetch path (set LG1XX_FS_FLAT_INTERP=1 for the interp path)\n",
+    },
+    Fixture {
+        name: "probe-no-vgpr-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_V0_PROBE", "1"), ("LG1XX_V0_PROBE_MODE", "mask")],
+        reject_reason: Some("Select(RegisterExhausted)"),
+        stderr: "lg1xx aco: spill unsupported\n",
+    },
+    Fixture {
+        name: "ra-no-fallback-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_RA_FALLBACK", "0x0")],
+        reject_reason: Some("Ra"),
+        stderr: include_str!("../../../corpus/ra-no-fallback-vs.stderr"),
+    },
+    Fixture {
+        name: "wide-alias-off-vs",
+        attr_src_formats: &[],
+        knobs: &[("LG1XX_RA_WIDE_ALIAS_FIX", "Off")],
+        reject_reason: None,
+        stderr: "",
+    },
+    Fixture {
+        name: "wide-alias-off-later-vs",
+        attr_src_formats: &[PIPE_FORMAT_R32G32B32_FLOAT],
+        knobs: &[("LG1XX_RA_WIDE_ALIAS_FIX", "Off")],
+        reject_reason: None,
+        stderr: "",
+    },
 ];
 
 /// The dev env Mesa source and build trees, relative to the repo root.
@@ -1133,6 +1204,15 @@ mod tests {
                 ("multitex-unit-range-fs", "MESA_SHADER_FRAGMENT"),
                 ("multitex-1d-const-fs", "MESA_SHADER_FRAGMENT"),
                 ("multitex-leg-fs", "MESA_SHADER_FRAGMENT"),
+                ("probe-scalar-vs", "MESA_SHADER_VERTEX"),
+                ("probe-mask-vs", "MESA_SHADER_VERTEX"),
+                ("probe-vtf-vs", "MESA_SHADER_VERTEX"),
+                ("probe-off-vs", "MESA_SHADER_VERTEX"),
+                ("probe-flat-fs", "MESA_SHADER_FRAGMENT"),
+                ("probe-no-vgpr-vs", "MESA_SHADER_VERTEX"),
+                ("ra-no-fallback-vs", "MESA_SHADER_VERTEX"),
+                ("wide-alias-off-vs", "MESA_SHADER_VERTEX"),
+                ("wide-alias-off-later-vs", "MESA_SHADER_VERTEX"),
             ]
         );
     }

@@ -690,6 +690,159 @@
       ],
       "name": "multitex-leg-fs",
       "sha256": "1e7f4e39c8c0bed8c27092bcc8b72137501e212be0e5764842e51b3e7c92ea00"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "probe-scalar-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_V0_PROBE",
+          "1"
+        ],
+        [
+          "LG1XX_V0_PROBE_OFF",
+          "0x1fc"
+        ]
+      ],
+      "name": "probe-scalar-vs",
+      "sha256": "b2211e4817c13a8ebe5abce806732cf311ee90bebe9a003f20a9cd747c6e7d56"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "probe-mask-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_V0_PROBE",
+          "yes"
+        ],
+        [
+          "LG1XX_V0_PROBE_MODE",
+          "mask"
+        ],
+        [
+          "LG1XX_V0_PROBE_OFF",
+          "4"
+        ]
+      ],
+      "name": "probe-mask-vs",
+      "sha256": "ceb04f89b6c957689bd65889c5ec04916c8ca91e0d73d7bf9cbed8b4c55296a0"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "probe-vtf-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_VTF",
+          "1"
+        ],
+        [
+          "LG1XX_V0_PROBE",
+          "1"
+        ],
+        [
+          "LG1XX_V0_PROBE_MODE",
+          "MASK"
+        ]
+      ],
+      "name": "probe-vtf-vs",
+      "sha256": "0657663440a8588ff42f1827fe77e7e230fa1abbafcea6322003b94cc3806ae0"
+    },
+    {
+      "attr_src_formats": [
+        23,
+        22
+      ],
+      "blob": "probe-off-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_V0_PROBE",
+          "0"
+        ],
+        [
+          "LG1XX_V0_PROBE_MODE",
+          "mask"
+        ]
+      ],
+      "name": "probe-off-vs",
+      "sha256": "850c6bc8245737b4be06f4bb660dd37e59d0f7afc515bc64a564fe10488045fb"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "probe-flat-fs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_FS_FLAT_INTERP",
+          "0"
+        ],
+        [
+          "LG1XX_V0_PROBE",
+          "1"
+        ]
+      ],
+      "name": "probe-flat-fs",
+      "sha256": "962bf8c84b77e448bf4a2ed3794ca92cd712d575db5ea8ed48fedbf219a2de9b"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "probe-no-vgpr-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_V0_PROBE",
+          "1"
+        ],
+        [
+          "LG1XX_V0_PROBE_MODE",
+          "mask"
+        ]
+      ],
+      "name": "probe-no-vgpr-vs",
+      "sha256": "0a58d184aaaa7e98eb4716b4ef6df6179e4a5ec7a52ec3b3d583a6ec0d591673"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "ra-no-fallback-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_RA_FALLBACK",
+          "0x0"
+        ]
+      ],
+      "name": "ra-no-fallback-vs",
+      "sha256": "89b69204eeafc0d6b3547efd44972e01b3b010ad19cfd339d7268a982a9c3076"
+    },
+    {
+      "attr_src_formats": [],
+      "blob": "wide-alias-off-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_RA_WIDE_ALIAS_FIX",
+          "Off"
+        ]
+      ],
+      "name": "wide-alias-off-vs",
+      "sha256": "318c89e89d24a65f90af5e41d36d32cb13fc788728ac72a6d70da8cd00227620"
+    },
+    {
+      "attr_src_formats": [
+        23
+      ],
+      "blob": "wide-alias-off-later-vs.nirbin",
+      "knobs": [
+        [
+          "LG1XX_RA_WIDE_ALIAS_FIX",
+          "Off"
+        ]
+      ],
+      "name": "wide-alias-off-later-vs",
+      "sha256": "d410a7d81b2beb3f0accdeb3f3e56b89649962883026cb6d3885f6fc1e39b386"
     }
   ],
   "version": 1

@@ -218,6 +218,15 @@ const VS_VTF_RESULT_VGPR: u32 = 20;
 /// texture descriptors. Ported from `lg1xx_aco_isel.cpp:3942`.
 const VS_VTF_MASK_PAIR_POOL_BASE: u32 = 32;
 
+/// Where the `LG1XX_V0_PROBE` buffer descriptor lands, s[16:19], and its offset
+/// in the attribute descriptor table. Ported from `lg1xx_aco_isel.cpp:1149` and
+/// `:1151`.
+const VS_PROBE_SRD_SGPR: u32 = 16;
+const VS_PROBE_SRD_OFFSET: u32 = 0x30;
+/// The bits of the vertex id that index the probe buffer in mask mode. Ported
+/// from `lg1xx_aco_isel.cpp:1155`.
+const VS_PROBE_INDEX_MASK: u32 = 0x3FF;
+
 /// The number of texture units, `kMaxTexUnits` (`lg1xx_aco_isel.cpp:97`).
 const MAX_TEX_UNITS: u32 = 8;
 /// The first register of the results under `LG1XX_MULTITEX_UNITS`, four for each
@@ -362,6 +371,16 @@ struct PendingInterp {
     p1_emitted: bool,
 }
 
+/// What the `LG1XX_V0_PROBE` store writes, the C++ `c.vs_v0_probe` and
+/// `c.vs_v0_probe_mask` (`lg1xx_aco_isel.cpp:233`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V0Probe {
+    /// v0 to one place of the probe buffer.
+    Scalar { offset: u32 },
+    /// v0 to the element that its low bits select.
+    Mask,
+}
+
 /// The isel compilation context: the virtual temp allocation state and the
 /// per-shader state the walk carries. The field names mirror the C++ `Isel`
 /// members (`lg1xx_aco_isel.cpp:216`, `:217`, `:222` for the next_ counters,
@@ -434,6 +453,8 @@ pub struct Isel {
     /// (`:232`). `emit_buffer_load` emits the SRD loads and buffer loads only
     /// on the first call, then registers each dest.
     vs_fetch_ready: bool,
+    /// The v0 probe of a vertex shader, `None` when `LG1XX_V0_PROBE` is off.
+    vs_v0_probe: Option<V0Probe>,
     /// The constant pool, the C++ `c.consts` (`:272`). `count_constants` fills
     /// it from the `store_output` channels and `materialize_constants` turns it
     /// into `v_mov`/`v_mul` moves. The export slice wires both into the walk,
@@ -455,8 +476,7 @@ pub struct Isel {
     vals: Vec<ValEntry>,
     /// The FS interpolations whose `v_interp_p2` is still pending, the C++
     /// `c.pending_interps` (`:275`). The eager path emits p1 during the walk and
-    /// pushes here, [`Isel::flush_interp_p2`] emits the p2 at a consumer. The
-    /// textured-FS diffuse deferral lands with the textures slice.
+    /// pushes here, [`Isel::flush_interp_p2`] emits the p2 at a consumer.
     pending_interps: Vec<PendingInterp>,
     /// The FS interpolation parameter register `m0` has been loaded once, the
     /// C++ `c.m0_ready` (`:223`). [`Isel::emit_m0_setup`] emits
@@ -528,6 +548,7 @@ impl Default for Isel {
             vs_attr_srd: Vec::new(),
             vs_attr_vaddr: VS_ATTR_VADDR_DEFAULT,
             vs_fetch_ready: false,
+            vs_v0_probe: None,
             consts: Vec::new(),
             sgpr_consts: Vec::new(),
             vals: Vec::new(),
@@ -3656,6 +3677,61 @@ impl Isel {
         }
     }
 
+    /// Store v0 to the probe buffer before anything can overwrite it, the C++
+    /// `T-V0-PROBE` block (`lg1xx_aco_isel.cpp:1147`).
+    ///
+    /// # Errors
+    ///
+    /// [`Select::RegisterExhausted`] when mask mode has no register left for the
+    /// constant or the index.
+    fn emit_v0_probe(&mut self, probe: V0Probe) -> Result<(), Select> {
+        let vertex_id = Operand::Fixed {
+            phys: VS_VERTEX_ID_VGPR,
+            class: RegClass::Vgpr,
+        };
+        let srd = Operand::Fixed {
+            phys: VS_PROBE_SRD_SGPR,
+            class: RegClass::Sgpr,
+        };
+
+        let load = self.append(Opcode::SLoadDwordx4);
+        load.dst = srd;
+        load.src[0] = Operand::Fixed {
+            phys: VS_VBO_SRD_SGPR,
+            class: RegClass::Sgpr,
+        };
+        load.aux[0] = VS_PROBE_SRD_OFFSET;
+        self.append(Opcode::SWaitcnt).aux[0] = 0;
+
+        let (opcode, address, offset) = match probe {
+            V0Probe::Scalar { offset } => (Opcode::BufferStoreDword, vertex_id, offset),
+            V0Probe::Mask => {
+                let mask = self
+                    .materialize_const_vgpr(VS_PROBE_INDEX_MASK)
+                    .ok_or(Select::RegisterExhausted)?;
+                let index = Operand::Temp {
+                    id: self.alloc_vgpr().ok_or(Select::RegisterExhausted)?,
+                    class: RegClass::Vgpr,
+                };
+                let and = self.append(Opcode::VAndB32);
+                and.dst = index;
+                and.src[0] = Operand::Temp {
+                    id: mask,
+                    class: RegClass::Vgpr,
+                };
+                and.src[1] = vertex_id;
+                (Opcode::BufferStoreFormatX, index, 0)
+            }
+        };
+        let store = self.append(opcode);
+        store.src[0] = vertex_id;
+        store.src[1] = srd;
+        store.src[2] = address;
+        store.aux[0] = offset;
+        self.append(Opcode::SWaitcnt).aux[0] = 0;
+        Ok(())
+    }
+
     /// Emit the VS vertex fetch for a `load_input` and register its result, the
     /// C++ `emit_buffer_load` (`lg1xx_aco_isel.cpp:1134`). The fetch prologue
     /// (the SRD loads and the buffer loads) emits once behind `vs_fetch_ready`,
@@ -3663,22 +3739,14 @@ impl Isel {
     /// `vs_attr_vbase(base) + component`. The single-attribute path (`:1180`)
     /// is the byte-critical closed-source `vs_text.bin` reference, and the
     /// multi-attribute path (`:1215`) is the desktop 2attr layout with the SRD
-    /// chain, the VADDR materialization and the serialization rule. The
-    /// `T-V0-PROBE` diagnostic block (`:1139` to `:1179`) is deferred, default
-    /// off.
+    /// chain, the VADDR materialization and the serialization rule.
     ///
     /// # Errors
     ///
-    /// Infallible for a valid shader, the C++ has no failure return on this path
-    /// once the deferred probe block is excluded. The `Result` keeps the shape
-    /// the caller propagates.
+    /// The [`Isel::emit_v0_probe`] reject.
     #[expect(
         clippy::too_many_lines,
         reason = "a faithful port of the C++ emit_buffer_load (lg1xx_aco_isel.cpp:1134), the byte-critical N=1 single-attribute path and the N>=2 desktop multi-attribute path share the vs_fetch_ready guard and the dest registration, splitting the paths would diverge from the C++ control flow"
-    )]
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the C++ emit_buffer_load returns a bool success flag (lg1xx_aco_isel.cpp:1134) that emit_load_input forwards to the walk, and the deferred T-V0-PROBE block returns false at :1158, so the Result stays until that slice lands"
     )]
     fn emit_buffer_load(&mut self, intr: &nir_intrinsic_instr) -> Result<(), Select> {
         // The C++ reads base and component unchecked and assigns them to uint32_t,
@@ -3689,6 +3757,9 @@ impl Isel {
         let comp = nir::intrinsic_component(intr).unwrap_or(0);
 
         if !self.vs_fetch_ready {
+            if let Some(probe) = self.vs_v0_probe {
+                self.emit_v0_probe(probe)?;
+            }
             if self.vs_attr_bases.len() <= 1 {
                 // N=1: the single-attribute fetch, byte-identical to the
                 // closed-source vs_text.bin reference (Fixed physical registers,
@@ -4062,6 +4133,9 @@ pub fn select_nir(nir: &mut nir_shader, attr_src_formats: &[u32]) -> Result<Prog
     // tree, so an export inside an if or loop body still sets the ordinal.
     if c.is_fs && exp_done_last_mrt() {
         c.fs_last_mrt = fs_last_color_output(func_impl);
+    }
+    if !c.is_fs {
+        c.vs_v0_probe = v0_probe();
     }
     c.mask_in_pair = mask_pair_policy();
     if c.is_fs {
@@ -5506,6 +5580,36 @@ fn vs_tex_fetch_policy_from_value(raw: Option<&[u8]>) -> bool {
 /// The pure parse of the `LG1XX_MULTITEX_UNITS` value, `None` when unset (`:732`).
 fn multi_tex_units_policy_from_value(raw: Option<&[u8]>) -> bool {
     lg1xx_knobs::set_first_byte_not_zero(raw)
+}
+
+/// The pure parse of the three `LG1XX_V0_PROBE` values, each `None` when unset
+/// (`:1114`, `:1121`, `:1128`).
+fn v0_probe_from_values(
+    on: Option<&[u8]>,
+    mode: Option<&[u8]>,
+    offset: Option<&[u8]>,
+) -> Option<V0Probe> {
+    if !lg1xx_knobs::truthy_whole(on) {
+        return None;
+    }
+    if lg1xx_knobs::equals_literal(mode, "mask") {
+        return Some(V0Probe::Mask);
+    }
+    // INFALLIBLE: the mask keeps the value in 8 bits.
+    let offset = u32::try_from(lg1xx_knobs::masked_uint(offset, 0, 0xFF)).unwrap_or(0);
+    Some(V0Probe::Scalar { offset })
+}
+
+/// The v0 probe that the `LG1XX_V0_PROBE` knobs ask for, off by default.
+fn v0_probe() -> Option<V0Probe> {
+    let on = std::env::var_os("LG1XX_V0_PROBE");
+    let mode = std::env::var_os("LG1XX_V0_PROBE_MODE");
+    let offset = std::env::var_os("LG1XX_V0_PROBE_OFF");
+    v0_probe_from_values(
+        on.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+        mode.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+        offset.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+    )
 }
 
 /// The workgroup-barrier policy, the C++ `barrier_policy` (`:158`). Default off:
@@ -12052,6 +12156,38 @@ mod tests {
         c.prescan_load_vertex_id(impl_);
         assert!(c.vals.is_empty());
         assert_eq!(c.next_vgpr, 0);
+    }
+
+    #[test]
+    fn v0_probe_parses_the_three_knobs() {
+        let scalar = |offset| Some(V0Probe::Scalar { offset });
+        for off in [None, Some(&b""[..]), Some(b"0")] {
+            assert_eq!(v0_probe_from_values(off, Some(b"mask"), None), None);
+        }
+        assert_eq!(v0_probe_from_values(Some(b"00"), None, None), scalar(0));
+        assert_eq!(
+            v0_probe_from_values(Some(b"1"), Some(b"mask"), Some(b"4")),
+            Some(V0Probe::Mask)
+        );
+        assert_eq!(
+            v0_probe_from_values(Some(b"1"), Some(b"MASK"), Some(b"0x1fc")),
+            scalar(0xFC)
+        );
+    }
+
+    #[test]
+    fn the_mask_probe_rejects_when_a_register_file_is_full() {
+        let reject = |used_vgprs, used_sgprs| {
+            let mut c = ctx_with_block();
+            c.next_vgpr = used_vgprs;
+            c.next_sgpr = used_sgprs;
+            c.emit_v0_probe(V0Probe::Mask)
+        };
+        let full = MAX_VIRTUAL_REGS;
+        assert_eq!(reject(full, 0), Err(Select::RegisterExhausted));
+        assert_eq!(reject(full - 1, 0), Err(Select::RegisterExhausted));
+        assert_eq!(reject(0, full), Err(Select::RegisterExhausted));
+        assert_eq!(reject(full - 2, full - 1), Ok(()));
     }
 
     #[test]

@@ -31,10 +31,9 @@
 //! implemented. Tier-1 spill (memory) is unsupported. The decision half of the
 //! spill plan is carried in [`RaError::spill_plans`].
 //!
-//! The C++ env-gated diagnostics (`LG1XX_RA_FALLBACK`, `LG1XX_RA_TRACE`,
-//! `LG1XX_RA_WIDE_ALIAS_FIX`, the fingerprint and trace lines) have no `no_std`
-//! env or stderr, so the code defaults they select (fallback on, wide-alias-fix
-//! on) are ported as always-on behaviour and the off-switches are watch items.
+//! The crate is `no_std` and reads no environment, so the caller passes the C++
+//! switches `LG1XX_RA_FALLBACK` and `LG1XX_RA_WIDE_ALIAS_FIX` in [`RaOptions`].
+//! `LG1XX_RA_TRACE`, its trace line and fingerprint are not ported.
 //! [`verify_map`] is kept as an explicit public debug check, the second,
 //! independent liveness implementation the C++ runs under `LG1XX_RA_TRACE=2`.
 
@@ -51,6 +50,26 @@ const MAX_REGS: usize = 103;
 
 /// Sentinel for "no index": an absent def or last-use entry.
 const NO_IDX: usize = usize::MAX;
+
+/// The switches of [`allocate_registers_liveness`], both on by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaOptions {
+    /// Recolour a class over the bound from CFG liveness, the C++
+    /// `LG1XX_RA_FALLBACK` (`lg1xx_aco_ra.cpp:1381`).
+    pub coloring_fallback: bool,
+    /// Bind the components of a wide temp again after the scan, the C++
+    /// `LG1XX_RA_WIDE_ALIAS_FIX` (`lg1xx_aco_ra.cpp:477`).
+    pub wide_alias_fix: bool,
+}
+
+impl Default for RaOptions {
+    fn default() -> Self {
+        Self {
+            coloring_fallback: true,
+            wide_alias_fix: true,
+        }
+    }
+}
 
 /// Register-allocation result, consumed by the assembler to resolve Temp
 /// operands into physical `"s<N>"`/`"v<N>"` names.
@@ -548,6 +567,7 @@ fn scan_class(
     last_use: &[usize],
     width: &[usize],
     fixed: &[usize],
+    wide_alias_fix: bool,
 ) -> (Vec<usize>, usize, Vec<usize>) {
     let n = def.len().max(last_use.len()).max(width.len());
 
@@ -609,7 +629,10 @@ fn scan_class(
             used[base + k] = true;
         }
         intervals[ii].phys = base;
-        phys[intervals[ii].temp] = base;
+        let temp = intervals[ii].temp;
+        for (k, slot) in phys.iter_mut().skip(temp).take(width_iv).enumerate() {
+            *slot = base + k;
+        }
         let new_peak = peak.max(base + width_iv);
         if new_peak > peak {
             peak_live.clear();
@@ -622,15 +645,16 @@ fn scan_class(
         active.push(ii);
     }
 
-    // T-RA-WIDE-ALIAS-FIX (ported as always-on): re-pin the wide-def component
-    // aliases AFTER the whole scan. A component temp (T+1..T+N-1) is only read
-    // and has no def, so liveness gives it its own live-from-entry interval that
-    // would otherwise take an independent register instead of the wide def's
+    // T-RA-WIDE-ALIAS-FIX: re-pin the wide-def component aliases AFTER the
+    // whole scan. A component temp (T+1..T+N-1) that is only read has no def,
+    // so liveness gives it its own live-from-entry interval that would
+    // otherwise take an independent register instead of the wide def's
     // consecutive run, and a later reader of the wide def would encode channels
     // the load never wrote. Re-pinning at the end means no interval can rewrite
-    // it again.
+    // it again. A separate temp with such an id loses its own register
+    // (`compiler-bool-mask-width` in `rust/PARITY.tsv`).
     for iv in &intervals {
-        if iv.width < 2 {
+        if !wide_alias_fix || iv.width < 2 {
             continue;
         }
         let temp = iv.temp;
@@ -1427,11 +1451,11 @@ pub fn verify_map(
 /// register bitmap of the scan.
 ///
 /// The C++ fast path returns the linear result unchanged when both class peaks
-/// fit. Otherwise the CFG-liveness interference-graph colouring fallback runs
-/// (default on, ported as always-on) and the caller keeps the smaller peak per
-/// class. A malformed CFG, a non-converging dataflow or an uncolorable graph can
-/// only lose the optimisation, never correctness, because the linear result is
-/// the floor.
+/// fit. Otherwise the CFG-liveness interference-graph colouring fallback runs,
+/// unless [`RaOptions::coloring_fallback`] is off, and the caller keeps the
+/// smaller peak per class. A malformed CFG, a non-converging dataflow or an
+/// uncolorable graph can only lose the optimisation, never correctness, because
+/// the linear result is the floor.
 ///
 /// # Errors
 ///
@@ -1445,7 +1469,10 @@ pub fn verify_map(
     clippy::too_many_lines,
     reason = "faithful port of the cohesive C++ linear-scan allocator, pass 1 fills the per-class tables the scan and fallback consume"
 )]
-pub fn allocate_registers_liveness(prog: &Program) -> Result<AllocResult, RaError> {
+pub fn allocate_registers_liveness(
+    prog: &Program,
+    options: RaOptions,
+) -> Result<AllocResult, RaError> {
     let mut sgpr_def: Vec<usize> = Vec::new();
     let mut vgpr_def: Vec<usize> = Vec::new();
     let mut sgpr_last: Vec<usize> = Vec::new();
@@ -1562,10 +1589,20 @@ pub fn allocate_registers_liveness(prog: &Program) -> Result<AllocResult, RaErro
     cfg_extend_intervals(prog, false, &block_last_idx, &mut vgpr_last);
 
     // Pass 2: linear scan per class (fixed regs are pre-coloured).
-    let (sgpr_map, sgpr_peak, sgpr_live) =
-        scan_class(&sgpr_def, &sgpr_last, &sgpr_width, &fixed_sgpr);
-    let (vgpr_map, vgpr_peak, vgpr_live) =
-        scan_class(&vgpr_def, &vgpr_last, &vgpr_width, &fixed_vgpr);
+    let (sgpr_map, sgpr_peak, sgpr_live) = scan_class(
+        &sgpr_def,
+        &sgpr_last,
+        &sgpr_width,
+        &fixed_sgpr,
+        options.wide_alias_fix,
+    );
+    let (vgpr_map, vgpr_peak, vgpr_live) = scan_class(
+        &vgpr_def,
+        &vgpr_last,
+        &vgpr_width,
+        &fixed_vgpr,
+        options.wide_alias_fix,
+    );
 
     let mut out = AllocResult {
         sgpr: to_u32_vec(&sgpr_map),
@@ -1587,9 +1624,11 @@ pub fn allocate_registers_liveness(prog: &Program) -> Result<AllocResult, RaErro
 
     let mut lv_sgpr = Liveness::default();
     let mut lv_vgpr = Liveness::default();
-    let have_sgpr = sgpr_peak > MAX_REGS
+    let have_sgpr = options.coloring_fallback
+        && sgpr_peak > MAX_REGS
         && compute_liveness(prog, RegClass::Sgpr, n_sgpr, &sgpr_width, &mut lv_sgpr);
-    let have_vgpr = vgpr_peak > MAX_REGS
+    let have_vgpr = options.coloring_fallback
+        && vgpr_peak > MAX_REGS
         && compute_liveness(prog, RegClass::Vgpr, n_vgpr, &vgpr_width, &mut lv_vgpr);
 
     let mut best_sgpr = sgpr_peak;
@@ -1869,7 +1908,7 @@ mod tests {
             [temp(1, V), Operand::ImmI32(4), Operand::None, Operand::None],
             temp(2, V),
         ));
-        let r = allocate_registers_liveness(&prog).expect("chain fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("chain fits");
         // One register serves the whole chain: t0 dies at ins1 where t1 is
         // defined, t1 dies at ins2 where t2 is defined (in-place reuse).
         assert_eq!(r.num_vgprs, 1);
@@ -1888,7 +1927,7 @@ mod tests {
             [Operand::None; 4],
             temp(0, V),
         ));
-        let r = allocate_registers_liveness(&prog).expect("one run fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("one run fits");
         // The run is phys 0..3 and the component temps alias onto its lanes.
         assert_eq!(r.vgpr, vec![0, 1, 2, 3]);
         assert_eq!(r.num_vgprs, 4);
@@ -1914,10 +1953,60 @@ mod tests {
             [temp(2, V), Operand::ImmI32(0), Operand::None, Operand::None],
             temp(4, V),
         ));
-        let r = allocate_registers_liveness(&prog).expect("fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("fits");
         // t2 resolves to the run's lane 2, the channel the load wrote, not to a
         // register of its own.
         assert_eq!(r.vgpr[2], 2);
+    }
+
+    #[test]
+    fn the_scan_binds_components_that_a_later_interval_can_take_back() {
+        const S: RegClass = RegClass::Sgpr;
+        let without_fix = RaOptions {
+            wide_alias_fix: false,
+            ..RaOptions::default()
+        };
+        let read = ins(
+            Opcode::VAddF32,
+            [temp(2, V), Operand::ImmI32(0), Operand::None, Operand::None],
+            temp(4, V),
+        );
+        let load = ins(Opcode::BufferLoadDwordx4, [Operand::None; 4], temp(0, V));
+
+        let mut first = Program::default();
+        let b = first.add_block();
+        first.blocks[b].instructions.extend([load, read]);
+        let r = allocate_registers_liveness(&first, without_fix).expect("fits");
+        assert_ne!(r.vgpr[2], r.vgpr[0] + 2);
+
+        let mut later = Program::default();
+        let b = later.add_block();
+        later.blocks[b]
+            .instructions
+            .extend([Instruction::new(), load, read]);
+        let r = allocate_registers_liveness(&later, without_fix).expect("fits");
+        assert_eq!(r.vgpr[2], r.vgpr[0] + 2);
+
+        let mut widened = Program::default();
+        let b = widened.add_block();
+        widened.blocks[b].instructions.extend([
+            ins(Opcode::SAndB32, [Operand::None; 4], temp(0, S)),
+            ins(Opcode::SMovB32, [Operand::None; 4], temp(1, S)),
+            ins(
+                Opcode::SMovB64,
+                [temp(0, S), Operand::None, Operand::None, Operand::None],
+                Operand::None,
+            ),
+            ins(
+                Opcode::SMovB32,
+                [temp(1, S), Operand::None, Operand::None, Operand::None],
+                Operand::None,
+            ),
+        ]);
+        let r = allocate_registers_liveness(&widened, without_fix).expect("fits");
+        assert_eq!(r.sgpr, [0, 2]);
+        let r = allocate_registers_liveness(&widened, RaOptions::default()).expect("fits");
+        assert_eq!(r.sgpr, [0, 1]);
     }
 
     // A fixed register floors the peak at max(fixed) + 1 even when no temp
@@ -1942,7 +2031,7 @@ mod tests {
             [temp(0, V), Operand::ImmI32(0), Operand::None, Operand::None],
             temp(1, V),
         ));
-        let r = allocate_registers_liveness(&prog).expect("fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("fits");
         assert_eq!(r.num_vgprs, 6);
     }
 
@@ -1973,7 +2062,7 @@ mod tests {
                 temp(6 + i, V),
             ));
         }
-        let r = allocate_registers_liveness(&prog).expect("fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("fits");
         assert_eq!(r.vgpr[5], 6);
     }
 
@@ -2139,8 +2228,18 @@ mod tests {
         prog.blocks[b1].term.target = 1;
         prog.blocks[b1].successors = vec![1];
 
-        let r = allocate_registers_liveness(&prog)
+        let r = allocate_registers_liveness(&prog, RaOptions::default())
             .expect("colouring fallback fits the 103-pressure clique");
+        let linear = allocate_registers_liveness(
+            &prog,
+            RaOptions {
+                coloring_fallback: false,
+                ..RaOptions::default()
+            },
+        )
+        .expect_err("the linear peak is over the bound");
+        assert_eq!((linear.class, linear.peak), (RegClass::Vgpr, 104));
+        assert_eq!(linear.spill_plans.len(), 1);
         // The fallback must land exactly on the cap, not over it.
         assert_eq!(r.num_vgprs, 103, "the fallback peak is the cap");
         assert_eq!(r.num_sgprs, 0);
@@ -2261,8 +2360,8 @@ mod tests {
                 Operand::None,
             ));
         }
-        let err =
-            allocate_registers_liveness(&prog).expect_err("104 live VGPRs overflow the bound");
+        let err = allocate_registers_liveness(&prog, RaOptions::default())
+            .expect_err("104 live VGPRs overflow the bound");
         assert_eq!(err.class, RegClass::Vgpr);
         assert_eq!(err.peak, 104);
         assert_eq!(
@@ -2304,7 +2403,7 @@ mod tests {
             [temp(1, V), Operand::ImmI32(0), Operand::None, Operand::None],
             temp(2, V),
         ));
-        let r = allocate_registers_liveness(&prog).expect("fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("fits");
         // Every temp here is a 32-bit result or a 32-bit source, so width is 1.
         let width = vec![1; r.vgpr.len()];
         assert!(verify_map(&prog, RegClass::Vgpr, &width, &r.vgpr, &[]).is_ok());
@@ -2336,7 +2435,7 @@ mod tests {
             [temp(0, V), Operand::None, Operand::None, Operand::None],
             temp(1, RegClass::Sgpr),
         ));
-        let r = allocate_registers_liveness(&prog).expect("fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("fits");
         assert_eq!(
             r.num_vgprs, 1,
             "a VGPR source does not widen the width table"
@@ -2362,7 +2461,7 @@ mod tests {
             ],
             temp(0, RegClass::Sgpr),
         ));
-        let r = allocate_registers_liveness(&prog).expect("fits");
+        let r = allocate_registers_liveness(&prog, RaOptions::default()).expect("fits");
         assert_eq!(r.num_sgprs, 3, "the sbase pair widens the SGPR peak");
     }
 

@@ -934,6 +934,36 @@ static struct nir_shader *make_vtf_leg_vs(const Fixture &fixture)
    return finish_shader(b);
 }
 
+/* The compare has two users, so it is stored before the first attribute load. */
+static struct nir_shader *make_probe_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *low = nir_ilt(&b, load_uniform(&b, 1, 0), nir_imm_int(&b, 3));
+   nir_def *pos = load_attribute(&b, 0, 3);
+   nir_def *uv = load_attribute(&b, 1, 2);
+   nir_def *first = nir_bcsel(&b, low, nir_channel(&b, pos, 0), nir_channel(&b, uv, 0));
+   nir_def *second = nir_bcsel(&b, low, nir_channel(&b, uv, 1), nir_channel(&b, pos, 1));
+   store_vec4(&b,
+              vec4_of(&b, nir_get_scalar(first, 0), nir_get_scalar(second, 0),
+                      nir_get_scalar(pos, 2), nir_get_scalar(pos, 2)),
+              VARYING_SLOT_POS);
+   return finish_shader(b);
+}
+
+/* Takes 4095 of the 4096 VGPR ids before the attribute load, counted as in
+ * make_vgpr_temps_fs. */
+static struct nir_shader *make_probe_no_vgpr_vs(const Fixture &fixture)
+{
+   nir_builder b = start_shader(fixture);
+   nir_def *x = nir_fadd(&b, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 2.0f));
+   for (int i = 0; i < 818; i++)
+      x = nir_fmod(&b, x, x);
+   for (int i = 0; i < 3; i++)
+      x = nir_fadd(&b, x, x);
+   store_position(&b, position_x(&b));
+   return finish_shader(b);
+}
+
 /* The tint waits at every read, and its first use comes before the second coord
  * loads. */
 static struct nir_shader *make_multitex_fs(const Fixture &fixture)
@@ -1081,6 +1111,15 @@ static const Fixture FIXTURES[] = {
    { "multitex-unit-range-fs", MESA_SHADER_FRAGMENT, make_multitex_unit_range_fs },
    { "multitex-1d-const-fs", MESA_SHADER_FRAGMENT, make_multitex_1d_const_fs },
    { "multitex-leg-fs", MESA_SHADER_FRAGMENT, make_multitex_leg_fs },
+   { "probe-scalar-vs", MESA_SHADER_VERTEX, make_uniform_mvp_vs },
+   { "probe-mask-vs", MESA_SHADER_VERTEX, make_probe_vs },
+   { "probe-vtf-vs", MESA_SHADER_VERTEX, make_vtf_vs },
+   { "probe-off-vs", MESA_SHADER_VERTEX, make_probe_vs },
+   { "probe-flat-fs", MESA_SHADER_FRAGMENT, make_flat_varying_fs },
+   { "probe-no-vgpr-vs", MESA_SHADER_VERTEX, make_probe_no_vgpr_vs },
+   { "ra-no-fallback-vs", MESA_SHADER_VERTEX, make_ra_recovered_vs },
+   { "wide-alias-off-vs", MESA_SHADER_VERTEX, make_uniform_reuse_vs },
+   { "wide-alias-off-later-vs", MESA_SHADER_VERTEX, make_uniform_mvp_vs },
 };
 
 static int write_blob(const struct nir_shader *nir, const char *path)

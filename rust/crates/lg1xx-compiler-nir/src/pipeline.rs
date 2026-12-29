@@ -16,7 +16,7 @@
 use lg1xx_compiler_core::asm::{AsmError, assemble};
 use lg1xx_compiler_core::ir::validate;
 use lg1xx_compiler_core::ra::{
-    AllocResult, RaError, allocate_registers_liveness, init_undef_temps,
+    AllocResult, RaError, RaOptions, allocate_registers_liveness, init_undef_temps,
 };
 use lg1xx_compiler_core::sched::{TempUseBeforeDef, schedule};
 use lg1xx_nir_bindings::generated::nir_shader;
@@ -54,7 +54,8 @@ pub enum NirCompileError {
 ///
 /// The `LG1XX_RA_UNDEF_TEMP` knob, default off, zeroes temps that are only
 /// read before the register allocator runs, the C++ `init_undef_temps` gate,
-/// and prints a line for each.
+/// and prints a line for each. `LG1XX_RA_FALLBACK` and
+/// `LG1XX_RA_WIDE_ALIAS_FIX`, both default on, set the allocator options.
 ///
 /// # Errors
 ///
@@ -82,7 +83,7 @@ pub fn compile_nir(
             lg1xx_log::stderr(format_args!("{init}\n"));
         }
     }
-    let alloc = allocate_registers_liveness(&selected).map_err(|err| {
+    let alloc = allocate_registers_liveness(&selected, ra_options()).map_err(|err| {
         lg1xx_log::stderr(format_args!("{err}\n"));
         NirCompileError::Ra(err)
     })?;
@@ -94,6 +95,27 @@ pub fn compile_nir(
     }
     assemble(&selected, &alloc, out).map_err(NirCompileError::Asm)?;
     Ok(alloc)
+}
+
+/// The pure parse of the two allocator switches, each `None` when unset. The C++
+/// cuts the fallback value to 32 bits (`lg1xx_aco_ra.cpp:98`).
+fn ra_options_from_values(fallback: Option<&[u8]>, wide_alias_fix: Option<&[u8]>) -> RaOptions {
+    RaOptions {
+        coloring_fallback: lg1xx_knobs::env_uint(fallback, 1) & u64::from(u32::MAX) != 0,
+        wide_alias_fix: !lg1xx_knobs::off_string(wide_alias_fix),
+    }
+}
+
+/// The allocator options the environment asks for.
+fn ra_options() -> RaOptions {
+    let fallback = std::env::var_os("LG1XX_RA_FALLBACK");
+    let wide_alias_fix = std::env::var_os("LG1XX_RA_WIDE_ALIAS_FIX");
+    ra_options_from_values(
+        fallback.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+        wide_alias_fix
+            .as_deref()
+            .map(std::ffi::OsStr::as_encoded_bytes),
+    )
 }
 
 /// Compile a NIR shader across the C ABI, the entry the Gallium driver calls.
@@ -219,6 +241,20 @@ mod tests {
         let b = block();
         wire_forward(&mut impl_.body, &mut [&mut b.cf_node.node]);
         nir
+    }
+
+    #[test]
+    fn ra_options_parse_both_switches() {
+        let fallback = |raw| ra_options_from_values(raw, None).coloring_fallback;
+        for on in [None, Some(&b""[..]), Some(b"1"), Some(b"-1")] {
+            assert!(fallback(on), "{on:?}");
+        }
+        for off in [&b"0"[..], b"0x0", b"off", b"4294967296"] {
+            assert!(!fallback(Some(off)), "{off:?}");
+        }
+        assert!(ra_options_from_values(None, Some(b"1")).wide_alias_fix);
+        assert!(!ra_options_from_values(None, Some(b"Off")).wide_alias_fix);
+        assert_eq!(ra_options_from_values(None, None), RaOptions::default());
     }
 
     #[test]
